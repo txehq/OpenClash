@@ -637,7 +637,7 @@ write_run_quick()
 {
    : > "/tmp/openclash${OC_SFX}.change"
    {
-      echo "/etc/config/openclash"
+      echo "/etc/config/${OC_UCI}"
       echo "$RAW_CONFIG_FILE"
       echo "$CONFIG_FILE"
       ls -d ${OC_ETC}/custom/* 2>/dev/null
@@ -3517,18 +3517,17 @@ overwrite_file()
 
    uci -q add ${OC_UCI} overwrite >/dev/null 2>&1
 
-   overwrite_list=$(uci -q show ${OC_UCI} 2>/dev/null | awk -F"'" '
-      $1 ~ /^openclash\.[^.]+=config_overwrite$/ {
-         sid=$1
-         sub(/^openclash\./, "", sid)
+   # the keys start with the package of this instance, "openclash." or "openclash_N."
+   overwrite_list=$(uci -q show ${OC_UCI} 2>/dev/null | awk -F"'" -v pkg="${OC_UCI}." '
+      index($1, pkg) == 1 && substr($1, length(pkg) + 1) ~ /^[^.]+=config_overwrite$/ {
+         sid=substr($1, length(pkg) + 1)
          sub(/=config_overwrite$/, "", sid)
          order[sid]=0
          enable[sid]=0
          next
       }
-      $1 ~ /^openclash\.[^.]+\./ {
-         rest=$1
-         sub(/^openclash\./, "", rest)
+      index($1, pkg) == 1 && substr($1, length(pkg) + 1) ~ /^[^.]+\./ {
+         rest=substr($1, length(pkg) + 1)
          sub(/=$/, "", rest)
          dot=index(rest, ".")
          sid=substr(rest, 1, dot-1)
@@ -3826,7 +3825,7 @@ EOF
    if [ -n "$(uci -q show ${OC_UCI}.@overwrite[0] | grep -v '=overwrite$')" ]; then
       while IFS='=' read -r key value; do
          [ -z "$key" ] && continue
-         key_clean=$(echo "$key" | sed 's/^openclash\.[^.]*\.//')
+         key_clean=$(echo "$key" | sed "s/^${OC_UCI}\.[^.]*\.//")
          value_clean=$(echo "$value" | sed "s/^'//;s/'$//")
          [ -z "$key_clean" ] && continue
          case "$key_clean" in
@@ -3835,7 +3834,7 @@ EOF
          esac
          LOG_TIP "Load Overwrite Script【$key_clean => '$value_clean'】"
       done <<EOF
-$(uci -q show ${OC_UCI}.@overwrite[0] | grep -v '=overwrite$' | sed 's/^openclash\.@overwrite\[0\]\.//g')
+$(uci -q show ${OC_UCI}.@overwrite[0] | grep -v '=overwrite$' | sed "s/^${OC_UCI}\.@overwrite\[0\]\.//g")
 EOF
    else
       clear_overwrite_set
