@@ -13,17 +13,21 @@ module UCI
   # section type => [package, config directory]
   # New LuCI resolves the types through ubus, which has no directory argument, so a custom
   # directory would be invisible.
+  # UCI package and log names of the instance this runs for (TXE-12019, docs/multi-instance.md)
+  OC_PKG = (ENV['OC_UCI'].to_s =~ /\Aopenclash(_[2-9])?\z/ ? ENV['OC_UCI'] : 'openclash').freeze
+  OC_SFX = OC_PKG.sub('openclash', '').freeze
+
   MAIN_TARGETS = {
-    'proxies' => ['openclash', '/etc/config'],
-    'proxy_groups' => ['openclash', '/etc/config'],
-    'proxy_providers' => ['openclash', '/etc/config']
+    'proxies' => [OC_PKG, '/etc/config'],
+    'proxy_groups' => [OC_PKG, '/etc/config'],
+    'proxy_providers' => [OC_PKG, '/etc/config']
   }.freeze
 
   # Dynamic sections read back by the configuration pipeline
   STORAGE = '/etc/config'
-  STORAGE_PACKAGE = 'openclash'
+  STORAGE_PACKAGE = OC_PKG
   GROUP_KEYWORDS = ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'GLOBAL'].freeze
-  LOG_FILES = ['/tmp/openclash.log', '/tmp/openclash_start.log'].freeze
+  LOG_FILES = ["/tmp/openclash#{OC_SFX}.log", "/tmp/openclash#{OC_SFX}_start.log"].freeze
   DECODE = { 'n' => "\n", 't' => "\t", 'r' => "\r", 'e' => 27.chr }.freeze
   ECHO = {
     'n' => "\n", 't' => "\t", 'r' => "\r", 'v' => 11.chr, 'b' => 8.chr,

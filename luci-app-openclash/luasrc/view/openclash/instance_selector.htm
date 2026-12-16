@@ -1,0 +1,141 @@
+<%#
+ Instance selector of the Overview page (TXE-12019, docs/multi-instance.md).
+ The selection is the oc_instance cookie; every OpenClash page and action reads it.
+-%>
+<fieldset class="cbi-section" id="oc-instance-section">
+	<div class="oc-instance-bar">
+		<label for="oc-instance-select"><strong><%:Instance%></strong></label>
+		<select id="oc-instance-select" class="cbi-input-select" onchange="return ocInstanceSelect(this.value)">
+			<option value="1">#1</option>
+		</select>
+		<span id="oc-instance-state" class="oc-instance-state"></span>
+		<button type="button" class="cbi-button cbi-button-add" id="oc-instance-add" onclick="return ocInstanceAdd()"><%:Add Instance%></button>
+		<button type="button" class="cbi-button cbi-button-remove oc-hidden" id="oc-instance-remove" onclick="return ocInstanceRemove()"><%:Remove This Instance%></button>
+	</div>
+	<div id="oc-instance-errors" class="oc-instance-errors oc-hidden"></div>
+	<div class="cbi-value-description"><%:Each instance has its own config, ports, DNS, fake-ip range and source CIDRs (Plugin Settings). Every page and the start/stop controls act on the selected instance.%></div>
+</fieldset>
+<style>
+	.oc-instance-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+	.oc-instance-bar select { min-width: 22em; width: auto; }
+	.oc-instance-state { opacity: .8; }
+	.oc-instance-errors { margin-top: 6px; color: #c0392b; }
+	.oc-instance-errors div { margin: 2px 0; }
+	.oc-hidden { display: none !important; }
+</style>
+<script type="text/javascript">
+//<![CDATA[
+	(function() {
+		var listUrl = '<%=url("admin", "services", "openclash", "instances")%>';
+		var addUrl = '<%=url("admin", "services", "openclash", "instance_add")%>';
+		var removeUrl = '<%=url("admin", "services", "openclash", "instance_remove")%>';
+		var token = '<%=token%>';
+		var current = 1;
+
+		function setCookie(n) {
+			document.cookie = 'oc_instance=' + n + '; path=/; SameSite=Lax';
+		}
+
+		// luci.http encodes an empty Lua table as {}, not []
+		function arr(v) { return Array.isArray(v) ? v : []; }
+
+		function describe(i) {
+			var parts = ['#' + i.id];
+			parts.push(i.running ? '<%:running%>' : (i.enable ? '<%:enabled, not running%>' : '<%:stopped%>'));
+			if (arr(i.src_cidr).length) parts.push(arr(i.src_cidr).join(', '));
+			else parts.push('<%:all sources%>');
+			if (i.dns_port) parts.push('DNS ' + i.dns_port);
+			if (i.cn_port) parts.push('API ' + i.cn_port);
+			return parts.join(' · ');
+		}
+
+		function post(url, data, cb) {
+			var body = Object.keys(data).map(function(k) {
+				return encodeURIComponent(k) + '=' + encodeURIComponent(data[k]);
+			}).join('&');
+			var xhr = new XMLHttpRequest();
+			xhr.open('POST', url, true);
+			xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+			xhr.onload = function() {
+				var r = null;
+				try { r = JSON.parse(xhr.responseText); } catch (e) {}
+				cb(r || { result: 'error', message: xhr.status + ' ' + xhr.statusText });
+			};
+			xhr.send(body);
+		}
+
+		function render(data) {
+			var sel = document.getElementById('oc-instance-select');
+			current = data.current || 1;
+			sel.innerHTML = '';
+			arr(data.instances).forEach(function(i) {
+				var o = document.createElement('option');
+				o.value = String(i.id);
+				o.textContent = describe(i);
+				if (i.id === current) o.selected = true;
+				sel.appendChild(o);
+				if (i.id === current) {
+					document.getElementById('oc-instance-state').textContent = i.config ? ('<%:Config%>: ' + i.config) : '';
+					var errs = document.getElementById('oc-instance-errors');
+					errs.innerHTML = '';
+					arr(i.errors).forEach(function(e) {
+						var d = document.createElement('div');
+						d.textContent = '⚠ ' + e;
+						errs.appendChild(d);
+					});
+					errs.classList.toggle('oc-hidden', !arr(i.errors).length);
+				}
+			});
+			document.getElementById('oc-instance-remove').classList.toggle('oc-hidden', current === 1);
+			document.getElementById('oc-instance-add').disabled = !data.next_free;
+			// the server falls back to instance 1 for a cookie naming a removed instance
+			var m = document.cookie.match(/(?:^|;\s*)oc_instance=(\d)/);
+			if (m && Number(m[1]) !== current) setCookie(current);
+		}
+
+		function load() {
+			var xhr = new XMLHttpRequest();
+			xhr.open('GET', listUrl, true);
+			xhr.onload = function() {
+				try { render(JSON.parse(xhr.responseText)); } catch (e) {}
+			};
+			xhr.send();
+		}
+
+		window.ocInstanceSelect = function(n) {
+			setCookie(n);
+			location.reload();
+			return false;
+		};
+
+		window.ocInstanceAdd = function() {
+			if (!confirm('<%:Add a new OpenClash instance? It starts disabled, with its own ports and fake-ip range.%>')) return false;
+			post(addUrl, { token: token }, function(r) {
+				if (r.result === 'success' && r.id) {
+					setCookie(r.id);
+					location.reload();
+				} else {
+					alert('<%:Adding the instance failed%>: ' + (r.message || ''));
+				}
+			});
+			return false;
+		};
+
+		window.ocInstanceRemove = function() {
+			if (current === 1) return false;
+			if (!confirm('<%:Stop and delete instance%> #' + current + '? <%:Its config files, subscriptions and logs are removed.%>')) return false;
+			post(removeUrl, { token: token, id: current }, function(r) {
+				if (r.result === 'success') {
+					setCookie(1);
+					location.reload();
+				} else {
+					alert('<%:Removing the instance failed%>: ' + (r.message || ''));
+				}
+			});
+			return false;
+		};
+
+		load();
+	})();
+//]]>
+</script>

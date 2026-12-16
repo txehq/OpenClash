@@ -1,3 +1,8 @@
+// Home of the OpenClash instance this page edits: the oc_instance cookie (TXE-12019).
+var OC_ETC = (function () {
+    var m = document.cookie.match(/(?:^|;\s*)oc_instance=([2-9])(?:;|$)/);
+    return m ? '/etc/openclash_' + m[1] : '/etc/openclash';
+})();
 // Extracted from luasrc/view/openclash/config_edit.htm - edit this file, not the template.
 // <%:Message%> markers and <%=...%> islands are compiled server-side by the "openclash/translate_js" controller action.
 
@@ -279,7 +284,7 @@ var ConfigEditor = {
         if (layoutBtn) layoutBtn.classList.add('oc-hidden');
 
         if (!this.currentConfigFile) {
-            this.currentConfigFile = '/etc/openclash/custom/openclash_custom_overwrite.sh';
+            this.currentConfigFile = OC_ETC + '/custom/openclash_custom_overwrite.sh';
         }
         this.lastFocus = document.activeElement;
         this.overlay.classList.add('show');
@@ -410,7 +415,7 @@ var ConfigEditor = {
     formatDisplayName: function(fileName) {
         if (!fileName) return '<%:Unknown%>';
 
-        if (fileName === '/etc/openclash/custom/openclash_custom_overwrite.sh') {
+        if (fileName === OC_ETC + '/custom/openclash_custom_overwrite.sh') {
             return 'openclash_custom_overwrite.sh';
         }
 
@@ -460,7 +465,7 @@ var ConfigEditor = {
 
         var url, mode;
         if (this.isOverwrite) {
-            var file = this.currentConfigFile || '/etc/openclash/custom/openclash_custom_overwrite.sh';
+            var file = this.currentConfigFile || OC_ETC + '/custom/openclash_custom_overwrite.sh';
             url = '/cgi-bin/luci/admin/services/openclash/config_file_read?config_file=' + encodeURIComponent(file);
             if (file.endsWith('.yaml') || file.endsWith('.yml')) {
                 mode = "text/yaml";
@@ -470,7 +475,7 @@ var ConfigEditor = {
                 mode = "text/x-properties";
             }
         } else if (this.currentViewMode === 'runtime') {
-            var runtimePath = '/etc/openclash/' + encodeURIComponent(this.formatDisplayName(this.currentConfigFile));
+            var runtimePath = OC_ETC + '/' + encodeURIComponent(this.formatDisplayName(this.currentConfigFile));
             url = '/cgi-bin/luci/admin/services/openclash/config_file_read?config_file=' + runtimePath;
             mode = "text/yaml";
         } else {
@@ -641,7 +646,7 @@ var ConfigEditor = {
         var getRuntime = function() {
             return new Promise(function(resolve, reject) {
                 if (self.runtimeContent) return resolve(self.runtimeContent);
-                var runtimePath = '/etc/openclash/' + encodeURIComponent(self.formatDisplayName(self.currentConfigFile));
+                var runtimePath = OC_ETC + '/' + encodeURIComponent(self.formatDisplayName(self.currentConfigFile));
                 var url = '/cgi-bin/luci/admin/services/openclash/config_file_read?config_file=' + runtimePath;
                 fetch(url).then(function(r){return r.ok ? r.text() : ''}).then(function(text){
                     resolve(text || '');
@@ -758,7 +763,7 @@ var ConfigEditor = {
             return;
         }
 
-        var target = this.isOverwrite ? (this.currentConfigFile || '/etc/openclash/custom/openclash_custom_overwrite.sh') : this.currentConfigFile;
+        var target = this.isOverwrite ? (this.currentConfigFile || OC_ETC + '/custom/openclash_custom_overwrite.sh') : this.currentConfigFile;
         var formData = new FormData();
         formData.append('content', new Blob([content.replace(/\r\n?/g, '\n')], { type: 'text/plain' }), target.split('/').pop());
 
@@ -915,12 +920,12 @@ var ConfigEditor = {
             var files = [];
             if (data.overwrite_files) {
                 files = data.overwrite_files.filter(function(f) {
-                    return (f.path && (f.path.indexOf('/etc/openclash/overwrite/') === 0 || f.path === '/etc/openclash/custom/openclash_custom_overwrite.sh'));
+                    return (f.path && (f.path.indexOf(OC_ETC + '/overwrite/') === 0 || f.path === OC_ETC + '/custom/openclash_custom_overwrite.sh'));
                 });
             }
-            files = files.filter(f => f.path !== '/etc/openclash/custom/openclash_custom_overwrite.sh');
+            files = files.filter(f => f.path !== OC_ETC + '/custom/openclash_custom_overwrite.sh');
             files.unshift({
-                path: '/etc/openclash/custom/openclash_custom_overwrite.sh',
+                path: OC_ETC + '/custom/openclash_custom_overwrite.sh',
                 name: 'openclash_custom_overwrite.sh'
             });
             self.overwriteFiles = files;
@@ -1258,7 +1263,7 @@ var ConfigEditor = {
                                 var remaining = self.overwriteFiles.filter(function(f) {
                                     return self.getOverwriteFileName(f) !== name;
                                 });
-                                var nextPath = remaining.length ? remaining[0].path : '/etc/openclash/custom/openclash_custom_overwrite.sh';
+                                var nextPath = remaining.length ? remaining[0].path : OC_ETC + '/custom/openclash_custom_overwrite.sh';
                                 self.currentConfigFile = nextPath;
                                 self.loadConfigContent();
                                 self.renderOverwriteCards();
@@ -2332,7 +2337,7 @@ var ConfigEditor = {
                             document.body.removeChild(ocDiv);
                             self.loadOverwriteFiles();
                             setTimeout(function() {
-                                self.currentConfigFile = '/etc/openclash/overwrite/' + filename;
+                                self.currentConfigFile = OC_ETC + '/overwrite/' + filename;
                                 self.isOverwrite = true;
                                 self.showOverwrite(self.currentConfigFile);
                             }, 300);
@@ -2423,7 +2428,7 @@ var ConfigEditor = {
                         document.body.removeChild(ocDiv);
                         self.loadOverwriteFiles();
                         setTimeout(function() {
-                            self.currentConfigFile = '/etc/openclash/overwrite/' + filename;
+                            self.currentConfigFile = OC_ETC + '/overwrite/' + filename;
                             self.isOverwrite = true;
                             self.showOverwrite(self.currentConfigFile);
                         }, 300);
@@ -2637,7 +2642,7 @@ var ConfigEditor = {
                         document.body.removeChild(ocDiv);
 
                         if (newName !== name) {
-                            self.currentConfigFile = '/etc/openclash/overwrite/' + newName;
+                            self.currentConfigFile = OC_ETC + '/overwrite/' + newName;
                         }
 
                         self.loadOverwriteFiles();

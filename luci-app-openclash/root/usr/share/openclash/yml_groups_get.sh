@@ -4,20 +4,20 @@
 . /usr/share/openclash/uci.sh
 
 set_lock() {
-   exec 876>"/tmp/lock/openclash_groups_get.lock" 2>/dev/null
+   exec 876>"/tmp/lock/openclash${OC_SFX}_groups_get.lock" 2>/dev/null
    flock -x 876 2>/dev/null
 }
 
 del_lock() {
    flock -u 876 2>/dev/null
-   rm -rf "/tmp/lock/openclash_groups_get.lock"
+   rm -rf "/tmp/lock/openclash${OC_SFX}_groups_get.lock"
 }
 
 CONFIG_FILE=$(uci_get_config "config_path")
 CONFIG_NAME=$(echo "$CONFIG_FILE" |awk -F '/' '{print $5}' 2>/dev/null)
 UPDATE_CONFIG_FILE=$1
 UPDATE_CONFIG_NAME=$(echo "$UPDATE_CONFIG_FILE" |awk -F '/' '{print $5}' 2>/dev/null)
-LOG_FILE="/tmp/openclash.log"
+LOG_FILE="/tmp/openclash${OC_SFX}.log"
 set_lock
 
 if [ ! -z "$UPDATE_CONFIG_FILE" ]; then
@@ -26,7 +26,7 @@ if [ ! -z "$UPDATE_CONFIG_FILE" ]; then
 fi
 
 if [ -z "$CONFIG_FILE" ]; then
-   for file_name in /etc/openclash/config/*
+   for file_name in ${OC_ETC}/config/*
    do
       if [ -f "$file_name" ]; then
          CONFIG_FILE=$file_name
@@ -37,7 +37,7 @@ if [ -z "$CONFIG_FILE" ]; then
 fi
 
 if [ -z "$CONFIG_NAME" ]; then
-   CONFIG_FILE="/etc/openclash/config/config.yaml"
+   CONFIG_FILE="${OC_ETC}/config/config.yaml"
    CONFIG_NAME="config.yaml"
 fi
 

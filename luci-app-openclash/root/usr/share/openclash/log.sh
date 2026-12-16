@@ -1,7 +1,8 @@
 #!/bin/sh
+. $IPKG_INSTROOT/usr/share/openclash/instance.sh
 
-START_LOG="/tmp/openclash_start.log"
-LOG_FILE="/tmp/openclash.log"
+START_LOG="/tmp/openclash${OC_SFX}_start.log"
+LOG_FILE="/tmp/openclash${OC_SFX}.log"
 
 LOG_OUT()
 {

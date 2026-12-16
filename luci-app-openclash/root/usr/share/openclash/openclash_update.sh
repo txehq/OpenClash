@@ -38,7 +38,7 @@ fi
 
 lua /usr/share/openclash/openclash_version.lua "$2" 2>/dev/null
 
-PLUGIN_LATEST=$(jsonfilter -i /tmp/openclash_version_history.json -e "@.${RELEASE_BRANCH}.latest.plugin" 2>/dev/null)
+PLUGIN_LATEST=$(jsonfilter -i /tmp/openclash${OC_SFX}_version_history.json -e "@.${RELEASE_BRANCH}.latest.plugin" 2>/dev/null)
 
 if [ "$PLUGIN_DIRECT" -eq 0 ] && [ -z "$PLUGIN_LATEST" ]; then
    LOG_ERROR "Failed to get version information, please try again later..."
@@ -286,6 +286,9 @@ if [ -n "$DOWNLOAD_URL" ]; then
    done
    cat > /tmp/openclash_update.sh <<"EOF"
 #!/bin/sh
+# the package update acts for every instance, it runs as instance 1 (TXE-12019)
+OC_INSTANCE=1
+export OC_INSTANCE
 . /usr/share/openclash/log.sh
 . /usr/share/openclash/openclash_ps.sh
 
@@ -334,10 +337,14 @@ check_install_success()
 }
 
 openclash_service_running() {
-   ubus call service list '{"name":"openclash"}' 2>/dev/null | jsonfilter -e '@.openclash.instances.*.running' 2>/dev/null | grep -q 'true'
+   ubus call service list '{"name":"openclash"}' 2>/dev/null | jsonfilter -e "@.${OC_SERVICE}.instances.*.running" 2>/dev/null | grep -q 'true'
 }
 
 stop_openclash_before_install() {
+   local n
+   for n in 2 3 4 5 6 7 8 9; do
+      [ -f "/etc/config/openclash_$n" ] && [ -e "/etc/init.d/openclash_$n" ] && /etc/init.d/openclash_$n stop >/dev/null 2>&1
+   done
    if ! openclash_service_running; then
       return 0
    fi
@@ -453,6 +460,11 @@ if [ "$(uci -q get openclash.config.enable)" = "1" ]; then
       restart_flag=1
    fi
 fi
+for n in 2 3 4 5 6 7 8 9; do
+   if [ -f "/etc/config/openclash_$n" ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ]; then
+      (/etc/init.d/openclash_$n restart >/dev/null 2>&1 &)
+   fi
+done
 dec_job_counter_and_restart "$restart_flag"
 del_update_lock
 EOF

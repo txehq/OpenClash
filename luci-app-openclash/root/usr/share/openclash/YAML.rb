@@ -263,7 +263,7 @@ module YAML
 		input
 	end
 
-	AGE_KEYS_UCI_CONFIG = "/etc/config/openclash"
+	AGE_KEYS_UCI_CONFIG = "/etc/config/" + (ENV["OC_UCI"] || "openclash")
 	AGE_KEYS_SECTION = "config_age_secret".freeze
 
 	# The file itself says whether a lookup is needed: the common case has no age key and must

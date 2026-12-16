@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local m, s, o
 local openclash = "openclash"
@@ -36,7 +38,7 @@ s.addremove = false
 o = s:option(ListValue, "config", translate("Config File"))
 o:value("all", translate("Use For All Config File"))
 local e,a={}
-for t,f in ipairs(fs.glob("/etc/openclash/config/*"))do
+for t,f in ipairs(fs.glob((OCI.etc() .. "/config/*")))do
 	a=fs.stat(f)
 	if a then
 		e[t]={}
@@ -61,7 +63,7 @@ o.default = "Proxy-provider - "..sid
 o = s:option(ListValue, "path", translate("Provider Path"))
 o.description = translate("Update Your Proxy Provider File From Config Luci Page")
 local p,h={}
-for t,f in ipairs(fs.glob("/etc/openclash/proxy_provider/*"))do
+for t,f in ipairs(fs.glob((OCI.etc() .. "/proxy_provider/*")))do
 	h=fs.stat(f)
 	if h then
 		p[t]={}
@@ -153,7 +155,7 @@ o = s:option(DynamicList, "groups", translate("Proxy Group (Support Regex)"))
 o.description = font_red..bold_on..translate("The added Proxy Groups Must Exist")..bold_off..font_off
 o.rmempty = true
 o:value("all", translate("All Groups"))
-m.uci:foreach("openclash", "proxy_groups",
+m.uci:foreach(OCI.pkg(), "proxy_groups",
 		function(s)
 			if s.name ~= "" and s.name ~= nil and (s.config == m.uci:get(openclash, sid, "config") or s.config == "all") then
 				o:value(s.name)

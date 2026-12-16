@@ -1,4 +1,5 @@
 #!/bin/sh
+. $IPKG_INSTROOT/usr/share/openclash/instance.sh
 
 #The custom overwrite script never edits the config itself, its helper calls are recorded here
 #and executed by YAML.overwrite_run_custom() once it finished; the argument counts must stay in
@@ -17,16 +18,16 @@ ruby_record()
     *) return;;
   esac
 
-  printf '%s' "$op" >> /tmp/yaml_openclash_custom_calls
+  printf '%s' "$op" >> /tmp/yaml${OC_SFX}_openclash_custom_calls
   for arg in "$@"; do
-    printf '\000%s' "$arg" >> /tmp/yaml_openclash_custom_calls
+    printf '\000%s' "$arg" >> /tmp/yaml${OC_SFX}_openclash_custom_calls
     count=$((count + 1))
   done
   while [ "$count" -lt "$arity" ]; do
-    printf '\000' >> /tmp/yaml_openclash_custom_calls
+    printf '\000' >> /tmp/yaml${OC_SFX}_openclash_custom_calls
     count=$((count + 1))
   done
-  printf '\000' >> /tmp/yaml_openclash_custom_calls
+  printf '\000' >> /tmp/yaml${OC_SFX}_openclash_custom_calls
 }
 
 ruby_edit()

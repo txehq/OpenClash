@@ -4,7 +4,7 @@
 . /usr/share/openclash/uci.sh
 . /lib/functions.sh
 
-LOG_FILE="/tmp/openclash.log"
+LOG_FILE="/tmp/openclash${OC_SFX}.log"
 CONFIG_FILE="$5"
 
 custom_fakeip_filter=$(uci_get_config "custom_fakeip_filter" || echo 0)
@@ -44,7 +44,7 @@ else
 fi
 
 if [ "$1" = "fake-ip" ] && [ "$enable_redirect_dns" != "2" ]; then
-   TMP_FILTER_FILE="/tmp/yaml_openclash_fake_filter_include"
+   TMP_FILTER_FILE="/tmp/yaml${OC_SFX}_openclash_fake_filter_include"
    > "$TMP_FILTER_FILE"
 
    process_pass_list() {
@@ -64,10 +64,10 @@ if [ "$1" = "fake-ip" ] && [ "$enable_redirect_dns" != "2" ]; then
    }
 
    if [ "$china_ip_route" != "0" ]; then
-      process_pass_list "/etc/openclash/custom/openclash_custom_chnroute_pass.list"
+      process_pass_list "${OC_ETC}/custom/openclash_custom_chnroute_pass.list"
    fi
    if [ "$china_ip6_route" != "0" ]; then
-      process_pass_list "/etc/openclash/custom/openclash_custom_chnroute6_pass.list"
+      process_pass_list "${OC_ETC}/custom/openclash_custom_chnroute6_pass.list"
    fi
 fi
 
@@ -88,7 +88,7 @@ yml_auth_get()
       return
    else
       LOG_TIP "You have seted the authentication of SOCKS5/HTTP(S) proxy with【$username:$password】..."
-      echo "  - $username:$password" >>/tmp/yaml_openclash_auth
+      echo "  - $username:$password" >>/tmp/yaml${OC_SFX}_openclash_auth
    fi
 }
 
@@ -114,62 +114,62 @@ sys_dns_append()
       if [ -z "$dhcp_iface" ] && [ -z "$pppoe_iface" ]; then
          if [ -n "$wan_dns" ]; then
             for i in $wan_dns; do
-               echo "    - \"$i\"" >>/tmp/yaml_config.namedns.yaml
+               echo "    - \"$i\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
             done
          fi
          if [ -n "$wan6_dns" ] && [ "$2" = 1 ]; then
             for i in $wan6_dns; do
-               echo "    - \"[${i}]:53\"" >>/tmp/yaml_config.namedns.yaml
+               echo "    - \"[${i}]:53\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
             done
          fi
          if [ -n "$wan_gate" ]; then
             for i in $wan_gate; do
-                echo "    - \"$i\"" >>/tmp/yaml_config.namedns.yaml
+                echo "    - \"$i\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
             done
          fi
          if [ -n "$wan6_gate" ] && [ "$2" = 1 ]; then
             for i in $wan6_gate; do
-               echo "    - \"[${i}]:53\"" >>/tmp/yaml_config.namedns.yaml
+               echo "    - \"[${i}]:53\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
             done
          fi
       else
          if [ -n "$dhcp_iface" ]; then
             for i in $dhcp_iface; do
-               echo "    - dhcp://\"$i\"" >>/tmp/yaml_config.namedns.yaml
+               echo "    - dhcp://\"$i\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
             done
             if [ -n "$wan_gate" ]; then
                for i in $wan_gate; do
-                   echo "    - \"$i\"" >>/tmp/yaml_config.namedns.yaml
+                   echo "    - \"$i\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
                done
             fi
             if [ -n "$wan6_gate" ] && [ "$2" = 1 ]; then
                for i in $wan6_gate; do
-                  echo "    - \"[${i}]:53\"" >>/tmp/yaml_config.namedns.yaml
+                  echo "    - \"[${i}]:53\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
                done
             fi
          fi
          if [ -n "$pppoe_iface" ]; then
             if [ -n "$wan_dns" ]; then
                    for i in $wan_dns; do
-                      echo "    - \"$i\"" >>/tmp/yaml_config.namedns.yaml
+                      echo "    - \"$i\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
                    done
                fi
                if [ -n "$wan6_dns" ] && [ "$2" = 1 ]; then
                   for i in $wan6_dns; do
-                     echo "    - \"[${i}]:53\"" >>/tmp/yaml_config.namedns.yaml
+                     echo "    - \"[${i}]:53\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
                   done
                fi
          fi
       fi
-      if [ -f "/tmp/yaml_config.namedns.yaml" ] && [ -z "$(grep "^ \{0,\}nameserver:$" /tmp/yaml_config.namedns.yaml 2>/dev/null)" ]; then
-         sed -i '1i\  nameserver:'  "/tmp/yaml_config.namedns.yaml"
+      if [ -f "/tmp/yaml${OC_SFX}_config.namedns.yaml" ] && [ -z "$(grep "^ \{0,\}nameserver:$" /tmp/yaml${OC_SFX}_config.namedns.yaml 2>/dev/null)" ]; then
+         sed -i '1i\  nameserver:'  "/tmp/yaml${OC_SFX}_config.namedns.yaml"
       fi
    fi
 }
 
 PROXY_GROUPS=$(ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
    begin
-      Value = YAML.load_file_cached('$CONFIG_FILE', '/tmp/yaml_change_marshal')
+      Value = YAML.load_file_cached('$CONFIG_FILE', '/tmp/yaml${OC_SFX}_change_marshal')
       if Value.key?('proxy-groups') && Value['proxy-groups'].is_a?(Array)
          Value['proxy-groups'].each { |x| puts x['name'] if x.key?('name') }
       end
@@ -274,42 +274,42 @@ yml_dns_get()
    full_dns_address="$dns_type$dns_address$params"
 
    if [ "$node_resolve" = "1" ]; then
-      if ! grep -q "^ \{0,\}proxy-server-nameserver:$" /tmp/yaml_config.proxynamedns.yaml 2>/dev/null; then
-         echo "  proxy-server-nameserver:" >/tmp/yaml_config.proxynamedns.yaml
+      if ! grep -q "^ \{0,\}proxy-server-nameserver:$" /tmp/yaml${OC_SFX}_config.proxynamedns.yaml 2>/dev/null; then
+         echo "  proxy-server-nameserver:" >/tmp/yaml${OC_SFX}_config.proxynamedns.yaml
       fi
-      echo "    - \"$full_dns_address\"" >>/tmp/yaml_config.proxynamedns.yaml
+      echo "    - \"$full_dns_address\"" >>/tmp/yaml${OC_SFX}_config.proxynamedns.yaml
    fi
 
    if [ "$direct_nameserver" = "1" ]; then
-      if ! grep -q "^ \{0,\}direct-nameserver:$" /tmp/yaml_config.directnamedns.yaml 2>/dev/null; then
-         echo "  direct-nameserver:" >/tmp/yaml_config.directnamedns.yaml
+      if ! grep -q "^ \{0,\}direct-nameserver:$" /tmp/yaml${OC_SFX}_config.directnamedns.yaml 2>/dev/null; then
+         echo "  direct-nameserver:" >/tmp/yaml${OC_SFX}_config.directnamedns.yaml
       fi
-      echo "    - \"$full_dns_address\"" >>/tmp/yaml_config.directnamedns.yaml
+      echo "    - \"$full_dns_address\"" >>/tmp/yaml${OC_SFX}_config.directnamedns.yaml
    fi
 
    case "$group" in
       "nameserver")
-         if ! grep -q "^ \{0,\}nameserver:$" /tmp/yaml_config.namedns.yaml 2>/dev/null; then
-            echo "  nameserver:" >/tmp/yaml_config.namedns.yaml
+         if ! grep -q "^ \{0,\}nameserver:$" /tmp/yaml${OC_SFX}_config.namedns.yaml 2>/dev/null; then
+            echo "  nameserver:" >/tmp/yaml${OC_SFX}_config.namedns.yaml
          fi
-         echo "    - \"$full_dns_address\"" >>/tmp/yaml_config.namedns.yaml
+         echo "    - \"$full_dns_address\"" >>/tmp/yaml${OC_SFX}_config.namedns.yaml
          ;;
       "fallback")
-         if ! grep -q "^ \{0,\}fallback:$" /tmp/yaml_config.falldns.yaml 2>/dev/null; then
-            echo "  fallback:" >/tmp/yaml_config.falldns.yaml
+         if ! grep -q "^ \{0,\}fallback:$" /tmp/yaml${OC_SFX}_config.falldns.yaml 2>/dev/null; then
+            echo "  fallback:" >/tmp/yaml${OC_SFX}_config.falldns.yaml
          fi
-         echo "    - \"$full_dns_address\"" >>/tmp/yaml_config.falldns.yaml
+         echo "    - \"$full_dns_address\"" >>/tmp/yaml${OC_SFX}_config.falldns.yaml
          ;;
       "default")
-         if ! grep -q "^ \{0,\}default-nameserver:$" /tmp/yaml_config.defaultdns.yaml 2>/dev/null; then
-            echo "  default-nameserver:" >/tmp/yaml_config.defaultdns.yaml
+         if ! grep -q "^ \{0,\}default-nameserver:$" /tmp/yaml${OC_SFX}_config.defaultdns.yaml 2>/dev/null; then
+            echo "  default-nameserver:" >/tmp/yaml${OC_SFX}_config.defaultdns.yaml
          fi
-         echo "    - \"$full_dns_address\"" >>/tmp/yaml_config.defaultdns.yaml
+         echo "    - \"$full_dns_address\"" >>/tmp/yaml${OC_SFX}_config.defaultdns.yaml
          ;;
    esac
 }
 
-config_load "openclash"
+config_load "$OC_UCI"
 config_foreach yml_auth_get "authentication"
 yml_dns_custom "$enable_custom_dns" "$5" "$append_wan_dns" "${16}"
 
@@ -392,7 +392,7 @@ end
 
 begin
    config_file = '$5'
-   Value = YAML.load_file_cached(config_file, '/tmp/yaml_change_marshal')
+   Value = YAML.load_file_cached(config_file, '/tmp/yaml${OC_SFX}_change_marshal')
 rescue Exception => e
    YAML.LOG_ERROR('Load File Failed,【%s】' % [e.message])
    exit
@@ -565,7 +565,7 @@ begin
             sniffer_config['force-dns-mapping'] = true if fake_ip_mode == 'redir-host'
             sniffer_config['parse-pure-ip'] = true if sniffer_parse_pure_ip
             Value['sniffer'] = sniffer_config
-            if append_sniffer_config && (custom_sniffer = safe_load_yaml('/etc/openclash/custom/openclash_custom_sniffer.yaml'))
+            if append_sniffer_config && (custom_sniffer = safe_load_yaml('${OC_ETC}/custom/openclash_custom_sniffer.yaml'))
                Value['sniffer'].merge!(custom_sniffer['sniffer']) if custom_sniffer && custom_sniffer['sniffer']
             end
          else
@@ -611,14 +611,14 @@ begin
    threads << YAML::Inline.new do
       begin
          if enable_custom_dns || append_wan_dns
-            if (namedns_config = safe_load_yaml('/tmp/yaml_config.namedns.yaml')) && namedns_config['nameserver']
+            if (namedns_config = safe_load_yaml('/tmp/yaml${OC_SFX}_config.namedns.yaml')) && namedns_config['nameserver']
                if enable_custom_dns
                   Value['dns']['nameserver'] = namedns_config['nameserver'].uniq
                elsif append_wan_dns
                   (Value['dns']['nameserver'] ||= []).concat(namedns_config['nameserver']).uniq!
                end
 
-               if enable_custom_dns && (falldns_config = safe_load_yaml('/tmp/yaml_config.falldns.yaml')) && falldns_config['fallback']
+               if enable_custom_dns && (falldns_config = safe_load_yaml('/tmp/yaml${OC_SFX}_config.falldns.yaml')) && falldns_config['fallback']
                   Value['dns']['fallback'] = falldns_config['fallback'].uniq
                end
             elsif enable_custom_dns
@@ -631,7 +631,7 @@ begin
 
       begin
          if enable_custom_dns
-            if (defaultdns_config = safe_load_yaml('/tmp/yaml_config.defaultdns.yaml')) && defaultdns_config['default-nameserver']
+            if (defaultdns_config = safe_load_yaml('/tmp/yaml${OC_SFX}_config.defaultdns.yaml')) && defaultdns_config['default-nameserver']
                Value['dns']['default-nameserver'] = defaultdns_config['default-nameserver'].uniq
             end
          end
@@ -651,7 +651,7 @@ begin
          if '$custom_fallback_filter' == '1'
             if !Value.dig('dns', 'fallback')
                YAML.LOG_ERROR('Fallback-Filter Need fallback of DNS Been Setted, Ignore...')
-            elsif (filter_config = safe_load_yaml('/etc/openclash/custom/openclash_custom_fallback_filter.yaml'))
+            elsif (filter_config = safe_load_yaml('${OC_ETC}/custom/openclash_custom_fallback_filter.yaml'))
                Value['dns']['fallback-filter'] = filter_config['fallback-filter']
             else
                YAML.LOG_ERROR('Unable To Parse Custom Fallback-Filter File, Ignore...')
@@ -666,7 +666,7 @@ begin
    threads << YAML::Inline.new do
       begin
          if enable_custom_dns
-            if (proxydns = safe_load_yaml('/tmp/yaml_config.proxynamedns.yaml')) && proxydns['proxy-server-nameserver']
+            if (proxydns = safe_load_yaml('/tmp/yaml${OC_SFX}_config.proxynamedns.yaml')) && proxydns['proxy-server-nameserver']
                (Value['dns']['proxy-server-nameserver'] ||= []).concat(proxydns['proxy-server-nameserver']).uniq!
             end
          end
@@ -679,7 +679,7 @@ begin
    threads << YAML::Inline.new do
       begin
          if enable_custom_dns
-            if (directdns = safe_load_yaml('/tmp/yaml_config.directnamedns.yaml')) && directdns['direct-nameserver']
+            if (directdns = safe_load_yaml('/tmp/yaml${OC_SFX}_config.directnamedns.yaml')) && directdns['direct-nameserver']
                (Value['dns']['direct-nameserver'] ||= []).concat(directdns['direct-nameserver']).uniq!
             end
          end
@@ -692,7 +692,7 @@ begin
    threads << YAML::Inline.new do
       begin
          if custom_name_policy
-            if (policy = safe_load_yaml('/etc/openclash/custom/openclash_custom_domain_dns_policy.list'))
+            if (policy = safe_load_yaml('${OC_ETC}/custom/openclash_custom_domain_dns_policy.list'))
                (Value['dns']['nameserver-policy'] ||= {}).merge!(policy)
             end
          end
@@ -705,7 +705,7 @@ begin
    threads << YAML::Inline.new do
       begin
          if custom_proxy_server_policy
-            if (policy = safe_load_yaml('/etc/openclash/custom/openclash_custom_proxy_server_dns_policy.list'))
+            if (policy = safe_load_yaml('${OC_ETC}/custom/openclash_custom_proxy_server_dns_policy.list'))
                (Value['dns']['proxy-server-nameserver-policy'] ||= {}).merge!(policy)
             end
          end
@@ -720,12 +720,12 @@ begin
          if custom_fakeip_filter
             Value['dns']['fake-ip-filter-mode'] = fake_ip_filter_mode
             if fake_ip_mode == 'fake-ip'
-               merge_list_from_file(Value['dns'], 'fake-ip-filter', '/etc/openclash/custom/openclash_custom_fake_filter.list')
+               merge_list_from_file(Value['dns'], 'fake-ip-filter', '${OC_ETC}/custom/openclash_custom_fake_filter.list')
             end
          end
          # Set chnroute_pass domains
-         if fake_ip_mode == 'fake-ip' && enable_redirect_dns != '2' && File.exist?('/tmp/yaml_openclash_fake_filter_include')
-            pass_domains = File.readlines('/tmp/yaml_openclash_fake_filter_include').map { |l| l.gsub(/#.*$/, '').strip }.reject(&:empty?).uniq
+         if fake_ip_mode == 'fake-ip' && enable_redirect_dns != '2' && File.exist?('/tmp/yaml${OC_SFX}_openclash_fake_filter_include')
+            pass_domains = File.readlines('/tmp/yaml${OC_SFX}_openclash_fake_filter_include').map { |l| l.gsub(/#.*$/, '').strip }.reject(&:empty?).uniq
             if pass_domains.any?
                filter_mode = Value.dig('dns', 'fake-ip-filter-mode')
                if filter_mode == 'whitelist'
@@ -800,7 +800,7 @@ begin
    threads << YAML::Inline.new do
       begin
          if custom_host
-            if (hosts_content = safe_load_yaml('/etc/openclash/custom/openclash_custom_hosts.list')) && !hosts_content.empty?
+            if (hosts_content = safe_load_yaml('${OC_ETC}/custom/openclash_custom_hosts.list')) && !hosts_content.empty?
                Value['dns']['use-hosts'] = true
                if hosts_content.is_a?(Hash) && hosts_content.key?('hosts')
                   (Value['hosts'] ||= {}).merge!(hosts_content['hosts'])
@@ -818,7 +818,7 @@ begin
    # Authentication
    threads << YAML::Inline.new do
       begin
-         if (auth_config = safe_load_yaml('/tmp/yaml_openclash_auth'))
+         if (auth_config = safe_load_yaml('/tmp/yaml${OC_SFX}_openclash_auth'))
             Value['authentication'] = auth_config
          end
       rescue Exception => e
@@ -937,10 +937,10 @@ rescue Exception => e
 ensure
    begin
       YAML.dump(Value, config_file)
-      YAML.cache_write(config_file, Value, '/tmp/yaml_change_marshal')
+      YAML.cache_write(config_file, Value, '/tmp/yaml${OC_SFX}_change_marshal')
    rescue Exception => e
       YAML.LOG_ERROR('Write file failed:【%s】' % [e.message])
-      File.delete('/tmp/yaml_change_marshal') rescue nil
+      File.delete('/tmp/yaml${OC_SFX}_change_marshal') rescue nil
    end
 end
 " 2>/dev/null >> $LOG_FILE

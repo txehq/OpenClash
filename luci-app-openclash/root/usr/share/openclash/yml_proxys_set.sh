@@ -5,13 +5,13 @@
 . /usr/share/openclash/uci.sh
 
 set_lock() {
-   exec 886>"/tmp/lock/openclash_proxies_set.lock" 2>/dev/null
+   exec 886>"/tmp/lock/openclash${OC_SFX}_proxies_set.lock" 2>/dev/null
    flock -x 886 2>/dev/null
 }
 
 del_lock() {
    flock -u 886 2>/dev/null
-   rm -rf "/tmp/lock/openclash_proxies_set.lock"
+   rm -rf "/tmp/lock/openclash${OC_SFX}_proxies_set.lock"
 }
 
 CONFIG_FILE=$(uci_get_config "config_path")
@@ -26,7 +26,7 @@ if [ ! -z "$UPDATE_CONFIG_FILE" ]; then
 fi
 
 if [ -z "$CONFIG_FILE" ]; then
-  for file_name in /etc/openclash/config/*
+  for file_name in ${OC_ETC}/config/*
    do
       if [ -f "$file_name" ]; then
          CONFIG_FILE=$file_name
@@ -37,7 +37,7 @@ if [ -z "$CONFIG_FILE" ]; then
 fi
 
 if [ -z "$CONFIG_NAME" ]; then
-   CONFIG_FILE="/etc/openclash/config/config.yaml"
+   CONFIG_FILE="${OC_ETC}/config/config.yaml"
    CONFIG_NAME="config.yaml"
 fi
 

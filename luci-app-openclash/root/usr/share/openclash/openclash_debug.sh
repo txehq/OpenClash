@@ -4,13 +4,13 @@
 . /usr/share/openclash/uci.sh
 
 set_lock() {
-   exec 885>"/tmp/lock/openclash_debug.lock" 2>/dev/null
+   exec 885>"/tmp/lock/openclash${OC_SFX}_debug.lock" 2>/dev/null
    flock -x 885 2>/dev/null
 }
 
 del_lock() {
    flock -u 885 2>/dev/null
-   rm -rf "/tmp/lock/openclash_debug.lock" 2>/dev/null
+   rm -rf "/tmp/lock/openclash${OC_SFX}_debug.lock" 2>/dev/null
 }
 
 ipk_v()
@@ -24,7 +24,7 @@ ipk_v()
 
 set_lock
 
-DEBUG_LOG="/tmp/openclash_debug.log"
+DEBUG_LOG="/tmp/openclash${OC_SFX}_debug.log"
 LOGTIME=$(echo $(date "+%Y-%m-%d %H:%M:%S"))
 log_level=$(uci_get_config "log_level")
 enable_custom_dns=$(uci_get_config "enable_custom_dns")
@@ -39,14 +39,14 @@ enable_udp_proxy=$(uci_get_config "enable_udp_proxy")
 enable_rule_proxy=$(uci_get_config "enable_rule_proxy")
 en_mode=$(uci_get_config "en_mode")
 RAW_CONFIG_FILE=$(uci_get_config "config_path")
-CONFIG_FILE="/etc/openclash/$(uci_get_config "config_path" |awk -F '/' '{print $5}' 2>/dev/null)"
+CONFIG_FILE="${OC_ETC}/$(uci_get_config "config_path" |awk -F '/' '{print $5}' 2>/dev/null)"
 core_model=$(uci_get_config "core_version")
 if [ -x "/bin/opkg" ]; then
    cpu_model=$(rm -f /var/lock/opkg.lock && opkg status libc 2>/dev/null |grep 'Architecture' |awk -F ': ' '{print $2}' 2>/dev/null)
 elif [ -x "/usr/bin/apk" ]; then
    cpu_model=$(rm -f /lib/apk/db/lock && apk list libc 2>/dev/null|awk '{print $2}')
 fi
-core_meta_version=$(/etc/openclash/core/clash_meta -v 2>/dev/null |awk -F ' ' '{print $3}' |head -1 2>/dev/null)
+core_meta_version=$(${OC_ETC}/core/clash_meta -v 2>/dev/null |awk -F ' ' '{print $3}' |head -1 2>/dev/null)
 op_version=$(ipk_v "luci-app-openclash")
 china_ip_route=$(uci_get_config "china_ip_route")
 china_ip_route_domain_source=$(uci_get_config "china_ip_route_domain_source" || echo "mrs")
@@ -81,12 +81,12 @@ fi
 dnsmasq_default_resolvfile=$(uci_get_config "default_resolvfile")
 
 if [ -z "$RAW_CONFIG_FILE" ] || [ ! -f "$RAW_CONFIG_FILE" ]; then
-   for file_name in /etc/openclash/config/*
+   for file_name in ${OC_ETC}/config/*
    do
       if [ -f "$file_name" ]; then
          RAW_CONFIG_FILE=$file_name
          CONFIG_NAME=$(echo "$RAW_CONFIG_FILE" |awk -F '/' '{print $5}' 2>/dev/null)
-         CONFIG_FILE="/etc/openclash/$CONFIG_NAME"
+         CONFIG_FILE="${OC_ETC}/$CONFIG_NAME"
          break
       fi
    done
@@ -156,8 +156,8 @@ cat > "$DEBUG_LOG" <<-EOF
 ### 磁盘与内存
 
 \`\`\`bash
-# df -h / /tmp /etc/openclash
-$(df -h / /tmp /etc/openclash 2>/dev/null)
+# df -h / /tmp ${OC_ETC}
+$(df -h / /tmp ${OC_ETC} 2>/dev/null)
 \`\`\`
 
 \`\`\`bash
@@ -234,12 +234,12 @@ cat >> "$DEBUG_LOG" <<-EOF
 | 项目 | 值 |
 |------|----|
 EOF
-if pidof clash >/dev/null; then
+if oc_core_running; then
 cat >> "$DEBUG_LOG" <<-EOF
 | 运行状态 | 运行中 |
 | 运行内核 | $core_type |
-| 进程pid | $(pidof clash) |
-| 运行用户 | $(ps |grep "/etc/openclash/clash" |grep -v grep |awk '{print $2}' 2>/dev/null) |
+| 进程pid | $(oc_core_pids) |
+| 运行用户 | $(ps |grep "${OC_ETC}/clash" |grep -v grep |awk '{print $2}' 2>/dev/null) |
 EOF
 else
 cat >> "$DEBUG_LOG" <<-EOF
@@ -254,7 +254,7 @@ cat >> "$DEBUG_LOG" <<-EOF
 | Meta 内核版本 | $core_meta_version |
 EOF
 
-if [ ! -f "/etc/openclash/core/clash_meta" ]; then
+if [ ! -f "${OC_ETC}/core/clash_meta" ]; then
 cat >> "$DEBUG_LOG" <<-EOF
 | Meta 内核文件 | 不存在 |
 EOF
@@ -263,7 +263,7 @@ cat >> "$DEBUG_LOG" <<-EOF
 | Meta 内核文件 | 存在 |
 EOF
 fi
-if [ ! -x "/etc/openclash/core/clash_meta" ]; then
+if [ ! -x "${OC_ETC}/core/clash_meta" ]; then
 cat >> "$DEBUG_LOG" <<-EOF
 | Meta 内核运行权限 | 否 |
 EOF
@@ -278,16 +278,16 @@ cat >> "$DEBUG_LOG" <<-EOF
 ## GEO 数据文件
 
 \`\`\`bash
-# ls -lh /etc/openclash/Country.mmdb /etc/openclash/GeoIP.dat /etc/openclash/GeoSite.dat /etc/openclash/ASN.mmdb
-$(ls -lh /etc/openclash/Country.mmdb /etc/openclash/GeoIP.dat /etc/openclash/GeoSite.dat /etc/openclash/ASN.mmdb 2>/dev/null)
+# ls -lh ${OC_ETC}/Country.mmdb ${OC_ETC}/GeoIP.dat ${OC_ETC}/GeoSite.dat ${OC_ETC}/ASN.mmdb
+$(ls -lh ${OC_ETC}/Country.mmdb ${OC_ETC}/GeoIP.dat ${OC_ETC}/GeoSite.dat ${OC_ETC}/ASN.mmdb 2>/dev/null)
 \`\`\`
 
 ## 模型、缓存文件状态
 
 | 文件 | 状态 |
 |------|------|
-| Model.bin | $(ls -lh /etc/openclash/Model.bin 2>/dev/null || echo "不存在") |
-| cache.db | $(ls -lh /etc/openclash/cache.db 2>/dev/null || echo "不存在") |
+| Model.bin | $(ls -lh ${OC_ETC}/Model.bin 2>/dev/null || echo "不存在") |
+| cache.db | $(ls -lh ${OC_ETC}/cache.db 2>/dev/null || echo "不存在") |
 
 ## 冲突插件检测
 
@@ -347,8 +347,8 @@ $(crontab -l 2>/dev/null | grep -i openclash || echo "无 OpenClash 相关 cron 
 ## 覆写模块设置
 
 \`\`\`bash
-# uci show openclash.@overwrite[0]
-$(uci -q show openclash.@overwrite[0])
+# uci show ${OC_UCI}.@overwrite[0]
+$(uci -q show ${OC_UCI}.@overwrite[0])
 \`\`\`
 
 EOF
@@ -359,9 +359,9 @@ cat >> "$DEBUG_LOG" <<-EOF
 ## 自定义规则 一 （优先匹配）
 
 \`\`\`bash
-# cat /etc/openclash/custom/openclash_custom_rules.list
+# cat ${OC_ETC}/custom/openclash_custom_rules.list
 EOF
-cat /etc/openclash/custom/openclash_custom_rules.list >> "$DEBUG_LOG"
+cat ${OC_ETC}/custom/openclash_custom_rules.list >> "$DEBUG_LOG"
 echo "" >> "$DEBUG_LOG"
 cat >> "$DEBUG_LOG" <<-EOF
 \`\`\`
@@ -369,9 +369,9 @@ cat >> "$DEBUG_LOG" <<-EOF
 ## 自定义规则 二 （扩展匹配）
 
 \`\`\`bash
-# cat /etc/openclash/custom/openclash_custom_rules_2.list
+# cat ${OC_ETC}/custom/openclash_custom_rules_2.list
 EOF
-cat /etc/openclash/custom/openclash_custom_rules_2.list >> "$DEBUG_LOG"
+cat ${OC_ETC}/custom/openclash_custom_rules_2.list >> "$DEBUG_LOG"
 echo "" >> "$DEBUG_LOG"
 cat >> "$DEBUG_LOG" <<-EOF
 \`\`\`
@@ -403,9 +403,9 @@ cat >> "$DEBUG_LOG" <<-EOF
 ## 自定义覆写设置
 
 \`\`\`bash
-# cat /etc/openclash/custom/openclash_custom_overwrite.sh
+# cat ${OC_ETC}/custom/openclash_custom_overwrite.sh
 EOF
-cat /etc/openclash/custom/openclash_custom_overwrite.sh >> "$DEBUG_LOG" 2>/dev/null
+cat ${OC_ETC}/custom/openclash_custom_overwrite.sh >> "$DEBUG_LOG" 2>/dev/null
 echo "" >> "$DEBUG_LOG"
 cat >> "$DEBUG_LOG" <<-EOF
 \`\`\`
@@ -417,9 +417,9 @@ cat >> "$DEBUG_LOG" <<-EOF
 ## 自定义防火墙设置
 
 \`\`\`bash
-# cat /etc/openclash/custom/openclash_custom_firewall_rules.sh
+# cat ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
 EOF
-cat /etc/openclash/custom/openclash_custom_firewall_rules.sh >> "$DEBUG_LOG" 2>/dev/null
+cat ${OC_ETC}/custom/openclash_custom_firewall_rules.sh >> "$DEBUG_LOG" 2>/dev/null
 echo "" >> "$DEBUG_LOG"
 cat >> "$DEBUG_LOG" <<-EOF
 \`\`\`
@@ -748,7 +748,7 @@ cat >> "$DEBUG_LOG" <<-EOF
 \`\`\`
 EOF
 
-if pidof clash >/dev/null; then
+if oc_core_running; then
 cat >> "$DEBUG_LOG" <<-EOF
 
 ## Mihomo API 健康检查
@@ -768,21 +768,21 @@ cat >> "$DEBUG_LOG" <<-EOF
 ## 最近运行日志 (切换为Debug模式)
 
 \`\`\`bash
-# tail -n 100 /tmp/openclash.log
+# tail -n 100 /tmp/openclash${OC_SFX}.log
 EOF
 
-if pidof clash >/dev/null && [ "$log_level" != "debug" ]; then
+if oc_core_running && [ "$log_level" != "debug" ]; then
    curl -SsL -m 3 --retry 2 -H "Content-Type: application/json" -H "Authorization: Bearer ${da_password}" -XPATCH http://${lan_ip}:${cn_port}/configs -d '{"log-level": "debug"}' >/dev/null
    sleep 10
 fi
 
-tail -n 100 "/tmp/openclash.log" >> "$DEBUG_LOG" 2>/dev/null
+tail -n 100 "/tmp/openclash${OC_SFX}.log" >> "$DEBUG_LOG" 2>/dev/null
 echo "" >> "$DEBUG_LOG"
 cat >> "$DEBUG_LOG" <<-EOF
 \`\`\`
 
 EOF
-if pidof clash >/dev/null && [ "$log_level" != "debug" ]; then
+if oc_core_running && [ "$log_level" != "debug" ]; then
    curl -SsL -m 3 --retry 2 -H "Content-Type: application/json" -H "Authorization: Bearer ${da_password}" -XPATCH http://${lan_ip}:${cn_port}/configs -d '{"log-level": "'"$log_level"'"}' >/dev/null
 fi
 

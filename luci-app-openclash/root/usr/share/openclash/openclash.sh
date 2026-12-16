@@ -8,25 +8,25 @@
 . /usr/share/openclash/uci.sh
 
 set_lock() {
-   exec 889>"/tmp/lock/openclash_subs.lock" 2>/dev/null
+   exec 889>"/tmp/lock/openclash${OC_SFX}_subs.lock" 2>/dev/null
    flock -x 889 2>/dev/null
 }
 
 del_lock() {
    flock -u 889 2>/dev/null
-   rm -rf "/tmp/lock/openclash_subs.lock" 2>/dev/null
+   rm -rf "/tmp/lock/openclash${OC_SFX}_subs.lock" 2>/dev/null
 }
 
 set_lock
 
 LOGTIME=$(echo $(date "+%Y-%m-%d %H:%M:%S"))
-LOG_FILE="/tmp/openclash.log"
+LOG_FILE="/tmp/openclash${OC_SFX}.log"
 CRON_FILE="/etc/crontabs/root"
 CONFIG_PATH=$(uci_get_config "config_path")
 router_self_proxy=$(uci_get_config "router_self_proxy" || echo 1)
 FW4=$(command -v fw4)
-CLASH="/etc/openclash/clash"
-CLASH_CONFIG="/etc/openclash"
+CLASH="${OC_ETC}/clash"
+CLASH_CONFIG="${OC_ETC}"
 restart=0
 only_download=0
 norestart=0
@@ -72,20 +72,20 @@ config_test()
 
 yaml_sub_validate()
 {
-   rm -f /tmp/yaml_sub_status 2>/dev/null
+   rm -f /tmp/yaml${OC_SFX}_sub_status 2>/dev/null
    ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
    begin
      Value = YAML.load_file('$CFG_FILE')
      unless Value.key?('proxies') || Value.key?('proxy-providers')
-       File.open('/tmp/yaml_sub_status', 'w') { |f| f.puts 'NO_CONTENT' }
+       File.open('/tmp/yaml${OC_SFX}_sub_status', 'w') { |f| f.puts 'NO_CONTENT' }
      end
    rescue Exception => e
      YAML.LOG_ERROR('Unable To Parse Config File,【' + e.message + '】')
      system 'rm -rf ${CFG_FILE} 2>/dev/null'
    end
    " 2>/dev/null >> $LOG_FILE
-   YAML_SUB_STATUS=$(cat /tmp/yaml_sub_status 2>/dev/null)
-   rm -f /tmp/yaml_sub_status 2>/dev/null
+   YAML_SUB_STATUS=$(cat /tmp/yaml${OC_SFX}_sub_status 2>/dev/null)
+   rm -f /tmp/yaml${OC_SFX}_sub_status 2>/dev/null
 }
 
 config_download()
@@ -209,8 +209,8 @@ config_su_check()
       LOG_OUT "Config File【$name】Update Successful!"
    fi
    if [ -z "$CONFIG_PATH" ]; then
-      uci -q set openclash.config.config_path="$CONFIG_FILE"
-      uci commit openclash
+      uci -q set ${OC_UCI}.config.config_path="$CONFIG_FILE"
+      uci commit ${OC_UCI}
    fi
    if [ "$CONFIG_FILE" == "$CONFIG_PATH" ] && [ "$norestart" -eq 0 ]; then
       restart=1
@@ -226,18 +226,18 @@ config_error()
 
 change_dns()
 {
-   if pidof clash >/dev/null; then
-      /etc/init.d/openclash reload "restore" >/dev/null 2>&1
-      procd_send_signal "openclash-watchdog" "" CONT
+   if oc_core_running; then
+      ${OC_INIT} reload "restore" >/dev/null 2>&1
+      procd_send_signal "${OC_SERVICE}-watchdog" "" CONT
    fi
 }
 
 config_download_direct()
 {
-   if pidof clash >/dev/null && [ "$router_self_proxy" = 1 ]; then
+   if oc_core_running && [ "$router_self_proxy" = 1 ]; then
       kill_streaming_unlock
-      procd_send_signal "openclash-watchdog" "" STOP
-      /etc/init.d/openclash reload "revert" >/dev/null 2>&1
+      procd_send_signal "${OC_SERVICE}-watchdog" "" STOP
+      ${OC_INIT} reload "revert" >/dev/null 2>&1
       sleep 3
 
       config_download
@@ -370,8 +370,8 @@ sub_info_get()
    config_list_foreach "$section" "sub_headers" build_sub_headers
    SECRET_KEY=$(uci_get_age_secret_keys "$name")
 
-   CONFIG_FILE="/etc/openclash/config/$name.yaml"
-   CFG_FILE="/tmp/$name.yaml"
+   CONFIG_FILE="${OC_ETC}/config/$name.yaml"
+   CFG_FILE="/tmp/${OC_SFX:+openclash${OC_SFX}_}$name.yaml"
 
    if [ "$enabled" -eq 0 ]; then
       if [ -n "$2" ]; then
@@ -494,7 +494,7 @@ sub_info_get()
 }
 
 #分别获取订阅信息进行处理
-config_load "openclash"
+config_load "$OC_UCI"
 config_foreach sub_info_get "config_subscribe" "$1"
 dec_job_counter_and_restart "$restart"
 del_lock

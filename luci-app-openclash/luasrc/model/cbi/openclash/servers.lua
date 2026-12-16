@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local m, s, o
 local openclash = "openclash"
@@ -8,7 +10,7 @@ local DISP = require "luci.dispatcher"
 local file_path = fs.get_file_path_from_request()
 
 local function commit_all()
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 end
 
 if not file_path then
@@ -186,10 +188,10 @@ o = b:option(Button,"Delete_Unused_Servers", " ")
 o.inputtitle = translate("Delete Unused Servers")
 o.inputstyle = "reset"
 o.write = function()
-	m.uci:foreach("openclash", "proxies",
+	m.uci:foreach(OCI.pkg(), "proxies",
 	function(s)
 		if s.enabled ~= "1" then
-			m.uci:delete("openclash", s[".name"])
+			m.uci:delete(OCI.pkg(), s[".name"])
 		end
 	end)
 	commit_all()
@@ -200,7 +202,7 @@ o = b:option(Button,"Delete_Servers", " ")
 o.inputtitle = translate("Delete Servers")
 o.inputstyle = "reset"
 o.write = function()
-	m.uci:delete_all("openclash", "proxies", function(s) return true end)
+	m.uci:delete_all(OCI.pkg(), "proxies", function(s) return true end)
 	commit_all()
 	HTTP.redirect(m.redirect)
 end
@@ -209,7 +211,7 @@ o = b:option(Button,"Delete_Proxy_Provider", " ")
 o.inputtitle = translate("Delete Proxy Providers")
 o.inputstyle = "reset"
 o.write = function()
-	m.uci:delete_all("openclash", "proxy_providers", function(s) return true end)
+	m.uci:delete_all(OCI.pkg(), "proxy_providers", function(s) return true end)
 	commit_all()
 	HTTP.redirect(m.redirect)
 end
@@ -218,7 +220,7 @@ o = b:option(Button,"Delete_Groups", " ")
 o.inputtitle = translate("Delete Groups")
 o.inputstyle = "reset"
 o.write = function()
-	m.uci:delete_all("openclash", "proxy_groups", function(s) return true end)
+	m.uci:delete_all(OCI.pkg(), "proxy_groups", function(s) return true end)
 	commit_all()
 	HTTP.redirect(m.redirect)
 end

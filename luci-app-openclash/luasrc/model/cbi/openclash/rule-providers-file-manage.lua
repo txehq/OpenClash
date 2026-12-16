@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local rule_form
 local openclash = "openclash"
@@ -10,7 +12,7 @@ local fs = require "luci.openclash"
 local uci = require "luci.model.uci".cursor()
 
 local g,h={}
-for n,m in ipairs(fs.glob("/etc/openclash/rule_provider/*"))do
+for n,m in ipairs(fs.glob((OCI.etc() .. "/rule_provider/*")))do
 h=fs.stat(m)
 if h then
 g[n]={}
@@ -38,7 +40,7 @@ g.inputstyle="apply"
 Button.render(g,n,h)
 end
 btned1.write=function(h,n)
-	local file_path = "/etc/openclash/rule_provider/" .. fs.basename(g[n].name)
+	local file_path = (OCI.etc() .. "/rule_provider/") .. fs.basename(g[n].name)
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "other-file-edit", "rule-providers-file-manage") .. "?file=" .. HTTP.urlencode(file_path))
 end
 
@@ -49,7 +51,7 @@ Button.render(m,n,h)
 end
 btndl2.write = function (h,n)
 	local sPath, sFile, fd, block
-	sPath = "/etc/openclash/rule_provider/"..g[n].name
+	sPath = (OCI.etc() .. "/rule_provider/")..g[n].name
 	sFile = NXFS.basename(sPath)
 	if fs.isdirectory(sPath) then
 		fd = io.popen('tar -C "%s" -cz .' % {sPath}, "r")
@@ -80,7 +82,7 @@ g.inputstyle="reset"
 Button.render(g,n,h)
 end
 btnrm2.write=function(h,n)
-local h=fs.unlink("/etc/openclash/rule_provider/"..luci.openclash.basename(g[n].name))
+local h=fs.unlink((OCI.etc() .. "/rule_provider/")..luci.openclash.basename(g[n].name))
 if h then table.remove(g,n)end
 return h
 end
@@ -101,13 +103,13 @@ end
 o = a:option(DummyValue, "Create", " ")
 o.rawhtml = true
 o.template = "openclash/input_file_name"
-o.value = "/etc/openclash/rule_provider/"
+o.value = (OCI.etc() .. "/rule_provider/")
 
 o = a:option(Button, "Delete_all", " ")
 o.inputtitle = translate("Delete All File")
 o.inputstyle = "remove"
 o.write = function()
-	luci.sys.call("rm -rf /etc/openclash/rule_provider/* >/dev/null 2>&1")
+	luci.sys.call(("rm -rf " .. OCI.etc() .. "/rule_provider/* >/dev/null 2>&1"))
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "rule-providers-file-manage"))
 end
 

@@ -4,13 +4,13 @@
 . /usr/share/openclash/uci.sh
 
 set_lock() {
-   exec 881>"/tmp/lock/openclash_history_get.lock" 2>/dev/null
+   exec 881>"/tmp/lock/openclash${OC_SFX}_history_get.lock" 2>/dev/null
    flock -x 881 2>/dev/null
 }
 
 del_lock() {
    flock -u 881 2>/dev/null
-   rm -rf "/tmp/lock/openclash_history_get.lock" 2>/dev/null
+   rm -rf "/tmp/lock/openclash${OC_SFX}_history_get.lock" 2>/dev/null
 }
 
 close_all_conection() {
@@ -36,22 +36,22 @@ fi
 CONFIG_FILE=$(unify_ps_cfgname)
 CONFIG_NAME=$(echo "$CONFIG_FILE" |awk -F '/' '{print $4}' 2>/dev/null)
 small_flash_memory=$(uci_get_config "small_flash_memory")
-HISTORY_PATH_OLD="/etc/openclash/history/${CONFIG_NAME%.*}"
-HISTORY_PATH="/etc/openclash/history/${CONFIG_NAME%.*}.db"
+HISTORY_PATH_OLD="${OC_ETC}/history/${CONFIG_NAME%.*}"
+HISTORY_PATH="${OC_ETC}/history/${CONFIG_NAME%.*}.db"
 core_version=$(uci_get_config "core_version" || echo 0)
-CACHE_PATH_OLD="/etc/openclash/.cache"
+CACHE_PATH_OLD="${OC_ETC}/.cache"
 source "/etc/openwrt_release"
 
 if [ -z "$CONFIG_FILE" ] || [ ! -f "$CONFIG_FILE" ]; then
    CONFIG_FILE=$(uci_get_config "config_path")
    CONFIG_NAME=$(echo "$CONFIG_FILE" |awk -F '/' '{print $5}' 2>/dev/null)
-   HISTORY_PATH_OLD="/etc/openclash/history/${CONFIG_NAME%.*}"
-   HISTORY_PATH="/etc/openclash/history/${CONFIG_NAME%.*}.db"
+   HISTORY_PATH_OLD="${OC_ETC}/history/${CONFIG_NAME%.*}"
+   HISTORY_PATH="${OC_ETC}/history/${CONFIG_NAME%.*}.db"
 fi
 
-if [ -n "$(pidof clash)" ] && [ -f "$CONFIG_FILE" ]; then
+if [ -n "$(oc_core_pids)" ] && [ -f "$CONFIG_FILE" ]; then
    if [ "$small_flash_memory" == "1" ] || [ -n "$(echo $core_version |grep mips)" ] || [ -n "$(echo $DISTRIB_ARCH |grep mips)" ] || [ -n "$(rm -f /var/lock/opkg.lock && opkg status libc 2>/dev/null |grep 'Architecture' |awk -F ': ' '{print $2}' |grep mips)" ] || [ -n "$(rm -f /lib/apk/db/lock && apk list libc 2>/dev/null |grep mips)" ]; then
-      CACHE_PATH="/tmp/etc/openclash/cache.db"
+      CACHE_PATH="/tmp${OC_ETC}/cache.db"
       if [ -f "$CACHE_PATH" ]; then
          cmp -s "$CACHE_PATH" "$HISTORY_PATH"
          if [ "$?" -ne "0" ]; then
