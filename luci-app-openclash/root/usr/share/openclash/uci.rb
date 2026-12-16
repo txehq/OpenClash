@@ -478,9 +478,11 @@ module UCI
   # of one `cat >> file <<EOF` plus one uci lookup per option line, the fragment files and
   # the merge below are the ones the shell driver used, the file stays the same.
 
-  SERVERS_FILE = '/tmp/yaml_servers.yaml'
-  PROVIDERS_FILE = '/tmp/yaml_provider.yaml'
-  GROUPS_FILE = '/tmp/yaml_groups.yaml'
+  # per instance, like LOG_FILES: yml_groups_set.sh writes /tmp/yaml${OC_SFX}_groups.yaml,
+  # and the cleanup glob of instance 1 (/tmp/yaml_[!0-9]*) skips /tmp/yaml_N_* (TXE-12019)
+  SERVERS_FILE = "/tmp/yaml#{OC_SFX}_servers.yaml".freeze
+  PROVIDERS_FILE = "/tmp/yaml#{OC_SFX}_provider.yaml".freeze
+  GROUPS_FILE = "/tmp/yaml#{OC_SFX}_groups.yaml".freeze
 
   PROXY_FILE_KEYS = [
     ['proxies', SERVERS_FILE],
@@ -755,7 +757,7 @@ module UCI
     PROXY_FILE_KEYS.each { |_, path| File.delete(path) if File.exist?(path) }
   end
 
-  # `cat $SERVER_FILE $PROXY_PROVIDER_FILE /tmp/yaml_groups.yaml > $CONFIG_FILE`
+  # `cat $SERVER_FILE $PROXY_PROVIDER_FILE $GROUP_FILE > $CONFIG_FILE`
   def concatenate_fragments(config_file)
     return unless File.exist?(config_file)
     body = PROXY_FILE_KEYS.map { |_, path| File.exist?(path) ? File.read(path) : '' }.join

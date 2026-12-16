@@ -15,7 +15,7 @@ del_lock() {
 
 set_lock
 GROUP_FILE="/tmp/yaml${OC_SFX}_groups.yaml"
-CFG_FILE="/etc/config/openclash"
+CFG_FILE="/etc/config/${OC_UCI}"
 CONFIG_FILE=$(uci_get_config "config_path")
 CONFIG_NAME=$(echo "$CONFIG_FILE" |awk -F '/' '{print $5}' 2>/dev/null)
 UPDATE_CONFIG_FILE=$1
