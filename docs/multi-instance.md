@@ -115,10 +115,30 @@ instance:
 
 A new instance starts from the package's default UCI file, disabled, with every
 port moved by `100 * (N - 1)` (instance 2: redir 7992, tproxy 7995, mixed 7993,
-socks 7991, http 7990, DNS 7974, API 9190), fake-ip range `198.19.0.1/18` for
-instance 2 and the next /18 of `198.19.0.0/16` for instances 3..5,
-`router_self_proxy=0` and `enable_redirect_dns=0`. Its `custom/` and
-`overwrite/` start as copies of instance 1's.
+socks 7991, http 7990, DNS 7974, API 9190), its own /19 of `198.19.0.0/16` as
+fake-ip range (`198.19.((N - 2) * 32).1/19`: instance 2 `198.19.0.1/19`, instance 9
+`198.19.224.1/19`; instance 1 keeps `198.18.0.1/16`), `router_self_proxy=0` and
+`enable_redirect_dns=0`. Its `custom/` and `overwrite/` start as copies of
+instance 1's, except the custom firewall script, which starts as the stock empty
+one (below). "Restore defaults" on instance N (`openclash_instance.sh reset N`)
+returns to these defaults and keeps the source CIDRs.
+
+### Custom firewall rules
+
+`custom/openclash_custom_firewall_rules.sh` runs as its own process. The init
+script starts it with `/usr/share/openclash/nft-bin` first on `PATH`, so its
+`nft` commands go through the same mapping as the init script's own (`nft.sh`):
+on instance N, chains and sets get the `ocN_` prefix, comments the `[ocN]` tag,
+and rules added to the prerouting-side fw4 chains the source guard. Write the
+script with instance 1 names (`localnetwork`, `openclash`, ...) for every
+instance. A new instance starts with the stock script, not instance 1's, so
+instance 1's custom rules are not copied to it.
+
+### Shared core
+
+The core in `/etc/openclash/core` serves every instance. "Remove all cores" is
+refused on instances 2..9, and the core backup always archives
+`/etc/openclash/core`.
 
 ### LuCI
 

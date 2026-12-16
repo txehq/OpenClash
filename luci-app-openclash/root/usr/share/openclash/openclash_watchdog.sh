@@ -3,6 +3,8 @@
 . /lib/functions.sh
 . /usr/share/openclash/openclash_ps.sh
 . /usr/share/openclash/uci.sh
+# nft() maps localnetwork, openclash_upnp... to the ocN_ names of instance N (TXE-12019)
+. /usr/share/openclash/nft.sh
 
 LOG_FILE="/tmp/openclash${OC_SFX}.log"
 CLASH="${OC_ETC}/clash"
@@ -15,7 +17,9 @@ STREAM_AUTO_SELECT=0
 FIREWALL_RELOAD=0
 MAX_FIREWALL_RELOAD=3
 FW4=$(command -v fw4)
-PROXY_FWMARK="0x162"
+# fwmark and route table of this instance: 0x162 (354) + N - 1, as in the init (TXE-12019)
+PROXY_FWMARK=$(printf "0x%x" $((0x162 + OC_INSTANCE - 1)))
+PROXY_ROUTE_TABLE=$((0x162 + OC_INSTANCE - 1))
 
 ## Skip Proxies Address
 skip_proxies_address()
@@ -33,13 +37,13 @@ def write_ips_set(ips)
       next if ip.nil? or ip.empty?
       if ip.match(REG4) then
          if firewall_v == 'nft' then
-            set_commands << 'nft add element inet fw4 localnetwork { \"' + ip + '\" } 2>/dev/null'
+            set_commands << 'nft add element inet fw4 ${OC_NFT_PFX}localnetwork { \"' + ip + '\" } 2>/dev/null'
          else
             set_commands << 'ipset add localnetwork \"' + ip + '\" 2>/dev/null'
          end
       elsif ip.match(REG6) then
          if firewall_v == 'nft' then
-            set_commands << 'nft add element inet fw4 localnetwork6 { \"' + ip + '\" } 2>/dev/null'
+            set_commands << 'nft add element inet fw4 ${OC_NFT_PFX}localnetwork6 { \"' + ip + '\" } 2>/dev/null'
          else
             set_commands << 'ipset add localnetwork6 \"' + ip + '\" 2>/dev/null'
          end
@@ -276,7 +280,7 @@ fi
          LOG_WATCHDOG "Setting Firewall For Rules Order..."
          ${OC_INIT} reload "firewall"
          let FIREWALL_RELOAD++
-      elif [ -n "$(ip link show utun 2>/dev/null)" ] && [ -n "$(ip rule show 2>/dev/null | grep "fwmark $PROXY_FWMARK")" ] && [ -z "$(ip route list table 354)" ]; then
+      elif [ -n "$(ip link show utun 2>/dev/null)" ] && [ -n "$(ip rule show 2>/dev/null | grep "fwmark $PROXY_FWMARK")" ] && [ -z "$(ip route list table $PROXY_ROUTE_TABLE)" ]; then
          ## 路由表检查
          LOG_WATCHDOG "Setting Firewall For IP Rules Table Recreate..."
          ${OC_INIT} reload "firewall"

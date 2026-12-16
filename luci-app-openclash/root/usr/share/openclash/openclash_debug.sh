@@ -584,8 +584,8 @@ ip route list >> "$DEBUG_LOG" 2>/dev/null
 echo "\`\`\`" >> "$DEBUG_LOG"
 echo "" >> "$DEBUG_LOG"
 echo "\`\`\`bash" >> "$DEBUG_LOG"
-echo "# ip route list table 354" >> "$DEBUG_LOG"
-ip route list table 354 >> "$DEBUG_LOG" 2>/dev/null
+echo "# ip route list table $((354 + OC_INSTANCE - 1))" >> "$DEBUG_LOG"
+ip route list table $((354 + OC_INSTANCE - 1)) >> "$DEBUG_LOG" 2>/dev/null
 echo "\`\`\`" >> "$DEBUG_LOG"
 echo "" >> "$DEBUG_LOG"
 echo "\`\`\`bash" >> "$DEBUG_LOG"
@@ -606,8 +606,8 @@ ip -6 route list >> "$DEBUG_LOG" 2>/dev/null
 echo "\`\`\`" >> "$DEBUG_LOG"
 echo "" >> "$DEBUG_LOG"
 echo "\`\`\`bash" >> "$DEBUG_LOG"
-echo "# ip -6 route list table 354" >> "$DEBUG_LOG"
-ip -6 route list table 354 >> "$DEBUG_LOG" 2>/dev/null
+echo "# ip -6 route list table $((354 + OC_INSTANCE - 1))" >> "$DEBUG_LOG"
+ip -6 route list table $((354 + OC_INSTANCE - 1)) >> "$DEBUG_LOG" 2>/dev/null
 echo "\`\`\`" >> "$DEBUG_LOG"
 echo "" >> "$DEBUG_LOG"
 echo "\`\`\`bash" >> "$DEBUG_LOG"

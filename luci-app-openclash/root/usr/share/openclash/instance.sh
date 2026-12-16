@@ -29,7 +29,7 @@ OC_SHARED_ETC="/etc/openclash"
 OC_INIT="/etc/init.d/openclash${OC_SFX}"
 OC_SERVICE="openclash${OC_SFX}"
 OC_INSTANCE_LOADED="$OC_INSTANCE"
-export OC_SFX OC_UCI OC_ETC OC_INIT OC_SERVICE
+export OC_SFX OC_UCI OC_ETC OC_INIT OC_SERVICE OC_NFT_PFX OC_NFT_TAG
 
 # Files of /etc/openclash every instance shares; instance N's home links them.
 OC_SHARED_FILES="core Country.mmdb GeoSite.dat GeoIP.dat geosite.dat geoip.dat ASN.mmdb GeoLite2-ASN.mmdb Model.bin china_ip_route.ipset china_ip6_route.ipset accelerated-domains.china.conf"
