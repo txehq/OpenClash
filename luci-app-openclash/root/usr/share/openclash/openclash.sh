@@ -42,7 +42,7 @@ urlencode() {
 }
 
 kill_streaming_unlock() {
-   streaming_unlock_pids=$(unify_ps_pids "openclash_streaming_unlock.lua")
+   streaming_unlock_pids=$(unify_ps_instance_pids "openclash_streaming_unlock.lua")
    for streaming_unlock_pid in $streaming_unlock_pids; do
       kill -9 "$streaming_unlock_pid" >/dev/null 2>&1
    done >/dev/null 2>&1

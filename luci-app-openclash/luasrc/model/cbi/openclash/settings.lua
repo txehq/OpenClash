@@ -1363,7 +1363,7 @@ end
 o.default = "0"
 
 ---- Dashboard Settings
-local cn_port=SYS.exec("uci get openclash.config.cn_port 2>/dev/null |tr -d '\n'")
+local cn_port=SYS.exec("uci get " .. OCI.pkg() .. ".config.cn_port 2>/dev/null |tr -d '\n'")
 o = s:taboption("dashboard", Value, "cn_port")
 o.title = translate("Dashboard Port")
 o.default = "9090"

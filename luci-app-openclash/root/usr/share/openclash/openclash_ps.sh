@@ -19,6 +19,16 @@ unify_ps_pids() {
    fi
 }
 
+# unify_ps_pids of the processes started for this instance: their OC_INSTANCE, 1 when
+# unset (TXE-12019); a script run by every instance must not stop the other instances' copies
+unify_ps_instance_pids() {
+   local pid inst
+   for pid in $(unify_ps_pids "$1"); do
+      inst=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^OC_INSTANCE=//p')
+      [ "${inst:-1}" = "${OC_INSTANCE:-1}" ] && echo "$pid"
+   done
+}
+
 unify_ps_prevent() {
    if [ "$(ps --version 2>&1 |grep -c procps-ng)" -eq 1 ]; then
       echo "$(ps -efw |grep -v grep |grep -c "${OC_INIT} ")"

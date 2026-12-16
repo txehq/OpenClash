@@ -173,7 +173,8 @@ load_ip_route_pass() {
    local settype nftflag
    if dnsmasq --version | grep -q 'Compile time options:.* nftset'; then
       settype="nftset"
-      nftflag="inet#fw4#"
+      # the set of this instance: china_ip_route_pass is oc2_china_ip_route_pass for instance 2
+      nftflag="inet#fw4#${OC_NFT_PFX}"
    else
       settype="ipset"
       [ -n "$FW4" ] && LOG_WARN "Dnsmasq not Support nftset, Use ipset..."
@@ -4017,7 +4018,7 @@ stop_service()
 
       LOG_OUT "Step 3: Close The OpenClash Services..."
       for process in "openclash_streaming_unlock.lua"; do
-         pids=$(unify_ps_pids "$process")
+         pids=$(unify_ps_instance_pids "$process")
          if [ -n "$pids" ]; then
             for pid in $pids; do
                kill -9 "$pid"
