@@ -62,6 +62,67 @@ function M.start_log(n)
 	return M.tmp(n) .. "_start.log"
 end
 
+---------------------------------------------------------------------------------------
+-- Processes of one instance. A global "pidof clash" or "kill every *clash*" would see or
+-- stop every instance; these match the instance instead.
+
+local function read_file(path)
+	local f = io.open(path, "rb")
+	if not f then return nil end
+	local s = f:read("*a")
+	f:close()
+	return s
+end
+
+local function proc_pids()
+	local out = {}
+	local it = nfs.dir("/proc")
+	if not it then return out end
+	for e in it do
+		if e:match("^%d+$") then out[#out + 1] = tonumber(e) end
+	end
+	return out
+end
+
+-- the instance a process runs for: its OC_INSTANCE, 1 when unset (upstream scripts)
+local function proc_instance(pid)
+	local env = read_file("/proc/" .. pid .. "/environ") or ""
+	return num(("\0" .. env):match("%zOC_INSTANCE=(%d)%z")) or 1
+end
+
+-- pids of the core of instance n: the clash process started with "-d <its home> -f"
+function M.core_pids(n)
+	n = num(n) or M.current()
+	local home, pids = M.etc(n), {}
+	for _, pid in ipairs(proc_pids()) do
+		if (read_file("/proc/" .. pid .. "/comm") or ""):match("^clash%s*$") then
+			local args = (read_file("/proc/" .. pid .. "/cmdline") or ""):gsub("%z", " ")
+			if args:find(" -d " .. home .. " -f ", 1, true) then pids[#pids + 1] = pid end
+		end
+	end
+	return pids
+end
+
+function M.core_running(n)
+	return #M.core_pids(n) > 0
+end
+
+-- pids of instance n: its core, its init script runs and the OpenClash helper scripts
+-- (watchdog, openclash.sh, streaming unlock...) started for it; never the caller itself
+function M.pids(n)
+	n = num(n) or M.current()
+	local self, init, pids = nixio.getpid(), M.init(n), M.core_pids(n)
+	for _, pid in ipairs(proc_pids()) do
+		if pid ~= self then
+			local args = (read_file("/proc/" .. pid .. "/cmdline") or ""):gsub("%z", " ")
+			local own_init = (" " .. args .. " "):find(" " .. init .. " ", 1, true)
+			local helper = args:find("/usr/share/openclash/", 1, true) and proc_instance(pid) == n
+			if own_init or helper then pids[#pids + 1] = pid end
+		end
+	end
+	return pids
+end
+
 function M.exists(n)
 	n = num(n)
 	if not n then return false end

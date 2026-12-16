@@ -155,22 +155,31 @@ else
 	meta_core_path="/tmp/etc/openclash/core/clash_meta"
 end
 
+-- the core of the selected instance, not any clash process (TXE-12019)
 local function is_running()
-	return SYS.call("pidof clash >/dev/null") == 0
+	return OCI.core_running()
 end
 
 -- the procd instance state is the authority after an init.d restart, pidof can still
 -- see a dying process; nil means ubus itself is unavailable
 local function service_running()
-	local out = SYS.exec("ubus call service list '{\"name\":\"openclash\"}' 2>/dev/null")
+	local svc = OCI.service()
+	local out = SYS.exec("ubus call service list '{\"name\":\"" .. svc .. "\"}' 2>/dev/null")
 	if not out or out == "" then
 		return nil
 	end
 	local ok, data = pcall(json.parse, out)
-	if not ok or type(data) ~= "table" or type(data.openclash) ~= "table" then
+	if not ok or type(data) ~= "table" then
 		return nil
 	end
-	local instances = data.openclash.instances
+	-- ubus answers {} for a service procd does not know, i.e. a stopped instance
+	if type(data[svc]) ~= "table" then
+		if next(data) == nil then
+			return false
+		end
+		return nil
+	end
+	local instances = data[svc].instances
 	if type(instances) ~= "table" then
 		return false
 	end
@@ -185,7 +194,8 @@ end
 -- the config dir depends on the selected instance, see config_path_name()
 
 local function is_start()
-	return process_status(OCI.init())
+	-- the trailing space keeps /etc/init.d/openclash from matching openclash_N
+	return process_status(OCI.init() .. " ")
 end
 
 local function cn_port()
@@ -501,6 +511,13 @@ function action_update_config()
 end
 
 function action_restore_config()
+	if OCI.current() ~= 1 then
+		-- instance N: its own defaults (ports, fake-ip range, source CIDRs kept); the stock
+		-- file of instance 1 would give it instance 1's ports, and its data files are links
+		-- to the shared ones (TXE-12019)
+		SYS.call("/usr/share/openclash/openclash_instance.sh reset " .. OCI.current() .. " >/dev/null 2>&1 &")
+		return
+	end
 	uci:set(OCI.pkg(), "config", "enable", "0")
 	uci:commit(OCI.pkg())
 	SYS.call(("mkdir -p " .. OCI.etc() .. "/custom >/dev/null 2>&1"))
@@ -519,6 +536,12 @@ function action_restore_config()
 end
 
 function action_remove_all_core()
+	-- the core is shared: /etc/openclash_N/core links to /etc/openclash/core, so only
+	-- instance 1 may remove it (TXE-12019)
+	if OCI.current() ~= 1 then
+		HTTP.status(403, "The core is shared by every instance, remove it from instance 1")
+		return
+	end
 	SYS.call(("rm -rf " .. OCI.etc() .. "/core/* >/dev/null 2>&1"))
 end
 
@@ -1895,6 +1918,15 @@ function action_start()
 	if type(patterns) == "string" then
 		patterns = { patterns }
 	end
+	if patterns then
+		-- the init script of the selected instance only: "/etc/init.d/openclash " is not
+		-- "/etc/init.d/openclash_2 " (TXE-12019)
+		local own, sfx = {}, OCI.sfx()
+		for i, p in ipairs(patterns) do
+			own[i] = (p == "/etc/init.d/[o]penclash" or p == "/etc/init\\.d/[o]penclash") and (p .. sfx .. " ") or p
+		end
+		patterns = own
+	end
 
 	local cmd
 	if patterns then
@@ -2362,7 +2394,8 @@ function action_backup_only_config()
 end
 
 function action_backup_only_core()
-	local reader = ltn12_popen(("exec tar -C '" .. OCI.etc() .. "' -cz './core' 2>/dev/null"))
+	-- the shared core of every instance, never the link in /etc/openclash_N (TXE-12019)
+	local reader = ltn12_popen(("exec tar -C '" .. OCI.etc(1) .. "' -cz './core' 2>/dev/null"))
 
 	HTTP.header(
 		'Content-Disposition', 'attachment; filename="Backup-OpenClash-Cores-%s-%s-%s.tar.gz"' %{
@@ -4730,9 +4763,12 @@ local function is_safe_filename(filename)
 	return filename and filename:match("^[%w%._%-]+$") and not filename:match("^%.")
 end
 
+-- stray processes of the selected instance only: its core, init runs and helper scripts;
+-- the other instances keep running (TXE-12019)
 local function kill_process()
-	local cmd = string.format("%s |grep -E 'openclash|clash|mihomo' |grep -v grep |awk '{print $1}' |xargs -r kill -9 >/dev/null 2>&1", fs.ps_cmd())
-	SYS.call(cmd)
+	for _, pid in ipairs(OCI.pids()) do
+		pcall(nixio.kill, pid, 9)
+	end
 end
 
 function action_oc_action()

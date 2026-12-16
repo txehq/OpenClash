@@ -2,6 +2,7 @@
 # Adds or removes an OpenClash instance (TXE-12019, docs/multi-instance.md).
 #   openclash_instance.sh add [n]   create instance n (default: the smallest free number)
 #   openclash_instance.sh remove n  stop and delete instance n (instance 1 cannot be removed)
+#   openclash_instance.sh reset n   back to the defaults of instance n, source CIDRs kept
 #   openclash_instance.sh backup|restore  keep instances 2..9 across a package upgrade
 # add and remove print the instance number on success.
 
@@ -34,13 +35,12 @@ install_service() {
    printf '{\n\t"config": "openclash_%s",\n\t"init": "openclash_%s"\n}\n' "$n" "$n" > "/usr/share/ucitrack/luci-app-openclash_$n.json"
 }
 
-add_instance() {
-   local n="$1" home kv key val
-   [ -z "$n" ] && n=$(lua /usr/share/openclash/openclash_instance.lua next) || true
-   case "$n" in [2-9]) ;; *) die "no free instance number (2..9)" ;; esac
-   [ -f "/etc/config/openclash_$n" ] && die "instance $n already exists"
-   [ -f "$DEFAULT_UCI" ] || die "missing $DEFAULT_UCI"
-
+# A fresh UCI file for instance n: the stock file with the defaults of instance n
+# (disabled, own ports and fake-ip range, no router-self proxy or dnsmasq redirect).
+# The source CIDRs given as arguments are kept.
+init_uci() {
+   local n="$1" key val cidr
+   shift
    cp -f "$DEFAULT_UCI" "/etc/config/openclash_$n" || die "cannot write /etc/config/openclash_$n"
    chmod 0644 "/etc/config/openclash_$n"
    uci -q batch <<-EOF
@@ -55,12 +55,53 @@ add_instance() {
       [ -n "$key" ] && uci -q set "openclash_$n.config.$key=$val"
    done
    uci -q commit "openclash_$n"
+   for cidr in "$@"; do
+      uci -q add_list "openclash_$n.config.instance_src_cidr=$cidr"
+   done
+   uci -q commit "openclash_$n"
+}
+
+# The stock custom firewall script: instance 1's script was written for instance 1
+# (docs/multi-instance.md, Custom firewall rules).
+stock_firewall_script() {
+   local home="$1"
+   [ -f /usr/share/openclash/backup/openclash_custom_firewall_rules.sh ] && \
+      cp -f /usr/share/openclash/backup/openclash_custom_firewall_rules.sh "$home/custom/openclash_custom_firewall_rules.sh"
+}
+
+reset_instance() {
+   local n="$1" cidrs
+   case "$n" in [2-9]) ;; *) die "reset is for instances 2..9" ;; esac
+   [ -f "/etc/config/openclash_$n" ] || die "instance $n does not exist"
+   [ -f "$DEFAULT_UCI" ] || die "missing $DEFAULT_UCI"
+   cidrs=$(uci -q get "openclash_$n.config.instance_src_cidr")
+   uci -q set "openclash_$n.config.enable=0"; uci -q commit "openclash_$n"
+   "/etc/init.d/openclash_$n" stop >/dev/null 2>&1
+   init_uci "$n" $cidrs
+   mkdir -p "/etc/openclash_$n/custom" "/etc/openclash_$n/overwrite" "/etc/openclash_$n/rule_provider"
+   cp -f /usr/share/openclash/backup/openclash_custom* "/etc/openclash_$n/custom/" 2>/dev/null
+   cp -f /usr/share/openclash/backup/overwrite/default "/etc/openclash_$n/overwrite/default" 2>/dev/null
+   cp -f /usr/share/openclash/backup/oc-cn-domain.mrs "/etc/openclash_$n/rule_provider/oc-cn-domain.mrs" 2>/dev/null
+   rm -rf "/etc/openclash_$n/history/"*
+   oc_instance_link_shared "$n"
+   echo "$n"
+}
+
+add_instance() {
+   local n="$1" home kv key val
+   [ -z "$n" ] && n=$(lua /usr/share/openclash/openclash_instance.lua next) || true
+   case "$n" in [2-9]) ;; *) die "no free instance number (2..9)" ;; esac
+   [ -f "/etc/config/openclash_$n" ] && die "instance $n already exists"
+   [ -f "$DEFAULT_UCI" ] || die "missing $DEFAULT_UCI"
+
+   init_uci "$n"
 
    home="/etc/openclash_$n"
    mkdir -p "$home"
    for d in custom overwrite; do
       [ -d "/etc/openclash/$d" ] && [ ! -d "$home/$d" ] && cp -a "/etc/openclash/$d" "$home/$d"
    done
+   stock_firewall_script "$home"
    oc_instance_link_shared "$n"
 
    install_service "$n"
@@ -129,7 +170,8 @@ restore_instances() {
 case "$1" in
    add) add_instance "$2" ;;
    remove) remove_instance "$2" ;;
+   reset) reset_instance "$2" ;;
    backup) backup_instances ;;
    restore) restore_instances ;;
-   *) die "usage: $0 add [n] | remove <n> | backup | restore" ;;
+   *) die "usage: $0 add [n] | remove <n> | reset <n> | backup | restore" ;;
 esac
