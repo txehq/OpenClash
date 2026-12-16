@@ -406,8 +406,10 @@ function M.defaults(n)
 		socks_port = 7891 + off, http_port = 7890 + off, dns_port = 7874 + off,
 		cn_port = 9090 + off,
 	}
-	if n >= 2 and n <= 5 then
-		d.fakeip_range = string.format("198.19.%d.1/18", (n - 2) * 64)
+	-- instance 1 keeps the upstream 198.18.0.1/16; instances 2..9 split 198.19.0.0/16 into
+	-- eight /19 (8190 addresses each), one per instance
+	if n >= 2 and n <= M.MAX then
+		d.fakeip_range = string.format("198.19.%d.1/19", (n - 2) * 32)
 	end
 	return d
 end
