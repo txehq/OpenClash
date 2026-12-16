@@ -1,0 +1,177 @@
+#!/bin/sh
+# Multi-instance regression checks (TXE-12019, docs/multi-instance.md), one per review finding
+# of PR #1. Run on an OpenWrt 24.10 test router with this package and two instances set up by
+# setup.sh; never on a production router. A firewall reload drops ssh sessions, so start it
+# detached and read the output file afterwards:
+#   setsid sh /root/mi-tests/run.sh [test...] > /tmp/mi-tests.out 2>&1 &
+# Each test prints one PASS or FAIL line with the reason.
+
+D=$(dirname "$0")
+. "$D/lib.sh"
+
+t01_kill_scope() {
+   # stopping instance 2 from LuCI must leave instance 1's core alone
+   T=t01; luci_login
+   wait_core 2 up 60
+   local p1 p1b
+   p1=$(core_pid 1)
+   luci 2 "action?action=stop" >/dev/null
+   wait_core 2 down 30
+   sleep 3
+   p1b=$(core_pid 1)
+   if [ -n "$p1" ] && [ "$p1" = "$p1b" ]; then pass "instance 1 core pid $p1 -> $p1b (unchanged)"
+   else fail "instance 1 core pid $p1 -> ${p1b:-none} after stopping instance 2"; fi
+   luci 2 "action?action=start" >/dev/null
+   wait_core 2 up 90
+}
+
+t02_group_fragments() {
+   # the groups fragment written for instance 2 must be the one its merge reads
+   T=t02
+   local gf cfg
+   gf=$(OC_INSTANCE=2 sh -c '. /usr/share/openclash/instance.sh; echo "/tmp/yaml${OC_SFX}_groups.yaml"')
+   cfg=/tmp/mi-t02.yaml
+   printf 'proxies:\n- {name: n1, type: socks5, server: 127.0.0.1, port: 1}\nproxy-groups:\n- {name: OLD, type: select, proxies: [n1]}\n' > "$cfg"
+   printf 'proxy-groups:\n- {name: NEW, type: select, proxies: [DIRECT]}\n' > "$gf"
+   OC_INSTANCE=2 sh -c '. /usr/share/openclash/instance.sh; ruby -ryaml -rYAML -I /usr/share/openclash -E UTF-8 -e "require %q(uci); UCI.send(:merge_fragments, ARGV[0])" '"$cfg"
+   if grep -q 'name: NEW' "$cfg"; then pass "proxy-groups of $gf merged into the config"
+   else fail "proxy-groups after merge: $(grep -c 'proxy-groups' "$cfg") (NEW group from $gf missing)"; fi
+   rm -f "$cfg" "$gf"
+}
+
+t03_tmp_names() {
+   # instance 1's cleanup glob must not reach the temp files of instance 2
+   T=t03
+   local f bad=""
+   for f in groups servers provider; do
+      name=$(OC_INSTANCE=2 sh -c '. /usr/share/openclash/instance.sh; ruby -I /usr/share/openclash -e "require %q(uci); puts UCI::'"$(echo $f | tr a-z A-Z | sed 's/PROVIDER/PROVIDERS/')"'_FILE"')
+      case "$name" in /tmp/yaml_[!0-9]*) bad="$bad $name" ;; esac
+   done
+   [ -z "$bad" ] && pass "instance 2 fragment files are outside /tmp/yaml_[!0-9]*" || fail "instance 2 fragment files matched by instance 1's rm glob:$bad"
+}
+
+t04_overwrite_modules() {
+   # an enabled overwrite module of instance 2 must be processed at its start
+   T=t04
+   echo '# t04 test module, does nothing' > /etc/openclash_2/overwrite/t04mod
+   uci -q delete openclash_2.t04mod
+   uci set openclash_2.t04mod=config_overwrite
+   uci set openclash_2.t04mod.name=t04mod
+   uci set openclash_2.t04mod.enable=1
+   uci set openclash_2.t04mod.order=9
+   uci add_list openclash_2.t04mod.config=all
+   uci commit openclash_2
+   : > /tmp/openclash_2.log
+   /etc/init.d/openclash_2 restart >/dev/null 2>&1
+   wait_core 2 up 90
+   if grep -q 'Processing Overwrite Module【t04mod】' /tmp/openclash_2.log; then pass "module t04mod processed by instance 2"
+   else fail "no 'Processing Overwrite Module【t04mod】' in /tmp/openclash_2.log"; fi
+   uci delete openclash_2.t04mod; uci commit openclash_2
+   rm -f /etc/openclash_2/overwrite/t04mod
+}
+
+t05_quick_start_file() {
+   # instance 2's quick-start record must watch its own UCI file
+   T=t05
+   local first i=0
+   # the start rewrites the file: wait for it after the restart of the test before
+   while [ "$i" -lt 60 ]; do
+      [ -s /tmp/openclash_2.change ] && [ -n "$(ubus call service list '{"name":"openclash_2"}' | grep '"running": true')" ] && break
+      sleep 1; i=$((i + 1))
+   done
+   first=$(head -1 /tmp/openclash_2.change 2>/dev/null | sed 's/ #edited time#.*//')
+   [ "$first" = "/etc/config/openclash_2" ] && pass "/tmp/openclash_2.change watches $first" || fail "/tmp/openclash_2.change watches '$first'"
+}
+
+t06_watchdog_sets() {
+   # instance 2's watchdog puts the servers of its proxies into oc2_localnetwork, the set
+   # its rules read, not into instance 1's localnetwork
+   T=t06
+   local cfg=/etc/openclash_2/config/b.yaml ip=203.0.113.7 i=0
+   uci set openclash_2.config.skip_proxy_address=1; uci commit openclash_2
+   grep -q "$ip" "$cfg" || sed -i "s/^proxies:$/proxies:\n  - {name: t06-dummy, type: socks5, server: $ip, port: 1080}/" "$cfg"
+   nft delete element inet fw4 localnetwork "{ $ip }" 2>/dev/null
+   restart_wait 2
+   while [ "$i" -lt 90 ]; do
+      nft list set inet fw4 oc2_localnetwork 2>/dev/null | grep -q "$ip" && break
+      sleep 1; i=$((i + 1))
+   done
+   local in2 in1
+   in2=$(nft list set inet fw4 oc2_localnetwork 2>/dev/null | grep -c "$ip")
+   in1=$(nft list set inet fw4 localnetwork 2>/dev/null | grep -c "$ip")
+   if [ "$in2" = 1 ] && [ "$in1" = 0 ]; then pass "proxy server $ip in oc2_localnetwork after ${i}s, not in localnetwork"
+   else fail "proxy server $ip: in oc2_localnetwork=$in2, in instance 1's localnetwork=$in1 (after ${i}s)"; fi
+   sed -i "/t06-dummy/d" "$cfg"
+   uci set openclash_2.config.skip_proxy_address=0; uci commit openclash_2
+   nft delete element inet fw4 localnetwork "{ $ip }" 2>/dev/null
+}
+
+t07_custom_firewall() {
+   # rules of instance 2's custom firewall script are tagged, guarded and not duplicated
+   T=t07
+   local s=/etc/openclash_2/custom/openclash_custom_firewall_rules.sh n tagged
+   cp -f "$s" /tmp/mi-t07.bak
+   cat > "$s" <<'EOS'
+#!/bin/sh
+. /usr/share/openclash/log.sh
+LOG_TIP "Start Add Custom Firewall Rules..."
+nft add rule inet fw4 dstnat ip protocol tcp tcp dport 65000 counter comment '"t07 custom"'
+exit 0
+EOS
+   restart_wait 2; restart_wait 2
+   n=$(nft list chain inet fw4 dstnat | grep -c 't07 custom')
+   tagged=$(nft list chain inet fw4 dstnat | grep 't07 custom' | grep -c 'saddr @oc2_openclash_src.*\[oc2\] t07 custom')
+   if [ "$n" = 1 ] && [ "$tagged" = 1 ]; then pass "one guarded [oc2] rule after two restarts"
+   else fail "$n 't07 custom' rules after two restarts, $tagged guarded and tagged [oc2]"; fi
+   cp -f /tmp/mi-t07.bak "$s"
+   /etc/init.d/openclash_2 restart >/dev/null 2>&1; wait_core 2 up 90
+   nft -a list chain inet fw4 dstnat | grep 't07 custom' | sed 's/.*# handle //' | while read -r h; do nft delete rule inet fw4 dstnat handle "$h"; done
+}
+
+t08_running_state() {
+   # with instance 2 stopped and instance 1 running, instance 2 reports not running
+   T=t08; luci_login
+   /etc/init.d/openclash_2 stop >/dev/null 2>&1; wait_core 2 down 30
+   local out
+   out=$(luci 2 runtime_stats)
+   case "$out" in
+      *'"online": false'*'"service_running": false'*|*'"service_running": false'*'"online": false'*) pass "runtime_stats of stopped instance 2: $out" ;;
+      *) fail "runtime_stats of stopped instance 2: $out" ;;
+   esac
+   /etc/init.d/openclash_2 start >/dev/null 2>&1; wait_core 2 up 90
+}
+
+t09_shared_core() {
+   # "remove all cores" on instance 2 must not empty the shared core directory
+   T=t09; luci_login
+   cp -a /etc/openclash/core /tmp/mi-t09-core
+   touch /etc/openclash/core/t09_marker
+   luci 2 remove_all_core >/dev/null
+   if [ -f /etc/openclash/core/t09_marker ] && [ -f /etc/openclash/core/clash_meta ]; then pass "shared /etc/openclash/core kept"
+   else fail "shared /etc/openclash/core emptied by instance 2: $(ls /etc/openclash/core | tr '\n' ' ')"; fi
+   rm -rf /etc/openclash/core; mv /tmp/mi-t09-core /etc/openclash/core
+   rm -f /etc/openclash/core/t09_marker
+   local sz
+   sz=$(luci 2 backup_only_core | wc -c)
+   [ "$sz" -gt 100000 ] && pass "core backup from instance 2 holds the core ($sz bytes)" || fail "core backup from instance 2 is $sz bytes"
+}
+
+t10_fakeip_defaults() {
+   # every instance number gets a fake-ip range that overlaps no other default
+   T=t10
+   local out
+   out=$(lua -e '
+      package.path = "/usr/lib/lua/?.lua;" .. package.path
+      local OCI = require "luci.openclash_instance"
+      local r = { [1] = "198.18.0.1/16" }
+      for n = 2, OCI.MAX do r[n] = OCI.defaults(n).fakeip_range or "198.18.0.1/16" end
+      for a = 1, OCI.MAX do for b = a + 1, OCI.MAX do
+         if OCI.cidr_overlap(r[a], r[b]) then print(a .. ":" .. r[a] .. " overlaps " .. b .. ":" .. r[b]) end
+      end end')
+   [ -z "$out" ] && pass "fake-ip defaults 1..9 distinct" || fail "$(echo "$out" | head -3 | tr '\n' ';')"
+}
+
+# t01 and t09 last: on a broken build they stop every core or empty the shared core
+TESTS="${*:-t02_group_fragments t03_tmp_names t04_overwrite_modules t05_quick_start_file t06_watchdog_sets t07_custom_firewall t08_running_state t10_fakeip_defaults t09_shared_core t01_kill_scope}"
+for t in $TESTS; do "$t"; done
+echo "DONE failures=$FAILS"
