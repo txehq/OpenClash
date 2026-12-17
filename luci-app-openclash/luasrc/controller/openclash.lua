@@ -172,11 +172,8 @@ local function service_running()
 	if not ok or type(data) ~= "table" then
 		return nil
 	end
-	-- ubus answers {} for a service procd does not know, i.e. a stopped instance
+	-- as upstream: a service procd does not know ({}) gives nil, the key is left out
 	if type(data[svc]) ~= "table" then
-		if next(data) == nil then
-			return false
-		end
 		return nil
 	end
 	local instances = data[svc].instances
