@@ -59,26 +59,71 @@ oc_nft_map()
    }'
 }
 
+# an nft call the wrapper cannot map: say so on stderr and in the instance log
+oc_nft_fail()
+{
+   echo "nft (OpenClash instance ${OC_INSTANCE:-1}): $1" >&2
+   echo "$(date "+%Y-%m-%d %H:%M:%S") [Error] nft: $1" >> "/tmp/openclash${OC_SFX}.log"
+}
+
+# nft [options] [commands...] or nft [options] -f <file|-> with the names of this instance.
+# Options keep their order and values (-I dir, -D name=value, -d level, and the --long and
+# --long=value forms); -f, --file and --file= read the file, or stdin for "-" and
+# /dev/stdin; the commands or the file content go through oc_nft_map.
 nft()
 {
    if [ -z "$OC_NFT_PFX" ] && [ "$OC_SRC_GUARD" != "1" ]; then
       "$OC_NFT_BIN" "$@"
       return
    fi
-   local opts="" mapped ret
-   while [ "${1#-}" != "$1" ]; do
-      if [ "$1" = "-f" ]; then
-         mapped="/tmp/openclash${OC_SFX}_nft.$$"
-         oc_nft_map < "$2" > "$mapped"
-         "$OC_NFT_BIN" $opts -f "$mapped"
-         ret=$?
-         rm -f "$mapped"
-         return $ret
+   local count=$# arg file="" from_file=0 cmds="" in_cmds=0 mapped ret
+   # the options are rotated to the end of "$@", the command words collected in $cmds
+   while [ "$count" -gt 0 ]; do
+      arg="$1"; shift; count=$((count - 1))
+      if [ "$in_cmds" = 0 ]; then
+         case "$arg" in
+            -f|--file)
+               [ "$count" -gt 0 ] || { oc_nft_fail "$arg needs a file name"; return 1; }
+               file="$1"; from_file=1; shift; count=$((count - 1)); continue ;;
+            --file=*) file="${arg#--file=}"; from_file=1; continue ;;
+            -f?*) file="${arg#-f}"; from_file=1; continue ;;
+            -I|-D|-d|--includepath|--define|--debug)
+               [ "$count" -gt 0 ] || { oc_nft_fail "$arg needs a value"; return 1; }
+               set -- "$@" "$arg" "$1"; shift; count=$((count - 1)); continue ;;
+            --) set -- "$@" "$arg"; in_cmds=1; continue ;;
+            -?*) set -- "$@" "$arg"; continue ;;
+            *) in_cmds=1 ;;
+         esac
       fi
-      opts="$opts $1"
-      shift
+      cmds="${cmds:+$cmds }$arg"
    done
-   "$OC_NFT_BIN" $opts "$(printf '%s\n' "$*" | oc_nft_map)"
+   if [ "$from_file" = 1 ]; then
+      mapped="/tmp/openclash${OC_SFX}_nft.$$"
+      if [ "$file" = "-" ] || [ "$file" = "/dev/stdin" ]; then
+         oc_nft_map > "$mapped"
+      elif [ -f "$file" ] && [ -r "$file" ]; then
+         oc_nft_map < "$file" > "$mapped"
+      else
+         rm -f "$mapped"
+         oc_nft_fail "cannot read $file"
+         return 1
+      fi
+      ret=$?
+      if [ "$ret" -ne 0 ]; then
+         rm -f "$mapped"
+         oc_nft_fail "cannot map $file"
+         return 1
+      fi
+      "$OC_NFT_BIN" "$@" -f "$mapped"
+      ret=$?
+      rm -f "$mapped"
+      return $ret
+   fi
+   if [ -z "$cmds" ]; then
+      "$OC_NFT_BIN" "$@"
+      return
+   fi
+   "$OC_NFT_BIN" "$@" "$(printf '%s\n' "$cmds" | oc_nft_map)"
 }
 
 # Filters "nft list" output to the rules of this instance: instance 1 owns the untagged
