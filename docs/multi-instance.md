@@ -64,17 +64,34 @@ other.
 ### Source CIDRs
 
 Each instance has a UCI list `config.instance_src_cidr` (IPv4 and IPv6 CIDRs).
+When the list is set, every rule the instance puts in a prerouting-side `fw4`
+chain (`dstnat`, `mangle_prerouting`, `forward`, and its QUIC reject in `input`)
+carries `ip saddr @openclash_src` (or `ip6 saddr @openclash_src6`), so traffic
+from other sources never reaches the instance's chains.
+
 When the list is empty the instance serves every source, as upstream does; that
-is how an upgraded instance 1 behaves. When it is set, every rule the instance
-puts in a prerouting-side `fw4` chain (`dstnat`, `mangle_prerouting`, `forward`,
-and its QUIC reject in `input`) carries `ip saddr @openclash_src` (or
-`ip6 saddr @openclash_src6`), so traffic from other sources never reaches the
-instance's chains.
+is how an upgraded instance 1 behaves. Only instance 1 may stay empty next to
+other instances: it is then the catch-all and serves every source except the
+CIDRs of the other instances. Those are excluded in place, like upstream's
+`lan_ac` return rules: two sets, `openclash_excl` and `openclash_excl6`, and one
+return rule per family as the first rule of each of instance 1's prerouting-side
+chains (`openclash`, `openclash_mangle`, `openclash_dns_redirect`, `openclash_v6`,
+`openclash_mangle_v6`):
+
+```
+ip saddr @openclash_excl counter return comment "OpenClash Instance Exclusion"
+ip6 saddr @openclash_excl6 counter return comment "OpenClash Instance Exclusion"
+```
+
+The sets and rules exist while any instance N exists (`/etc/config/openclash_N`);
+the sets hold the source CIDRs of the instances whose firewall rules are up. So
+instance 1 can keep running, unchanged, while instances are added next to it.
 
 At start, an instance is refused, with the reason in its log, when:
 
-* two instances' source CIDRs overlap, or another instance with an empty list
-  (that is, serving everything) is enabled;
+* its source CIDRs overlap each other or another instance's, or it is instance
+  2..9 with an empty list, or another instance 2..9 with an empty list is
+  enabled;
 * any of its ports (redir, tproxy, mixed, socks, http, DNS, API) is used by
   another instance;
 * its fake-ip range overlaps another instance's;
@@ -83,6 +100,56 @@ At start, an instance is refused, with the reason in its log, when:
 * it is instance 2..9 and uses TUN mode, or runs on iptables (fw3).
 
 The LuCI settings page runs the same check when you save.
+
+### Live source ranges
+
+Source CIDR changes go into the running instances without a restart:
+
+```
+/usr/share/openclash/openclash_instance.sh apply-ranges
+/usr/share/openclash/openclash_instance.sh check-ranges
+```
+
+`apply-ranges` reads every instance's list from UCI and writes, in one `nft -f`
+transaction, the elements of each running instance's `openclash_src` and
+`openclash_src6` sets and, for a catch-all instance 1, the exclusion sets and
+their return rules. It changes no other rule: instance 1's rules keep their
+handles and counters, and no core restarts, so open connections stay up. It
+refuses, and changes nothing, when the lists fail the check above.
+
+It runs:
+
+* on LuCI's Save & Apply of an instance's settings: rpcd commits the change and
+  sends procd a `config.change` event, and every running instance registers a
+  trigger for its own config that runs `/etc/init.d/openclash[_N] reload ranges`.
+  A plain `reload` still does what upstream's does. A failure lands in the
+  instance's log as "Source CIDRs Not Applied";
+* when instance N starts or stops, and when it is removed (`openclash_instance.sh
+  remove N`): the exclusions of instance 1 follow;
+* at the end of every firewall setup (start, restart, firewall reload), so a
+  reboot or `fw4 reload` regenerates the same sets and rules through the same
+  code.
+
+`check-ranges` compares the live firewall with what a full regeneration would
+produce: each running instance's `openclash_src` elements against its UCI list,
+the exclusion sets against the CIDRs of the running instances, the place of the
+exclusion rules (first in each chain, once per family), and the guards of the
+instances' jumps in `dstnat` and `mangle_prerouting`. It prints one `DRIFT:` line
+per difference and exits 1, or exits 0. Elements are compared as address
+intervals, because nft's `auto-merge` joins adjacent CIDRs (`10.40.0.0/16` and
+`10.41.0.0/24` are listed as `10.40.0.0-10.41.0.255`).
+
+Limits:
+
+* A change made with the `uci` CLI sends no event: run `apply-ranges` after it.
+* Switching instance 1 between "no list" (catch-all) and "a list" changes its
+  rules themselves, not only set elements: restart instance 1 for that.
+* Instance 1's few rules directly in fw4's base chains (its QUIC reject in
+  `input` and `forward`, the ICMP reject for fake-ip addresses, and with
+  `lan_ac` its DNS redirect at the top of `dstnat`) carry no exclusion and still
+  apply to every source.
+* An instance started before this version runs the old firewall code until its
+  next start: it has no trigger, so run `apply-ranges` by hand after saving.
 
 ### Firewall (nftables / firewall4)
 
@@ -150,10 +217,47 @@ cannot be removed.
 
 ## Upgrade from upstream 0.48.002
 
-Nothing to do. Instance 1 keeps `/etc/config/openclash`, `/etc/openclash`, its
-ports, its firewall rule names and its logs. While its source CIDR list is
-empty, the `nft` wrapper passes its rules through unchanged, so it writes the
-upstream rules under the upstream names.
+Instance 1 keeps `/etc/config/openclash`, `/etc/openclash`, its ports, its
+firewall rule names and its logs. While its source CIDR list is empty, the `nft`
+wrapper passes its rules through unchanged, so it writes the upstream rules under
+the upstream names. It can stay that way: add instance 2 with its own source
+CIDRs, start it, and instance 1 serves every other source.
+
+### Hot install
+
+A plain `opkg install` over a running OpenClash stops it: opkg runs the
+maintainer scripts of the package that is installed now, and those of upstream
+0.48.002 (and of this fork's earlier builds) stop OpenClash in `prerm` and
+delete `/etc/openclash` and `/etc/config/openclash` in `postrm`. The new package
+cannot change that, because its own scripts run after the old ones.
+
+To install or upgrade without stopping anything, use the hot install helper from
+the new package:
+
+```
+tar -xzOf luci-app-openclash.ipk ./data.tar.gz \
+  | tar -xzO ./usr/share/openclash/openclash_hot_install.sh > /tmp/oc-hot.sh
+sh /tmp/oc-hot.sh luci-app-openclash.ipk
+```
+
+It writes down every running core's pid, replaces the installed package's
+`prerm` and `postrm` with ones that only take the backups the new package
+restores (instance 1's as upstream does, and instances 2..9), and runs
+`opkg install --force-reinstall` with `OC_HOT_INSTALL=1`, which tells the new
+`uci-defaults` not to restart instances 2..9. Afterwards it checks that every
+core kept its pid and exits 1 if one did not. No nft rule of any instance is
+touched; LuCI (uhttpd) is restarted. With no core running it is a plain
+`opkg install --force-reinstall`.
+
+It is an explicit opt-in, not what `opkg install` does, because only the
+installed package's scripts decide what an upgrade stops: the new package cannot
+reach them, and a reinstall of the same version (0.48.002 over 0.48.002) looks
+like a removal to package scripts. Plain opkg keeps upstream's behaviour.
+
+The running cores keep the code and rules they were started with; the new code
+applies at each instance's next start, restart or firewall reload. Run the
+helper from a copy outside `/usr/share/openclash`, which opkg replaces. It needs
+opkg; apk-based releases are not covered.
 
 ### Later package upgrades
 
@@ -162,7 +266,8 @@ file of the app, extra instances included. As upstream does for instance 1,
 `preinst` and `prerm` first copy instances 2..9 (UCI file, home, enabled flag)
 to `/tmp/openclash_instances.bak`, and `uci-defaults` puts them back with
 `openclash_instance.sh restore`, writes their init wrappers again and restarts
-the enabled ones. A sysupgrade keeps them through
+the enabled ones (the hot install above leaves them running instead). A
+sysupgrade keeps them through
 `/lib/upgrade/keep.d/luci-app-openclash_N`. Removing the package removes every
 instance.
 
@@ -176,6 +281,8 @@ instance.
   source CIDRs.
 - The nginx same-origin dashboard proxy (`/oc-api/`) points at instance 1; open
   another instance's dashboard on its own port.
+- Live source ranges and the hot install have the limits listed in their
+  sections above.
 
 ## Wiring DNS per subnet
 
