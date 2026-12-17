@@ -258,7 +258,78 @@ t14_restore_sync() {
    restart_wait 2
 }
 
+t15_catch_all_check() {
+   # instance 1 may serve every source next to instances with lists; no other instance may,
+   # and lists still may not overlap (TXE-12019 rollout)
+   T=t15
+   local L=/usr/share/openclash/openclash_instance.lua out1 out3 outo saved
+   saved=$(uci -q get openclash.config.instance_src_cidr)
+   uci -q delete openclash.config.instance_src_cidr; uci commit openclash
+   out1=$(lua "$L" check 1 2>&1); r1=$?
+   /usr/share/openclash/openclash_instance.sh add 3 >/dev/null 2>&1
+   uci set openclash_3.config.enable=1; uci commit openclash_3
+   out3=$(lua "$L" check 3 2>&1); r3=$?
+   uci add_list openclash_3.config.instance_src_cidr=10.40.0.128/25; uci commit openclash_3
+   outo=$(lua "$L" check 3 2>&1); ro=$?
+   /usr/share/openclash/openclash_instance.sh remove 3 >/dev/null 2>&1
+   for c in $saved; do uci add_list openclash.config.instance_src_cidr="$c"; done; uci commit openclash
+   if [ "$r1" = 0 ]; then pass "empty instance 1 next to instance 2 accepted"
+   else fail "empty instance 1 refused: $out1"; fi
+   if [ "$r3" != 0 ] && echo "$out3" | grep -q "only instance 1 may serve every source"; then pass "empty instance 3 refused"
+   else fail "empty instance 3: rc=$r3 $out3"; fi
+   if [ "$ro" != 0 ] && echo "$outo" | grep -q "overlaps"; then pass "overlapping list of instance 3 refused"
+   else fail "overlapping instance 3: rc=$ro $outo"; fi
+}
+
+# signature of the rules instance 1 owns, without counters (state.sh)
+own_sig() { sh "$D/state.sh" | sed -n 's/.*sig1=\([^ ]*\).*/\1/p'; }
+
+t16_ranges_drift() {
+   # check-ranges finds a live set that differs from UCI, apply-ranges repairs it in place:
+   # no core restarts, instance 1's own rules keep their handles
+   T=t16
+   local p1 p2 s1 out rc
+   wait_core 2 up 60
+   p1=$(core_pid 1); p2=$(core_pid 2); s1=$(own_sig)
+   nft delete element inet fw4 oc2_openclash_src '{ 10.40.0.0/16 }'
+   out=$(sh /usr/share/openclash/openclash_instance.sh check-ranges 2>&1); rc=$?
+   if [ "$rc" != 0 ] && echo "$out" | grep -q "DRIFT: oc2_openclash_src"; then pass "drift found: $(echo "$out" | head -1)"
+   else fail "check-ranges rc=$rc after deleting an element: $out"; fi
+   sh /usr/share/openclash/openclash_instance.sh apply-ranges >/dev/null 2>&1
+   out=$(sh /usr/share/openclash/openclash_instance.sh check-ranges 2>&1); rc=$?
+   if [ "$rc" = 0 ] && [ "$(core_pid 1)" = "$p1" ] && [ "$(core_pid 2)" = "$p2" ] && [ "$(own_sig)" = "$s1" ]; then
+      pass "apply-ranges repaired it; cores $p1 $p2 and instance 1 rules ($s1) unchanged"
+   else fail "after apply-ranges rc=$rc cores $p1->$(core_pid 1) $p2->$(core_pid 2) sig $s1->$(own_sig): $out"; fi
+}
+
+t17_commit_trigger() {
+   # a commit through rpcd (LuCI's Save & Apply) puts a new list into the running instances
+   T=t17
+   local p1 p2 got=
+   wait_core 2 up 60
+   # two commits 2 s apart, as two quick Save & Apply
+   ubus call uci set '{"config":"openclash_2","section":"config","values":{"instance_src_cidr":["10.40.0.0/16","10.42.0.0/24"]}}'
+   ubus call uci commit '{"config":"openclash_2"}'
+   sleep 2
+   p1=$(core_pid 1); p2=$(core_pid 2)
+   ubus call uci set '{"config":"openclash_2","section":"config","values":{"instance_src_cidr":["10.40.0.0/16","10.41.0.0/24"]}}'
+   ubus call uci commit '{"config":"openclash_2"}'
+   local i=0
+   while [ "$i" -lt 30 ]; do
+      sleep 1; i=$((i + 1))
+      # membership, not text: auto-merge lists 10.40.0.0/16 and 10.41.0.0/24 as one range
+      nft get element inet fw4 oc2_openclash_src '{ 10.41.0.1 }' >/dev/null 2>&1 && got=10.41.0.0/24 && break
+   done
+   if [ -n "$got" ] && sh /usr/share/openclash/openclash_instance.sh check-ranges >/dev/null 2>&1 && [ "$(core_pid 1)" = "$p1" ] && [ "$(core_pid 2)" = "$p2" ]; then
+      pass "10.41.0.0/24 live ${i} s after the commit, cores $p1 $p2 unchanged"
+   else fail "after the commit: element=${got:-missing} cores $p1->$(core_pid 1) $p2->$(core_pid 2)"; fi
+   ubus call uci set '{"config":"openclash_2","section":"config","values":{"instance_src_cidr":["10.40.0.0/16"]}}'
+   ubus call uci commit '{"config":"openclash_2"}'
+   i=0
+   while [ "$i" -lt 30 ] && nft get element inet fw4 oc2_openclash_src '{ 10.41.0.1 }' >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+}
+
 # t01, t09 and t11 last: on a broken build they stop every core or empty the shared core
-TESTS="${*:-t02_group_fragments t03_tmp_names t04_overwrite_modules t05_quick_start_file t06_watchdog_sets t07_custom_firewall t08_running_state t10_fakeip_defaults t12_nft_file_forms t13_service_running_upstream t14_restore_sync t11_kill_strays t09_shared_core t01_kill_scope}"
+TESTS="${*:-t02_group_fragments t03_tmp_names t04_overwrite_modules t05_quick_start_file t06_watchdog_sets t07_custom_firewall t08_running_state t10_fakeip_defaults t12_nft_file_forms t13_service_running_upstream t14_restore_sync t15_catch_all_check t16_ranges_drift t17_commit_trigger t11_kill_strays t09_shared_core t01_kill_scope}"
 for t in $TESTS; do "$t"; done
 echo "DONE failures=$FAILS"
