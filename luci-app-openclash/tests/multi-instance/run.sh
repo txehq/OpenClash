@@ -135,7 +135,9 @@ t08_running_state() {
    local out
    out=$(luci 2 runtime_stats)
    case "$out" in
-      *'"online": false'*'"service_running": false'*|*'"service_running": false'*'"online": false'*) pass "runtime_stats of stopped instance 2: $out" ;;
+      # as upstream: false, or the key left out when procd no longer knows the service
+      *'"service_running": true'*|*'"online": true'*) fail "runtime_stats of stopped instance 2: $out" ;;
+      *'"online": false'*) pass "runtime_stats of stopped instance 2: $out" ;;
       *) fail "runtime_stats of stopped instance 2: $out" ;;
    esac
    /etc/init.d/openclash_2 start >/dev/null 2>&1; wait_core 2 up 90
@@ -171,7 +173,92 @@ t10_fakeip_defaults() {
    [ -z "$out" ] && pass "fake-ip defaults 1..9 distinct" || fail "$(echo "$out" | head -3 | tr '\n' ';')"
 }
 
-# t01 and t09 last: on a broken build they stop every core or empty the shared core
-TESTS="${*:-t02_group_fragments t03_tmp_names t04_overwrite_modules t05_quick_start_file t06_watchdog_sets t07_custom_firewall t08_running_state t10_fakeip_defaults t09_shared_core t01_kill_scope}"
+alive() { kill -0 "$1" 2>/dev/null && echo alive || echo dead; }
+
+t11_kill_strays() {
+   # a LuCI stop kills what upstream's kill_process killed (every process whose ps line has
+   # openclash, clash or mihomo), but only the ones of the selected instance: the init's
+   # ruby helpers (-I "/usr/share/openclash", no trailing slash) and downloads into /tmp
+   T=t11; luci_login
+   wait_core 1 up 60; wait_core 2 up 60
+   local r1 r2 d1 d2 c1 got want
+   env -u OC_INSTANCE ruby -I "/usr/share/openclash" -e 'sleep 300' >/dev/null 2>&1 & r1=$!
+   OC_INSTANCE=2 ruby -I "/usr/share/openclash" -e 'sleep 300' >/dev/null 2>&1 & r2=$!
+   env -u OC_INSTANCE sh -c 'sleep 300; true' dl /tmp/openclash_t11.download >/dev/null 2>&1 & d1=$!
+   env -u OC_INSTANCE sh -c 'sleep 300; true' dl /tmp/openclash_2_t11.download >/dev/null 2>&1 & d2=$!
+   sleep 1; c1=$(core_pid 1)
+   luci 2 "action?action=stop" >/dev/null; wait_core 2 down 30; sleep 2
+   got="ruby1=$(alive $r1) dl1=$(alive $d1) core1=$([ "$(core_pid 1)" = "$c1" ] && echo kept || echo changed) ruby2=$(alive $r2) dl2=$(alive $d2)"
+   want="ruby1=alive dl1=alive core1=kept ruby2=dead dl2=dead"
+   [ "$got" = "$want" ] && pass "stop of instance 2: $got" || fail "stop of instance 2: $got (want $want)"
+   luci 1 "action?action=stop" >/dev/null; wait_core 1 down 30; sleep 2
+   got="ruby1=$(alive $r1) dl1=$(alive $d1)"
+   [ "$got" = "ruby1=dead dl1=dead" ] && pass "stop of instance 1: $got" || fail "stop of instance 1: $got (want ruby1=dead dl1=dead)"
+   { kill $r1 $r2 $d1 $d2; wait; } 2>/dev/null
+   luci 1 "action?action=start" >/dev/null; luci 2 "action?action=start" >/dev/null
+   wait_core 1 up 90; wait_core 2 up 90
+}
+
+t12_nft_file_forms() {
+   # the nft wrapper of the custom firewall script reads -f -, /dev/stdin, --file X,
+   # --file=X and -I dir -f X, and fails loudly on a file it cannot read
+   T=t12
+   local w=/usr/share/openclash/nft-bin/nft f=/tmp/mi-t12.nft k rc n bad=""
+   rule() { echo "add rule inet fw4 dstnat tcp dport 6510$1 counter comment \"t12 $1\""; }
+   # the guard set comes with the firewall rules, after the core of the last start
+   k=0; while [ "$k" -lt 90 ] && ! nft list set inet fw4 oc2_openclash_src >/dev/null 2>&1; do sleep 1; k=$((k + 1)); done
+   rule 1 | OC_INSTANCE=2 OC_SRC_GUARD=1 $w -f - ; rc=$?
+   rule 2 | OC_INSTANCE=2 OC_SRC_GUARD=1 $w -f /dev/stdin
+   rule 3 > $f; OC_INSTANCE=2 OC_SRC_GUARD=1 $w --file $f
+   rule 4 > $f; OC_INSTANCE=2 OC_SRC_GUARD=1 $w --file=$f
+   rule 5 > $f; OC_INSTANCE=2 OC_SRC_GUARD=1 $w -I /tmp -f $f
+   for k in 1 2 3 4 5; do
+      n=$(nft list chain inet fw4 dstnat | grep 'saddr @oc2_openclash_src' | grep -c "\[oc2\] t12 $k\"")
+      [ "$n" = 1 ] || bad="$bad form$k=$n"
+   done
+   OC_INSTANCE=2 OC_SRC_GUARD=1 $w -f /tmp/mi-t12.missing 2>/dev/null; rc=$?
+   grep -q 'nft: cannot read /tmp/mi-t12.missing' /tmp/openclash_2.log || bad="$bad missing-file-not-logged"
+   [ "$rc" != 0 ] || bad="$bad missing-file-rc=0"
+   nft -a list chain inet fw4 dstnat | grep 't12 ' | sed 's/.*# handle //' | while read -r k; do nft delete rule inet fw4 dstnat handle "$k"; done
+   rm -f $f
+   [ -z "$bad" ] && pass "-f -, /dev/stdin, --file, --file=, -I dir -f: one guarded [oc2] rule each; missing file rc=$rc and logged" || fail "wrong:$bad"
+}
+
+t13_service_running_upstream() {
+   # instance 1 stopped: runtime_stats as upstream 0.48.002, service_running left out
+   # (procd answers {}); config_upload.js acts on service_running === false
+   T=t13; luci_login
+   /etc/init.d/openclash stop >/dev/null 2>&1; wait_core 1 down 30; sleep 2
+   local out
+   out=$(luci 1 runtime_stats)
+   case "$out" in
+      *service_running*) fail "runtime_stats of stopped instance 1: $out (upstream leaves service_running out)" ;;
+      *'"online": false'*) pass "runtime_stats of stopped instance 1: $out" ;;
+      *) fail "runtime_stats of stopped instance 1: $out" ;;
+   esac
+   /etc/init.d/openclash start >/dev/null 2>&1; wait_core 1 up 90
+}
+
+t14_restore_sync() {
+   # "Restore defaults" of instance 2 answers after the reset (stopped, defaults), and
+   # answers an error when the reset fails
+   T=t14; luci_login
+   wait_core 2 up 60
+   local code p cp en
+   code=$(luci 2 restore -o /dev/null -w '%{http_code}')
+   p=$(core_pid 2); cp=$(uci -q get openclash_2.config.config_path); en=$(uci -q get openclash_2.config.enable)
+   if [ "$code" = 200 ] && [ -z "$p" ] && [ -z "$cp" ] && [ "$en" = 0 ]; then pass "reply $code after the reset: core none, config_path none, enable 0"
+   else fail "reply $code while core=${p:-none} config_path=${cp:-none} enable=$en"; fi
+   mv /usr/share/openclash/res/default.uci /tmp/mi-t14.default.uci
+   code=$(luci 2 restore -o /dev/null -w '%{http_code}')
+   mv /tmp/mi-t14.default.uci /usr/share/openclash/res/default.uci
+   [ "$code" = 500 ] && pass "failed reset answers $code" || fail "failed reset answers $code"
+   uci set openclash_2.config.config_path=/etc/openclash_2/config/b.yaml
+   uci set openclash_2.config.enable=1; uci commit openclash_2
+   restart_wait 2
+}
+
+# t01, t09 and t11 last: on a broken build they stop every core or empty the shared core
+TESTS="${*:-t02_group_fragments t03_tmp_names t04_overwrite_modules t05_quick_start_file t06_watchdog_sets t07_custom_firewall t08_running_state t10_fakeip_defaults t12_nft_file_forms t13_service_running_upstream t14_restore_sync t11_kill_strays t09_shared_core t01_kill_scope}"
 for t in $TESTS; do "$t"; done
 echo "DONE failures=$FAILS"
