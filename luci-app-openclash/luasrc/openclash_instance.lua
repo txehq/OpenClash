@@ -302,6 +302,15 @@ function M.check(n, opts)
 		end
 	end
 
+	-- nft merges overlapping elements of a set, so the live set would not match the list
+	for i = 1, #my_src do
+		for j = i + 1, #my_src do
+			if M.cidr_overlap(my_src[i], my_src[j]) then
+				err("instance %d: source CIDRs %s and %s overlap", n, my_src[i], my_src[j])
+			end
+		end
+	end
+
 	local has_fw4 = nfs.access("/sbin/fw4") or nfs.access("/usr/sbin/fw4")
 	if #my_src > 0 and not has_fw4 then
 		err("instance %d: source CIDRs need firewall4 (nftables), this router uses iptables", n)
@@ -337,12 +346,17 @@ function M.check(n, opts)
 	for _, o in ipairs(M.list()) do
 		if o ~= n and (opts.all or get(c, o, "enable") == "1") then
 			local other_src = get_list(c, o, "instance_src_cidr")
-			if #my_src == 0 then
-				err("instance %d serves every source but instance %d is %s; set the source CIDRs of both",
-					n, o, opts.all and "configured" or "enabled")
-			elseif #other_src == 0 then
-				err("instance %d serves every source (no source CIDRs set), so instance %d cannot run next to it", o, n)
-			else
+			-- instance 1 may serve every source next to instances with source CIDRs: it then
+			-- serves every source except theirs (exclusion set, ranges.sh)
+			if #my_src == 0 and #other_src == 0 then
+				err("instances %d and %d both serve every source; set the source CIDRs of instance %d",
+					n, o, n == 1 and o or n)
+			elseif #my_src == 0 and n ~= 1 then
+				err("instance %d serves every source but instance %d is %s; only instance 1 may serve every source, set the source CIDRs of instance %d",
+					n, o, opts.all and "configured" or "enabled", n)
+			elseif #other_src == 0 and o ~= 1 then
+				err("instance %d serves every source (no source CIDRs set), so instance %d cannot run next to it; only instance 1 may serve every source", o, n)
+			elseif #my_src > 0 and #other_src > 0 then
 				for _, a in ipairs(my_src) do
 					for _, b in ipairs(other_src) do
 						if M.cidr_overlap(a, b) then

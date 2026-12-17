@@ -1,0 +1,212 @@
+#!/bin/sh
+# Source ranges of the OpenClash instances, applied to the live firewall (TXE-12019,
+# docs/multi-instance.md "Live source ranges"). Sourced by openclash_instance.sh:
+#   apply-ranges   push every instance's source CIDRs (UCI) into the live nft sets, and the
+#                  exclusions of a catch-all instance 1, in one nft transaction
+#
+# What is live-applied, and what a start or a firewall reload generates (set_firewall calls
+# apply-ranges at its end, so both go through the same code):
+# - instance N (2..9) and an instance 1 with source CIDRs guard their prerouting rules with
+#   the set <pfx>openclash_src (and openclash_src6); its elements are the UCI list.
+# - instance 1 without source CIDRs serves every source. While another instance exists
+#   (/etc/config/openclash_N), it gets the sets openclash_excl and openclash_excl6 and, as
+#   the first rules of each of its prerouting-side chains, one return rule per family:
+#     ip saddr @openclash_excl counter return comment "OpenClash Instance Exclusion"
+#   (ip6 saddr @openclash_excl6 in the IPv6 chains), like upstream's lan_ac return rules.
+#   The sets hold the source CIDRs of the instances whose firewall rules are up.
+# Only set elements and these exclusion rules change; no other rule of any instance is
+# touched, no core is restarted. A change between "serves every source" and "has source
+# CIDRs" changes the rules themselves and needs a restart of that instance.
+
+OC_RANGES_COMMENT="OpenClash Instance Exclusion"
+OC_RANGES_V4_CHAINS="openclash openclash_mangle openclash_dns_redirect"
+OC_RANGES_V6_CHAINS="openclash_v6 openclash_mangle_v6 openclash_dns_redirect"
+
+oc_ranges_nft_bin() {
+   local b
+   for b in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
+      [ -x "$b" ] && { echo "$b"; return 0; }
+   done
+   return 1
+}
+OC_RANGES_NFT="$(oc_ranges_nft_bin)"
+
+oc_rnft() { "$OC_RANGES_NFT" "$@"; }
+oc_has_set() { oc_rnft list set inet fw4 "$1" >/dev/null 2>&1; }
+oc_has_chain() { oc_rnft list chain inet fw4 "$1" >/dev/null 2>&1; }
+oc_pfx() { [ "$1" = 1 ] || echo "oc$1_"; }
+oc_pkg() { [ "$1" = 1 ] && echo openclash || echo "openclash_$1"; }
+oc_cidrs() { uci -q get "$(oc_pkg "$1").config.instance_src_cidr"; }
+oc_v4() { for c in "$@"; do case "$c" in *:*) ;; *) echo "$c" ;; esac; done; }
+oc_v6() { for c in "$@"; do case "$c" in *:*) echo "$c" ;; esac; done; }
+
+# instances that exist: 1 and every N with a UCI file
+oc_ranges_instances() {
+   local n
+   echo 1
+   for n in 2 3 4 5 6 7 8 9; do
+      [ -f "/etc/config/openclash_$n" ] && echo "$n"
+   done
+}
+
+oc_others_exist() {
+   [ "$(oc_ranges_instances | grep -vc '^1$')" -gt 0 ]
+}
+
+# the firewall rules of instance n are in place
+oc_inst_up() {
+   local c
+   oc_has_set "$(oc_pfx "$1")openclash_src" && return 0
+   [ "$1" = 1 ] || return 1
+   for c in openclash openclash_mangle openclash_v6 openclash_mangle_v6; do
+      oc_has_chain "$c" && return 0
+   done
+   return 1
+}
+
+# instance 1 is up and serves every source: no guard set
+oc_inst1_catch_all() {
+   oc_inst_up 1 && ! oc_has_set openclash_src
+}
+
+# the CIDRs the up instances 2..9 claim, one per line
+oc_claimed() {
+   local n
+   for n in $(oc_ranges_instances); do
+      [ "$n" = 1 ] && continue
+      oc_inst_up "$n" && oc_cidrs "$n" | tr ' ' '\n'
+   done | grep -v '^$'
+}
+
+# elements of a live set, one per line, sorted; /32 and /128 written as plain addresses
+oc_set_elems() {
+   oc_rnft list set inet fw4 "$1" 2>/dev/null | awk '
+      /elements = \{/ { on = 1; sub(/.*elements = \{/, "") }
+      on { line = $0; sub(/\}.*/, "", line); n = split(line, a, /[ ,\t]+/)
+           for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
+           if ($0 ~ /\}/) on = 0 }' | sort
+}
+
+# "add element" line for a set and a list of CIDRs (nothing when the list is empty)
+oc_elem_line() {
+   local set="$1" list
+   shift
+   list=$(echo "$@" | tr ' ' '\n' | awk 'NF { printf "%s%s", (n++ ? ", " : ""), $0 }')
+   [ -n "$list" ] && echo "add element inet fw4 $set { $list }"
+}
+
+# rules of a chain in order: "<handle> X4|X6|O"
+oc_chain_layout() {
+   oc_rnft -a list chain inet fw4 "$1" 2>/dev/null | awk -v c="$OC_RANGES_COMMENT" '
+      /# handle/ && !/chain / {
+         h = $0; sub(/.*# handle /, "", h)
+         k = "O"
+         if (index($0, "comment \"" c "\"")) k = (index($0, "ip6 saddr @openclash_excl6")) ? "X6" : "X4"
+         print h, k
+      }'
+}
+
+# the exclusion rules of a chain are right: one per wanted family, all before the other rules
+oc_chain_ok() { # <chain> <want4 0|1> <want6 0|1>
+   oc_chain_layout "$1" | awk -v w4="$2" -v w6="$3" '
+      { if ($2 == "O") seen_o = 1; else { if (seen_o) bad = 1; n[$2]++ } }
+      END { if (bad || (n["X4"] + 0) != w4 || (n["X6"] + 0) != w6) exit 1 }'
+}
+
+# batch lines that make the exclusion rules of a chain right (empty when they are)
+oc_chain_fix() { # <chain> <want4> <want6>
+   local h k
+   oc_chain_ok "$@" && return 0
+   oc_chain_layout "$1" | while read -r h k; do
+      [ "$k" != "O" ] && echo "delete rule inet fw4 $1 handle $h"
+   done
+   # inserted at the top: the IPv6 rule first, so the IPv4 one ends up first
+   [ "$3" = 1 ] && echo "insert rule inet fw4 $1 ip6 saddr @openclash_excl6 counter return comment \"$OC_RANGES_COMMENT\""
+   [ "$2" = 1 ] && echo "insert rule inet fw4 $1 ip saddr @openclash_excl counter return comment \"$OC_RANGES_COMMENT\""
+}
+
+# which families of exclusion rule a chain of instance 1 gets
+oc_chain_wants() { # <chain> -> "<want4> <want6>"
+   local w4=0 w6=0 c
+   for c in $OC_RANGES_V4_CHAINS; do [ "$c" = "$1" ] && w4=1; done
+   for c in $OC_RANGES_V6_CHAINS; do [ "$c" = "$1" ] && w6=1; done
+   echo "$w4 $w6"
+}
+
+oc_excl_chains() {
+   echo $OC_RANGES_V4_CHAINS $OC_RANGES_V6_CHAINS | tr ' ' '\n' | sort -u
+}
+
+oc_ranges_warn() {
+   echo "$*" >&2
+   echo "$(date "+%Y-%m-%d %H:%M:%S") [Warning] $*" >> /tmp/openclash.log
+}
+
+oc_apply_ranges_batch() {
+   local n p cidrs c w claimed
+   for n in $(oc_ranges_instances); do
+      p=$(oc_pfx "$n")
+      oc_has_set "${p}openclash_src" || continue
+      cidrs=$(oc_cidrs "$n")
+      if [ -z "$cidrs" ]; then
+         oc_ranges_warn "instance $n: no source CIDRs set, but its rules serve only its old ones; restart instance $n to serve every source"
+         continue
+      fi
+      echo "flush set inet fw4 ${p}openclash_src"
+      oc_elem_line "${p}openclash_src" $(oc_v4 $cidrs)
+      echo "add set inet fw4 ${p}openclash_src6 { type ipv6_addr; flags interval; auto-merge; }"
+      echo "flush set inet fw4 ${p}openclash_src6"
+      oc_elem_line "${p}openclash_src6" $(oc_v6 $cidrs)
+   done
+
+   oc_inst1_catch_all || return 0
+   [ -n "$(oc_cidrs 1)" ] && oc_ranges_warn "instance 1: source CIDRs set, but it serves every source until it is restarted"
+   if oc_others_exist; then
+      claimed=$(oc_claimed)
+      echo "add set inet fw4 openclash_excl { type ipv4_addr; flags interval; auto-merge; }"
+      echo "add set inet fw4 openclash_excl6 { type ipv6_addr; flags interval; auto-merge; }"
+      echo "flush set inet fw4 openclash_excl"
+      echo "flush set inet fw4 openclash_excl6"
+      oc_elem_line openclash_excl $(oc_v4 $claimed)
+      oc_elem_line openclash_excl6 $(oc_v6 $claimed)
+      for c in $(oc_excl_chains); do
+         oc_has_chain "$c" && oc_chain_fix "$c" $(oc_chain_wants "$c")
+      done
+   else
+      for c in $(oc_excl_chains); do
+         oc_has_chain "$c" && oc_chain_fix "$c" 0 0
+      done
+      oc_has_set openclash_excl && echo "delete set inet fw4 openclash_excl"
+      oc_has_set openclash_excl6 && echo "delete set inet fw4 openclash_excl6"
+   fi
+   return 0
+}
+
+apply_ranges() {
+   local batch rc n errs
+   [ -n "$OC_RANGES_NFT" ] && command -v fw4 >/dev/null 2>&1 || return 0
+   oc_rnft list table inet fw4 >/dev/null 2>&1 || return 0
+   exec 886>"/tmp/lock/openclash_ranges.lock" 2>/dev/null
+   flock -x 886 2>/dev/null
+   # refuse ranges that overlap: the overlap check of a start, for every up instance
+   for n in $(oc_ranges_instances); do
+      oc_inst_up "$n" || continue
+      errs=$(lua /usr/share/openclash/openclash_instance.lua check "$n" 2>&1 | grep -i 'source\|serves every') || continue
+      [ -n "$errs" ] || continue
+      echo "$errs" >&2
+      echo "apply-ranges: nothing changed" >&2
+      flock -u 886 2>/dev/null
+      return 1
+   done
+   batch="/tmp/openclash_ranges.$$.nft"
+   oc_apply_ranges_batch > "$batch"
+   rc=0
+   if [ -s "$batch" ]; then
+      oc_rnft -f "$batch"
+      rc=$?
+      [ "$rc" -ne 0 ] && echo "apply-ranges: nft refused the batch, nothing changed" >&2
+   fi
+   rm -f "$batch"
+   flock -u 886 2>/dev/null
+   return $rc
+}

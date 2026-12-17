@@ -4,10 +4,13 @@
 #   openclash_instance.sh remove n  stop and delete instance n (instance 1 cannot be removed)
 #   openclash_instance.sh reset n   back to the defaults of instance n, source CIDRs kept
 #   openclash_instance.sh backup|restore  keep instances 2..9 across a package upgrade
+#   openclash_instance.sh apply-ranges    source CIDRs of every instance to the live firewall,
+#                                         one nft transaction, no restart (ranges.sh)
 # add and remove print the instance number on success.
 
 OC_INSTANCE=1
 . /usr/share/openclash/instance.sh
+. /usr/share/openclash/ranges.sh
 
 DEFAULT_UCI="/usr/share/openclash/res/default.uci"
 
@@ -128,6 +131,9 @@ remove_instance() {
    rm -f "/etc/config/openclash_$n" "/tmp/.uci/openclash_$n"
    rm -rf "/etc/openclash_$n" /tmp/openclash_"$n"* /tmp/yaml_"$n"_* /tmp/lock/openclash_"$n"*
    rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* >/dev/null 2>&1
+   # instance 1 serves the removed instance's sources again, and drops its exclusions when
+   # no other instance is left
+   apply_ranges >/dev/null 2>&1
    echo "$n"
 }
 
@@ -173,5 +179,6 @@ case "$1" in
    reset) reset_instance "$2" ;;
    backup) backup_instances ;;
    restore) restore_instances ;;
-   *) die "usage: $0 add [n] | remove <n> | reset <n> | backup | restore" ;;
+   apply-ranges) apply_ranges ;;
+   *) die "usage: $0 add [n] | remove <n> | reset <n> | backup | restore | apply-ranges" ;;
 esac
