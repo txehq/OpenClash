@@ -82,7 +82,7 @@ o.cfgvalue = function()
 end
 
 o = s:taboption("instance", DynamicList, "instance_src_cidr", translate("Source CIDRs"))
-o.description = translate("Client source networks this instance serves, e.g. 10.0.0.0/16. Traffic from other sources is never hijacked by this instance. Empty: every source, only allowed while no other instance is enabled. CIDRs may not overlap between instances.")
+o.description = translate("Client source networks this instance serves, e.g. 10.0.0.0/16. Traffic from other sources is never hijacked by this instance. Empty: every source; only instance 1 may stay empty next to other instances, it then serves every source except theirs. CIDRs may not overlap. Save & Apply puts the change into the running instances in place, without a restart (an instance started before this version: run openclash_instance.sh apply-ranges).")
 o.datatype = "cidr"
 o.placeholder = "10.0.0.0/16"
 o.validate = function(self, value, section)

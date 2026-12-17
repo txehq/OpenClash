@@ -4068,8 +4068,10 @@ stop_service()
    # rc.common's stop() deletes the procd service right after this function and answers
    # "Command failed: Not found" when nothing is registered, keep an empty definition
    # so that delete always has a service to remove
+   OC_NO_TRIGGERS=1
    procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
    procd_close_service "set"
+   OC_NO_TRIGGERS=
 }
 
 restart()
@@ -4091,11 +4093,29 @@ service_started()
    procd_set_param command "/usr/share/openclash/openclash_watchdog.sh"
    procd_set_param env OC_INSTANCE="$OC_INSTANCE"
    procd_close_instance
+   OC_NO_TRIGGERS=1
    procd_close_service "set"
+   OC_NO_TRIGGERS=
+}
+
+# LuCI's Save & Apply commits through rpcd, whose reload_config sends procd a config.change
+# event for each changed config: put the source ranges of the instances in place then, one
+# nft transaction and no restart (TXE-12019). Its own reload argument keeps a plain
+# "reload" as upstream's; the watchdog's and stop's service definitions carry no trigger.
+service_triggers()
+{
+   [ -n "$OC_NO_TRIGGERS" ] && return
+   procd_add_config_trigger "config.change" "$OC_UCI" "$OC_INIT" reload ranges
 }
 
 reload_service()
 {
+   if [ "$1" == "ranges" ]; then
+      local out
+      out=$(sh /usr/share/openclash/openclash_instance.sh apply-ranges 2>&1) || \
+         LOG_OUT "Source CIDRs Not Applied:【$(echo "$out" | tr '\n' ' ')】"
+      return
+   fi
    get_config
    MAX_RELOAD=10
    if oc_core_running && [ "$enable" == "1" ] && [ "$1" == "firewall" ]; then
