@@ -4765,9 +4765,17 @@ end
 
 -- stray processes of the selected instance only: its core, init runs and helper scripts;
 -- the other instances keep running (TXE-12019)
+-- upstream's match (every process whose ps line has openclash, clash or mihomo), narrowed
+-- to the processes of the selected instance (OCI.pid_instance): on a single-instance
+-- install instance 1 kills what upstream killed, instance N only its own (TXE-12019)
 local function kill_process()
-	for _, pid in ipairs(OCI.pids()) do
-		pcall(nixio.kill, pid, 9)
+	local n, self = OCI.current(), nixio.getpid()
+	local out = SYS.exec(string.format("%s |grep -E 'openclash|clash|mihomo' |grep -v grep |awk '{print $1}'", fs.ps_cmd())) or ""
+	for pid in out:gmatch("%d+") do
+		pid = tonumber(pid)
+		if pid ~= self and OCI.pid_instance(pid) == n then
+			pcall(nixio.kill, pid, 9)
+		end
 	end
 end
 

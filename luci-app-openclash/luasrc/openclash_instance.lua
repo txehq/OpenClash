@@ -84,12 +84,6 @@ local function proc_pids()
 	return out
 end
 
--- the instance a process runs for: its OC_INSTANCE, 1 when unset (upstream scripts)
-local function proc_instance(pid)
-	local env = read_file("/proc/" .. pid .. "/environ") or ""
-	return num(("\0" .. env):match("%zOC_INSTANCE=(%d)%z")) or 1
-end
-
 -- pids of the core of instance n: the clash process started with "-d <its home> -f"
 function M.core_pids(n)
 	n = num(n) or M.current()
@@ -107,20 +101,19 @@ function M.core_running(n)
 	return #M.core_pids(n) > 0
 end
 
--- pids of instance n: its core, its init script runs and the OpenClash helper scripts
--- (watchdog, openclash.sh, streaming unlock...) started for it; never the caller itself
-function M.pids(n)
-	n = num(n) or M.current()
-	local self, init, pids = nixio.getpid(), M.init(n), M.core_pids(n)
-	for _, pid in ipairs(proc_pids()) do
-		if pid ~= self then
-			local args = (read_file("/proc/" .. pid .. "/cmdline") or ""):gsub("%z", " ")
-			local own_init = (" " .. args .. " "):find(" " .. init .. " ", 1, true)
-			local helper = args:find("/usr/share/openclash/", 1, true) and proc_instance(pid) == n
-			if own_init or helper then pids[#pids + 1] = pid end
-		end
-	end
-	return pids
+-- the instance a process belongs to: its OC_INSTANCE (every init run, helper and core of
+-- instance N carries it); without one, an "_N" home, temp file or init script on its
+-- command line; otherwise 1, as every process of a single-instance upstream install
+function M.pid_instance(pid)
+	local env = read_file("/proc/" .. pid .. "/environ")
+	if not env then return nil end
+	local n = num(("\0" .. env):match("%zOC_INSTANCE=(%d)%z"))
+	if n then return n end
+	local args = (read_file("/proc/" .. pid .. "/cmdline") or ""):gsub("%z", " ")
+	n = num(args:match("/etc/openclash_(%d)[/ ]") or args:match("/etc/openclash_(%d)$")
+		or args:match("/tmp/openclash_(%d)") or args:match("/tmp/yaml_(%d)_")
+		or args:match("/etc/init%.d/openclash_(%d)"))
+	return n or 1
 end
 
 function M.exists(n)
