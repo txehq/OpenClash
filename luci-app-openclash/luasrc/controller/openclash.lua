@@ -512,7 +512,11 @@ function action_restore_config()
 		-- instance N: its own defaults (ports, fake-ip range, source CIDRs kept); the stock
 		-- file of instance 1 would give it instance 1's ports, and its data files are links
 		-- to the shared ones (TXE-12019)
-		SYS.call("/usr/share/openclash/openclash_instance.sh reset " .. OCI.current() .. " >/dev/null 2>&1 &")
+		-- synchronous like upstream's stop: the page reloads the settings after a 200
+		local log = OCI.tmp() .. "_restore.log"
+		if SYS.call("/usr/share/openclash/openclash_instance.sh reset " .. OCI.current() .. " >" .. log .. " 2>&1") ~= 0 then
+			HTTP.status(500, "Restore defaults of instance " .. OCI.current() .. " failed, see " .. log)
+		end
 		return
 	end
 	uci:set(OCI.pkg(), "config", "enable", "0")
