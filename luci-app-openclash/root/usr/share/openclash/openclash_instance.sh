@@ -6,6 +6,7 @@
 #   openclash_instance.sh backup|restore  keep instances 2..9 across a package upgrade
 #   openclash_instance.sh apply-ranges    source CIDRs of every instance to the live firewall,
 #                                         one nft transaction, no restart (ranges.sh)
+#   openclash_instance.sh check-ranges    live rules against a full regeneration, exit 1 on drift
 # add and remove print the instance number on success.
 
 OC_INSTANCE=1
@@ -180,5 +181,6 @@ case "$1" in
    backup) backup_instances ;;
    restore) restore_instances ;;
    apply-ranges) apply_ranges ;;
-   *) die "usage: $0 add [n] | remove <n> | reset <n> | backup | restore | apply-ranges" ;;
+   check-ranges) check_ranges ;;
+   *) die "usage: $0 add [n] | remove <n> | reset <n> | backup | restore | apply-ranges | check-ranges" ;;
 esac

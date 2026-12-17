@@ -3,6 +3,8 @@
 # docs/multi-instance.md "Live source ranges"). Sourced by openclash_instance.sh:
 #   apply-ranges   push every instance's source CIDRs (UCI) into the live nft sets, and the
 #                  exclusions of a catch-all instance 1, in one nft transaction
+#   check-ranges   compare the live sets and exclusion rules with what a full regeneration
+#                  produces; prints DRIFT lines and exits 1 when they differ
 #
 # What is live-applied, and what a start or a firewall reload generates (set_firewall calls
 # apply-ranges at its end, so both go through the same code):
@@ -85,6 +87,41 @@ oc_set_elems() {
       on { line = $0; sub(/\}.*/, "", line); n = split(line, a, /[ ,\t]+/)
            for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
            if ($0 ~ /\}/) on = 0 }' | sort
+}
+
+# the live set covers exactly the given CIDRs
+oc_same() { # <set> <cidr...>
+   local set="$1"
+   shift
+   [ "$(echo "$@" | tr ' ' '\n' | oc_norm | oc_join)" = "$(oc_set_elems "$set" | oc_norm | oc_join)" ]
+}
+oc_raw() { oc_set_elems "$1" | oc_join; }
+
+oc_join() { awk 'NF { printf "%s%s", (n++ ? " " : ""), $0 }'; }
+# a list of IPv4 CIDRs, addresses or a-b ranges as the merged intervals it covers (nft
+# merges adjacent elements of an auto-merge set); IPv6 entries are kept as written
+oc_norm() {
+   awk '
+      function ip(a,   o) { split(a, o, "."); return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4] }
+      NF == 0 { next }
+      /:/ { sub(/\/128$/, ""); v6[$0] = 1; next }
+      {
+         if (index($0, "-")) { split($0, r, "-"); s = ip(r[1]); e = ip(r[2]) }
+         else { split($0, c, "/"); l = (c[2] == "") ? 32 : c[2] + 0; sz = 2 ^ (32 - l)
+                s = int(ip(c[1]) / sz) * sz; e = s + sz - 1 }
+         n++; S[n] = s; E[n] = e
+      }
+      END {
+         for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (S[j] < S[i]) {
+            t = S[i]; S[i] = S[j]; S[j] = t; t = E[i]; E[i] = E[j]; E[j] = t }
+         for (i = 1; i <= n; i++) {
+            if (i > 1 && S[i] <= ce + 1) { if (E[i] > ce) ce = E[i]; continue }
+            if (i > 1) printf "%.0f-%.0f\n", cs, ce
+            cs = S[i]; ce = E[i]
+         }
+         if (n) printf "%.0f-%.0f\n", cs, ce
+         for (a in v6) print a
+      }' | sort
 }
 
 # "add element" line for a set and a list of CIDRs (nothing when the list is empty)
@@ -209,4 +246,50 @@ apply_ranges() {
    rm -f "$batch"
    flock -u 886 2>/dev/null
    return $rc
+}
+
+check_ranges() {
+   local n p cidrs drift=0 c claimed
+   [ -n "$OC_RANGES_NFT" ] && oc_rnft list table inet fw4 >/dev/null 2>&1 || { echo "check-ranges: no fw4 table"; return 0; }
+   d() { echo "DRIFT: $*"; drift=1; }
+   for n in $(oc_ranges_instances); do
+      p=$(oc_pfx "$n")
+      oc_inst_up "$n" || continue
+      cidrs=$(oc_cidrs "$n")
+      if oc_has_set "${p}openclash_src"; then
+         [ -n "$cidrs" ] || d "instance $n serves only its source set, its UCI list is empty"
+         oc_same "${p}openclash_src" $(oc_v4 $cidrs) || d "${p}openclash_src is [$(oc_raw "${p}openclash_src")], UCI says [$(oc_v4 $cidrs | oc_join)]"
+         oc_same "${p}openclash_src6" $(oc_v6 $cidrs) || d "${p}openclash_src6 is [$(oc_raw "${p}openclash_src6")], UCI says [$(oc_v6 $cidrs | oc_join)]"
+         # every jump of the instance from a prerouting chain is guarded by its set
+         for c in dstnat mangle_prerouting; do
+            oc_rnft list chain inet fw4 "$c" | grep -E "jump ${p}openclash" | grep -vq "saddr @${p}openclash_src" \
+               && d "$c has an unguarded jump to a ${p}openclash chain"
+         done
+      else
+         [ -n "$cidrs" ] && d "instance $n serves every source, its UCI list is [$cidrs]"
+      fi
+   done
+   if oc_inst1_catch_all && oc_others_exist; then
+      claimed=$(oc_claimed)
+      oc_has_set openclash_excl || d "set openclash_excl missing"
+      oc_same openclash_excl $(oc_v4 $claimed) || d "openclash_excl is [$(oc_raw openclash_excl)], the other instances claim [$(oc_v4 $claimed | oc_join)]"
+      oc_has_set openclash_excl6 || d "set openclash_excl6 missing"
+      oc_same openclash_excl6 $(oc_v6 $claimed) || d "openclash_excl6 is [$(oc_raw openclash_excl6)], the other instances claim [$(oc_v6 $claimed | oc_join)]"
+      for c in $(oc_excl_chains); do
+         oc_has_chain "$c" || continue
+         oc_chain_ok "$c" $(oc_chain_wants "$c") || d "chain $c: exclusion rules missing or not first ($(oc_chain_layout "$c" | awk '{printf "%s ", $2}'))"
+      done
+   else
+      for c in $(oc_excl_chains); do
+         oc_has_chain "$c" || continue
+         oc_chain_ok "$c" 0 0 || d "chain $c has exclusion rules, but instance 1 needs none"
+      done
+      oc_has_set openclash_excl && d "set openclash_excl exists, but instance 1 needs none"
+      oc_has_set openclash_excl6 && d "set openclash_excl6 exists, but instance 1 needs none"
+   fi
+   if [ "$drift" = 0 ]; then
+      echo "check-ranges: live rules match a full regeneration"
+      return 0
+   fi
+   return 1
 }
