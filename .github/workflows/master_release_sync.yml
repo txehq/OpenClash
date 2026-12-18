@@ -8,6 +8,8 @@ on:
 jobs:
   Sync_core_to_master:
     runs-on: ubuntu-latest
+    # txe fork: upstream's own automation (TXE-12064); it pushes to branches this fork does not have
+    if: github.repository == 'vernesong/OpenClash'
     steps:
       - name: Apt Update
         env:
