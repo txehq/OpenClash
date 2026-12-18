@@ -302,15 +302,6 @@ function M.check(n, opts)
 		end
 	end
 
-	-- nft merges overlapping elements of a set, so the live set would not match the list
-	for i = 1, #my_src do
-		for j = i + 1, #my_src do
-			if M.cidr_overlap(my_src[i], my_src[j]) then
-				err("instance %d: source CIDRs %s and %s overlap", n, my_src[i], my_src[j])
-			end
-		end
-	end
-
 	local has_fw4 = nfs.access("/sbin/fw4") or nfs.access("/usr/sbin/fw4")
 	if #my_src > 0 and not has_fw4 then
 		err("instance %d: source CIDRs need firewall4 (nftables), this router uses iptables", n)
