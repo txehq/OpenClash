@@ -52,6 +52,7 @@ local tostring = tostring
 local table = table
 local math = math
 local pcall = pcall
+local ipairs = ipairs
 local b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
 --- LuCI filesystem library.
@@ -681,6 +682,52 @@ function cdn_list()
 		end
 	end
 	return list
+end
+
+--- Where this fork's own package is published (TXE-12064): the GitHub Releases of the
+-- repository named in /usr/share/openclash/res/plugin_release_repo. The plugin updater,
+-- LuCI's version check and openclash_curl.sh's checksum lookup all read it from there.
+-- Only the plugin moves here; the cores and rule data keep upstream's sources.
+local PLUGIN_RELEASE_REPO_FILE = "/usr/share/openclash/res/plugin_release_repo"
+
+function plugin_release_repo()
+	local raw = fs.readfile(PLUGIN_RELEASE_REPO_FILE) or ""
+	local repo = raw:match("^%s*([%w%-%._]+/[%w%-%._]+)%s*$")
+	return repo or "txehq/OpenClash"
+end
+
+--- The release the updater reads: "" for the repository's latest release, or the tag in
+-- openclash.config.plugin_release_tag (to point one router at a test pre-release).
+function plugin_release_tag()
+	local tag = uci:get(OCI.pkg(), "config", "plugin_release_tag") or ""
+	if not tag:match("^[%w][%w%._%-]*$") then return "" end
+	return tag
+end
+
+--- Direct URL of one file of a release: .../releases/latest/download/<file> without a tag.
+function plugin_release_url(tag, file)
+	local base = "https://github.com/" .. plugin_release_repo() .. "/releases/"
+	if not tag or tag == "" then
+		return base .. "latest/download/" .. file
+	end
+	return base .. "download/" .. tag .. "/" .. file
+end
+
+--- The URLs to try for one github.com URL with the GitHub address proxy option mod:
+-- "0" or "": direct, then each CDN prefix of cdn_list(); a jsDelivr mode: direct only
+-- (jsDelivr serves repository files, not release files); any other proxy: through it, then direct.
+function github_fetch_urls(mod, url)
+	if mod == nil or mod == "0" or mod == "" then
+		local urls = { url }
+		for _, cdn in ipairs(cdn_list()) do
+			urls[#urls + 1] = cdn .. url
+		end
+		return urls
+	end
+	if mod:match("jsdelivr%.net") then
+		return { url }
+	end
+	return { mod .. url, url }
 end
 
 --- Read a field of an installed package directly from the package database

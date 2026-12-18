@@ -9,6 +9,8 @@ jobs:
   stale:
 
     runs-on: ubuntu-latest
+    # txe fork: upstream's own automation (TXE-12064); it pushes to branches this fork does not have
+    if: github.repository == 'vernesong/OpenClash'
 
     steps:
       - uses: actions/stale@v5

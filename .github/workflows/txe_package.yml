@@ -1,0 +1,313 @@
+# Build this fork's package the way upstream's compile_new_ipk.yml does (same SDKs, same bundled
+# dashboards, GeoSite.dat, Country.mmdb and China route lists, same frontend bundling), and
+# publish it as a GitHub Release of this repository (TXE-12064, docs/releases.md).
+#   pull_request        build the ipk and the apk, upload them as workflow artifacts
+#   tag v<ver>_p<n>     a release: the tag must be v$(PKG_VERSION); publish ipk, apk, SHA256SUMS, version
+#   tag v0.0.0-<name>   a test pre-release of the same files, never "latest"; delete it after the test
+# The Compile steps are upstream's, copied unchanged except where marked "txe:".
+name: TXE Package
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: txe-package-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  Version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@v6
+
+      - name: Version and release kind
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(grep 'PKG_VERSION:=' ./luci-app-openclash/Makefile | awk -F '=' '{print $2}')
+          # docs/releases.md: <upstream version>_p<n>, valid for opkg and for apk
+          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+_p[0-9]+$'; then
+            echo "::error::PKG_VERSION $VERSION is not <upstream version>_p<n>"
+            exit 1
+          fi
+          RELEASE=false
+          PRERELEASE=false
+          if [ "$REF_TYPE" = "tag" ]; then
+            if echo "$REF_NAME" | grep -qE '^v0\.0\.0-[A-Za-z0-9.-]+$'; then
+              RELEASE=true
+              PRERELEASE=true
+            elif [ "$REF_NAME" = "v$VERSION" ]; then
+              RELEASE=true
+            else
+              echo "::error::tag $REF_NAME is neither v$VERSION (the Makefile's version) nor a test tag v0.0.0-<name>"
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "version $VERSION, release $RELEASE, prerelease $PRERELEASE"
+
+  Compile:
+    runs-on: ubuntu-latest
+    needs: Version
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: ipk, sdk_url: "https://mirrors.pku.edu.cn/openwrt/releases/22.03.0/targets/x86/64/openwrt-sdk-22.03.0-x86-64_gcc-11.2.0_musl.Linux-x86_64.tar.xz", sdk_tar: "SDK.tar.xz", sdk_backup_tar: "SDK.tar.bz2", sdk_dir: "SDK", artifact_pattern: "luci-app-openclash_*.ipk" }
+          - { name: apk, sdk_url: "snapshot", sdk_tar: "SNAPSDK.tar.zst", sdk_backup_tar: "SNAPSDK.tar.zst", sdk_dir: "SNAPSDK", artifact_pattern: "luci-app-openclash-*.apk" }
+    steps:
+      - name: Checkout OpenClash Source
+        uses: actions/checkout@v6
+
+      - name: Install Dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install curl git tar zstd python3 python3-pyelftools python3-setuptools
+
+      - name: Download SDK
+        run: |
+          mkdir -p tmp
+          if [ "${{ matrix.target.name }}" = "ipk" ]; then
+            # txe: downloads.openwrt.org first, then upstream's mirror; never the 15.05.1 SDK
+            # (it would build a package unlike upstream's)
+            if ! curl -SLf --connect-timeout 30 --retry 2 "https://downloads.openwrt.org/releases/22.03.0/targets/x86/64/openwrt-sdk-22.03.0-x86-64_gcc-11.2.0_musl.Linux-x86_64.tar.xz" -o "./tmp/${{ matrix.target.sdk_tar }}"; then
+              curl -SLf --connect-timeout 30 --retry 2 "${{ matrix.target.sdk_url }}" -o "./tmp/${{ matrix.target.sdk_tar }}"
+            fi
+            cd tmp
+            tar xf ${{ matrix.target.sdk_tar }}
+            mv openwrt-sdk-* ${{ matrix.target.sdk_dir }}
+          else
+            BASE_URL="https://downloads.openwrt.org/snapshots/targets/x86/64/"
+            SDK_NAME=$(curl -sf $BASE_URL | grep -oE 'openwrt-sdk-x86-64[^"]+\.tar\.zst' | head -n 1)
+            # txe: no -k: the certificate is checked
+            if ! curl -SLf --connect-timeout 30 --retry 2 "$BASE_URL/$SDK_NAME" -o "./tmp/${{ matrix.target.sdk_tar }}"; then
+              BASE_URL2="https://mirrors.pku.edu.cn/files/openwrt/snapshots/targets/x86/64/"
+              SDK_NAME=$(curl -sf $BASE_URL2 | grep -oE 'openwrt-sdk-x86-64[^"]+\.tar\.zst' | head -n 1)
+              curl -SLf --connect-timeout 30 --retry 2 "$BASE_URL2/$SDK_NAME" -o "./tmp/${{ matrix.target.sdk_tar }}"
+            fi
+            cd tmp
+            zstd -d ${{ matrix.target.sdk_tar }}
+            tar xf SNAPSDK.tar
+            SDK_DIR=$(tar tf SNAPSDK.tar | head -n 1 | cut -d/ -f1)
+            mv "$SDK_DIR" "${{ matrix.target.sdk_dir }}"
+          fi
+
+      - name: Copy OpenClash Source Codes
+        run: |
+          mkdir -p tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash
+          cp -rf ./luci-app-openclash/. tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/
+          if [ "${{ matrix.target.name }}" = "apk" ]; then
+            find tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash -type f -name "Makefile" -exec sed -i 's/DEPENDS:=+dnsmasq-full/DEPENDS:=+dnsmasq-full +luci-compat/g' {} \;
+          fi
+
+      - name: Update Third-Party Resources
+        run: |
+          CHNR_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/china_ip_route.ipset
+          CHNR6_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/china_ip6_route.ipset
+          ZASHBOARD_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/usr/share/openclash/ui/zashboard
+          METACUBEXD_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/usr/share/openclash/ui/metacubexd
+          GEOSITE_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/GeoSite.dat
+          COUNTRY_MMDB_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/etc/openclash/Country.mmdb
+
+          # txe: every download must succeed (upstream's curl -sSL without -f would bundle an error page)
+          set -e
+
+          # 更新 China IP Route
+          mkdir -p tmp
+          curl -sSLf https://ispip.clang.cn/all_cn.txt -o tmp/china_ip_route.ipset
+          mkdir -p $(dirname $CHNR_PATH)
+          cp tmp/china_ip_route.ipset $CHNR_PATH
+          curl -sSLf https://ispip.clang.cn/all_cn_ipv6.txt -o tmp/china_ip6_route.ipset
+          mkdir -p $(dirname $CHNR6_PATH)
+          cp tmp/china_ip6_route.ipset $CHNR6_PATH
+
+          # 更新 MetaCubeXD UI
+          mkdir -p tmp/metacubexd_zip
+          curl -sSLf https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip -o tmp/metacubexd.zip
+          unzip -q -o tmp/metacubexd.zip -d tmp/metacubexd_zip
+          METACUBEXD_UNZIP_PATH="tmp/metacubexd_zip/metacubexd-gh-pages"
+          mkdir -p "$METACUBEXD_PATH"
+          rm -rf "$METACUBEXD_PATH"/*
+          cp -rf "$METACUBEXD_UNZIP_PATH"/* "$METACUBEXD_PATH"
+
+          # 更新 ZashBoard UI
+          mkdir -p tmp/zashboard_zip
+          curl -sSLf https://github.com/Zephyruso/zashboard/releases/latest/download/dist-cdn-fonts.zip -o tmp/zashboard.zip
+          unzip -q -o tmp/zashboard.zip -d tmp/zashboard_zip
+          mkdir -p "$ZASHBOARD_PATH"
+          rm -rf "$ZASHBOARD_PATH"/*
+          cp -rf tmp/zashboard_zip/dist/* "$ZASHBOARD_PATH"
+
+          # 提取国旗字体
+          FONTS_PATH=tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/root/www/luci-static/resources/openclash/fonts
+          mkdir -p "$FONTS_PATH"
+          TWEMOJI_FONT=$(ls tmp/zashboard_zip/dist/assets/TwemojiMozilla-flags-*.woff2 2>/dev/null | head -1)
+          if [ -n "$TWEMOJI_FONT" ]; then
+            cp "$TWEMOJI_FONT" "$FONTS_PATH/TwemojiMozilla-flags.woff2"
+          fi
+
+          # 更新 GeoSite.dat
+          RULES_RELEASE=$(curl -s https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest | jq -r '.tag_name')
+          [ -n "$RULES_RELEASE" ] && [ "$RULES_RELEASE" != "null" ] || { echo "::error::no v2ray-rules-dat release tag"; exit 1; }
+          curl -sSLf "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${RULES_RELEASE}/geosite.dat" -o tmp/GeoSite.dat
+          mkdir -p $(dirname "$GEOSITE_PATH")
+          cp tmp/GeoSite.dat "$GEOSITE_PATH"
+
+          # 更新 Country.mmdb
+          curl -sSLf "https://github.com/alecthw/mmdb_china_ip_list/releases/latest/download/Country-lite.mmdb" -o tmp/Country.mmdb
+          mkdir -p $(dirname "$COUNTRY_MMDB_PATH")
+          cp tmp/Country.mmdb "$COUNTRY_MMDB_PATH"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build Frontend Bundles & Minify CSS/JS
+        run: |
+          cd tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/tools/codemirror
+          # Install dependencies
+          npm install
+          # Build CodeMirror 6 core bundle
+          npx esbuild entry.js --bundle --format=iife --global-name=CM6 --minify --target=es2019 --outfile=../../root/www/luci-static/resources/openclash/js/cm6.min.js --legal-comments=none --loader:.css=text
+          # Build the markdown preview bundle (lazy-loaded by CM6.ensureMarkdown)
+          npx esbuild entry-md-render.js --bundle --format=iife --global-name=OCMarkdown --minify --target=es2019 --outfile=../../root/www/luci-static/resources/openclash/js/md-render.min.js --legal-comments=none --loader:.css=text
+          # Build the YAML lint worker (lazy-loaded by CM6.yamlLinter)
+          npx esbuild entry-lint-worker.js --bundle --format=iife --minify --target=es2019 --outfile=../../root/www/luci-static/resources/openclash/js/lint-worker.min.js --legal-comments=none
+          # Minify page scripts (skip prebuilt *.min.js bundles and third-party files)
+          # --charset=utf8 keeps the sources byte-identical; the server-side template
+          # compile relies on the exact bytes (ascii charset would escape non-ASCII text).
+          JS_DIR="../../root/www/luci-static/resources/openclash/js"
+          for js in "$JS_DIR"/*.js; do
+            [ -f "$js" ] || continue
+            case "$(basename "$js")" in *.min.js) continue ;; esac
+            SIZE_BEFORE_JS=$(wc -c < "$js")
+            npx esbuild "$js" --minify --charset=utf8 --target=es2019 --outfile="$js.tmp"
+            mv "$js.tmp" "$js"
+            SIZE_AFTER_JS=$(wc -c < "$js")
+            echo "$(basename "$js") minified: ${SIZE_BEFORE_JS} -> ${SIZE_AFTER_JS} bytes ($(( 100 - SIZE_AFTER_JS * 100 / SIZE_BEFORE_JS ))% reduction)"
+          done
+          # Minify every stylesheet in place (sources live in luci-static)
+          CSS_DIR="../../root/www/luci-static/resources/openclash/css"
+          for css in "$CSS_DIR"/*.css; do
+            [ -f "$css" ] || continue
+            SIZE_BEFORE=$(wc -c < "$css")
+            npx lightningcss --minify --targets 'iOS >= 12, safari >= 12, android >= 4.4' "$css" -o "$css.tmp"
+            mv "$css.tmp" "$css"
+            SIZE_AFTER=$(wc -c < "$css")
+            echo "$(basename "$css") minified: ${SIZE_BEFORE} -> ${SIZE_AFTER} bytes ($(( 100 - SIZE_AFTER * 100 / SIZE_BEFORE ))% reduction)"
+          done
+          rm -rf node_modules
+
+      - name: Compile po2lmo
+        run: |
+          cd tmp/${{ matrix.target.sdk_dir }}/package/luci-app-openclash/tools/po2lmo
+          make && sudo make install
+
+      - name: Compile OpenClash
+        run: |
+          cd tmp/${{ matrix.target.sdk_dir }}
+          if [ -f ../${{ matrix.target.sdk_tar }} ]; then
+            make defconfig
+          fi
+          make package/luci-app-openclash/compile V=99
+          if [ ! -f bin/packages/x86_64/base/${{ matrix.target.artifact_pattern }} ]; then
+            mkdir -p bin/packages/x86_64/base
+            find bin -name "luci-app-openclash_*.ipk" -exec cp {} bin/packages/x86_64/base/ \; 2>/dev/null || true
+          fi
+
+      # txe: the package must carry the Makefile's version and the bundled files upstream's does
+      - name: Check Package
+        env:
+          VERSION: ${{ needs.Version.outputs.version }}
+        run: |
+          cd tmp/${{ matrix.target.sdk_dir }}/bin/packages/x86_64/base
+          ls -l ${{ matrix.target.artifact_pattern }}
+          if [ "${{ matrix.target.name }}" = "ipk" ]; then
+            PKG="luci-app-openclash_${VERSION}_all.ipk"
+            [ -f "$PKG" ] || { echo "::error::no $PKG"; exit 1; }
+            mkdir -p /tmp/pkgcheck && tar -xzf "$PKG" -C /tmp/pkgcheck
+            tar -tzf /tmp/pkgcheck/data.tar.gz | sed 's|^\./||' | sort > /tmp/pkgcheck/files
+          else
+            PKG="luci-app-openclash-${VERSION}.apk"
+            [ -f "$PKG" ] || { echo "::error::no $PKG"; exit 1; }
+            # an apk v3 package is not a tar: list it with the SDK's own apk
+            APK_BIN=$(find ../../../../staging_dir/host -type f -name apk -perm -u+x | head -1)
+            mkdir -p /tmp/pkgcheck/root
+            "$APK_BIN" extract --allow-untrusted --destination /tmp/pkgcheck/root "$PKG"
+            (cd /tmp/pkgcheck/root && find . -type f | sed 's|^\./||' | sort) > /tmp/pkgcheck/files
+          fi
+          for f in etc/openclash/GeoSite.dat etc/openclash/Country.mmdb etc/openclash/china_ip_route.ipset \
+                   etc/openclash/china_ip6_route.ipset usr/share/openclash/ui/zashboard/index.html \
+                   usr/share/openclash/ui/metacubexd/index.html usr/share/openclash/res/plugin_release_repo \
+                   www/luci-static/resources/openclash/js/cm6.min.js; do
+            grep -qx "$f" /tmp/pkgcheck/files || { echo "::error::$PKG lacks $f"; FAILED=1; }
+          done
+          echo "$PKG: $(wc -c < "$PKG") bytes, $(wc -l < /tmp/pkgcheck/files) files"
+          [ -z "$FAILED" ]
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openclash-${{ matrix.target.name }}
+          path: tmp/${{ matrix.target.sdk_dir }}/bin/packages/x86_64/base/${{ matrix.target.artifact_pattern }}
+          if-no-files-found: error
+
+  Release:
+    runs-on: ubuntu-latest
+    needs: [Version, Compile]
+    if: ${{ needs.Version.outputs.release == 'true' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Download IPK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: openclash-ipk
+          path: ./release
+
+      - name: Download APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: openclash-apk
+          path: ./release
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.Version.outputs.version }}
+          PRERELEASE: ${{ needs.Version.outputs.prerelease }}
+        run: |
+          cd release
+          # the same "version" file upstream keeps on its package branch: the updater reads line 1
+          echo "v${VERSION}" > version
+          echo "https://img.shields.io/badge/New Release-v${VERSION}-orange.svg" >> version
+          sha256sum luci-app-openclash_* luci-app-openclash-* version > SHA256SUMS
+          cat SHA256SUMS
+          if [ "$PRERELEASE" = "true" ]; then
+            KIND="--prerelease --latest=false"
+            NOTES="Test pre-release of luci-app-openclash ${VERSION} built from ${GITHUB_SHA}. Not for use; it is deleted after the test."
+          else
+            KIND="--latest"
+            NOTES="luci-app-openclash ${VERSION}: OpenClash ${VERSION%_p*} with the txehq changes (release ${VERSION##*_p}), built from ${GITHUB_SHA}. See docs/releases.md."
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag $KIND \
+            --title "$TAG" --notes "$NOTES" \
+            luci-app-openclash_* luci-app-openclash-* SHA256SUMS version
