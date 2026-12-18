@@ -3143,8 +3143,9 @@ revert_firewall()
       for handle in $(nft -a list sets |own_set |awk -F '# handle ' '{print$2}'); do
          nft delete set inet fw4 handle ${handle}
       done
-      # instance 1 serves the sources of this instance again (TXE-12019)
-      [ -n "$OC_SFX" ] && sh /usr/share/openclash/openclash_instance.sh apply-ranges
+      # instance 1 serves the sources of this instance again once it stops for good (TXE-12019);
+      # a firewall reload or a restart keeps them excluded, its core still serves them
+      [ -n "$OC_SFX" ] && [ "$OC_STOPPING" = "1" ] && sh /usr/share/openclash/openclash_instance.sh apply-ranges
    else
       for ipt in "iptables -nvL INPUT" "iptables -nvL FORWARD" "iptables -nvL OUTPUT" "iptables -nvL POSTROUTING -t nat" "iptables -nvL OUTPUT -t nat" "iptables -nvL OUTPUT -t mangle" "iptables -nvL PREROUTING -t nat" "iptables -nvL PREROUTING -t mangle" "ip6tables -nvL OUTPUT" "ip6tables -nvL INPUT" "ip6tables -nvL FORWARD" "ip6tables -nvL OUTPUT -t mangle" "ip6tables -nvL PREROUTING -t nat" "ip6tables -nvL PREROUTING -t mangle" "ip6tables -nvL POSTROUTING -t nat" "ip6tables -nvL OUTPUT -t nat"; do
          for comment in "openclash" "OpenClash"; do
@@ -4031,7 +4032,9 @@ stop_service()
       /usr/share/openclash/openclash_history_get.sh
 
       LOG_OUT "Step 2: Delete OpenClash Firewall Rules..."
+      [ "$OC_RESTARTING" = "1" ] || OC_STOPPING=1
       revert_firewall
+      OC_STOPPING=
 
       LOG_OUT "Step 3: Close The OpenClash Services..."
       for process in "openclash_streaming_unlock.lua"; do
@@ -4090,7 +4093,9 @@ restart()
    echo "OpenClash Restart..."
    LOG_TIP "OpenClash Restart..."
    check_run_quick
+   OC_RESTARTING=1
    stop_service
+   OC_RESTARTING=
    start
 }
 
