@@ -85,27 +85,33 @@ o = s:taboption("instance", DynamicList, "instance_src_cidr", translate("Source 
 o.description = translate("Client source networks this instance serves, e.g. 10.0.0.0/16. Traffic from other sources is never hijacked by this instance. Empty: every source; only instance 1 may stay empty next to other instances, it then serves every source except theirs. CIDRs may not overlap. Save & Apply puts the change into the running instances in place, without a restart (an instance started before this version: run openclash_instance.sh apply-ranges).")
 o.datatype = "cidr"
 o.placeholder = "10.0.0.0/16"
+-- the checks a start runs, on the values of the form (TXE-12019): a list that would leave the
+-- instance "Not Started" or that apply-ranges refuses is not saved
 o.validate = function(self, value, section)
-	local vals = type(value) == "table" and value or { value }
-	for _, v in ipairs(vals) do
+	local vals = {}
+	for _, v in ipairs(type(value) == "table" and value or { value }) do
 		if v and v ~= "" then
 			if not OCI.cidr_valid(v) then
 				return nil, translate("Not a valid IPv4/IPv6 CIDR") .. ": " .. v
 			end
-			for _, other in ipairs(OCI.list()) do
-				if other ~= oc_n then
-					local list = self.map.uci:get(OCI.pkg(other), "config", "instance_src_cidr") or {}
-					if type(list) == "string" then list = { list } end
-					for _, b in ipairs(list) do
-						if OCI.cidr_overlap(v, b) then
-							return nil, string.format(translate("Source CIDR %s overlaps %s of instance %d"), v, b, other)
-						end
-					end
-				end
-			end
+			vals[#vals + 1] = v
 		end
 	end
+	local e = OCI.src_errors(oc_n, vals, self.map.uci)
+	if e then return nil, e end
 	return value
+end
+-- emptying the list: an empty list may be refused too (instance 2..9 next to another one)
+o.remove = function(self, section)
+	local cur = self:cfgvalue(section)
+	if cur and (type(cur) ~= "table" or #cur > 0) then
+		local e = OCI.src_errors(oc_n, {}, self.map.uci)
+		if e then
+			self:add_error(section, "invalid", e)
+			return false
+		end
+	end
+	return DynamicList.remove(self, section)
 end
 
 o = s:taboption("op_mode", ListValue, "en_mode", font_red..bold_on..translate("Select Mode")..bold_off..font_off)

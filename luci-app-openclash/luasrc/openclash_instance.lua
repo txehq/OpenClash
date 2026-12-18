@@ -286,6 +286,7 @@ end
 
 -- Errors that stop instance n from running next to the other enabled instances.
 -- opts.all: compare with every instance, enabled or not (used when saving in LuCI).
+-- opts.src: the source CIDRs of instance n to check instead of those in UCI (a form's values).
 function M.check(n, opts)
 	opts = opts or {}
 	n = num(n) or 1
@@ -295,7 +296,7 @@ function M.check(n, opts)
 		errs[#errs + 1] = string.format(fmt, ...)
 	end
 
-	local my_src = get_list(c, n, "instance_src_cidr")
+	local my_src = opts.src or get_list(c, n, "instance_src_cidr")
 	for _, cidr in ipairs(my_src) do
 		if not M.cidr_valid(cidr) then
 			err("instance %d: source CIDR %s is not a valid IPv4/IPv6 CIDR", n, cidr)
@@ -378,6 +379,16 @@ function M.check(n, opts)
 		end
 	end
 	return errs
+end
+
+-- The errors about source CIDRs that a start of instance n would report with src as its
+-- list, as one message, or nil: the LuCI form refuses the values a start would refuse.
+function M.src_errors(n, src, c)
+	local out = {}
+	for _, e in ipairs(M.check(n, { cursor = c, src = src })) do
+		if e:find("source") then out[#out + 1] = e end
+	end
+	return #out > 0 and table.concat(out, "; ") or nil
 end
 
 -- CBI validator for a port option of instance n: refuses a port another instance uses.
