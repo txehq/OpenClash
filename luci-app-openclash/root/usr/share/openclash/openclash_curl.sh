@@ -218,6 +218,9 @@ EOF
 }
 
 CHECKSUM_RAW_PREFIX="https://raw.githubusercontent.com/vernesong/OpenClash"
+# this fork's own package releases (TXE-12064); res/plugin_release_repo is the one place that names the repository
+PLUGIN_RELEASE_REPO=$(sed -n '1s/[[:space:]]//gp' /usr/share/openclash/res/plugin_release_repo 2>/dev/null)
+[ -n "$PLUGIN_RELEASE_REPO" ] || PLUGIN_RELEASE_REPO="txehq/OpenClash"
 CHECKSUM_OIX_URL="https://github.com/vernesong/mihomo-oix/releases/download/Pre-Alpha/checksums.txt"
 
 resolve_checksum_from_url() {
@@ -226,6 +229,7 @@ resolve_checksum_from_url() {
 
     CHECKSUM_URL=""
     CHECKSUM_FILENAME=""
+    CHECKSUM_REQUIRED=0
 
     [ -z "$url" ] && return 1
 
@@ -242,6 +246,11 @@ resolve_checksum_from_url() {
     esac
 
     case "$base" in
+        *"github.com/${PLUGIN_RELEASE_REPO}/releases/download/"*)
+            # the release's own SHA256SUMS, through the same proxy; a release without one is refused
+            CHECKSUM_URL="${base%/*}/SHA256SUMS"
+            CHECKSUM_REQUIRED=1
+            ;;
         *"jsdelivr.net/gh/vernesong/OpenClash@"*)
             path="${base#*OpenClash@}"
             [ "${path%/*}" = "$path" ] && return 1
@@ -277,6 +286,10 @@ verify_sha256_checksum() {
     expected_hash=$(curl -sL -m 15 --connect-timeout 5 -H "User-Agent: $ua" "$checksum_url" 2>/dev/null \
         | awk -v n="$expected_name" '$2 ~ n {print $1; exit} $0 ~ n {print $1; exit}')
 
+    if [ -z "$expected_hash" ] && [ "$CHECKSUM_REQUIRED" = "1" ]; then
+        LOG_ERROR "No SHA256SUMS entry for【$expected_name】at【$checksum_url】, refusing the download"
+        return 1
+    fi
     if [ -z "$expected_hash" ]; then
         LOG_WARN "Checksum file unavailable or entry not found, skip verification for【$expected_name】"
         return 0

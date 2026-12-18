@@ -379,7 +379,7 @@ local function opcv()
 			return "0"
 		end
 		if fs.pkg_type() ~= "opkg" then
-			v = v:match("[%d%.]+") or ""
+			v = v:match("^[%d%.]+_p%d+") or v:match("[%d%.]+") or ""
 		end
 	end
 	if v and v ~= "" then
@@ -2028,6 +2028,8 @@ function action_update()
 		smart_enable = smart_enable(),
 		oix_core = is_oix(),
 		pkg_type = fs.pkg_type(),
+		plugin_release_repo = fs.plugin_release_repo(),
+		plugin_release_tag = fs.plugin_release_tag(),
 		coremetacv = coremetacv(),
 		opcv = opcv(),
 		github_address_mod = fs.uci_get_config("config", "github_address_mod") or "0",
@@ -3708,14 +3710,20 @@ function action_cdn_info()
 			return oix_version
 		end
 
-		local file = file_type == "plugin" and branch .. "/version" or branch .. "/core_version"
-		local ref
-		if file_type == "plugin" then
-			ref = (plugin_ver ~= "" and plugin_ver ~= "__latest__") and plugin_ver or "package"
-		else
-			ref = (core_ver ~= "" and core_ver ~= "__latest__") and core_ver or "core"
-		end
 		local ctype = classify_cdn(cdn)
+		if file_type == "plugin" then
+			-- the version file of this fork's release (TXE-12064): the picked tag, the test tag
+			-- or the latest release; jsDelivr does not serve release files
+			local tag = (plugin_ver ~= "" and plugin_ver ~= "__latest__") and plugin_ver or fs.plugin_release_tag()
+			local url = fs.plugin_release_url(tag, "version")
+			if ctype == "proxy" then
+				return cdn .. url
+			end
+			return url
+		end
+
+		local file = branch .. "/core_version"
+		local ref = (core_ver ~= "" and core_ver ~= "__latest__") and core_ver or "core"
 
 		if ctype == "raw" then
 			return "https://raw.githubusercontent.com/vernesong/OpenClash/" .. ref .. "/" .. file

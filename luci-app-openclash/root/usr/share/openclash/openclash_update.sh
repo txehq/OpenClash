@@ -45,10 +45,21 @@ if [ "$PLUGIN_DIRECT" -eq 0 ] && [ -z "$PLUGIN_LATEST" ]; then
    early_exit
 fi
 
+# version_compare <current> <latest>: 0 when latest is newer. The package manager's own order
+# first: this fork's versions are <upstream version>_p<n> (docs/releases.md), and _p10 must
+# sort after _p9, which the awk fallback below cannot do
 version_compare() {
     local current_ver="$1"
     local latest_ver="$2"
 
+    if [ "$PKG_TYPE" = "opkg" ] && command -v opkg >/dev/null 2>&1; then
+      opkg compare-versions "$current_ver" '<<' "$latest_ver"
+      return $?
+    fi
+    if [ "$PKG_TYPE" = "apk" ] && command -v apk >/dev/null 2>&1; then
+      [ "$(apk version -t "$current_ver" "$latest_ver" 2>/dev/null)" = "<" ]
+      return $?
+    fi
     if echo "1.0.0" | sort -V >/dev/null 2>&1; then
       if [ "$(printf '%s\n%s\n' "$current_ver" "$latest_ver" | sort -V | head -n1)" = "$current_ver" ] && [ "$current_ver" != "$latest_ver" ]; then
          return 0
@@ -86,7 +97,7 @@ LAST_VER=$(echo "$PLUGIN_LATEST" |sed "s/^v//g" |tr -d "\n")
 if [ "$PKG_TYPE" = "opkg" ]; then
    OP_CV=$(rm -f /var/lock/opkg.lock && opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
 else
-   OP_CV=$(rm -f /lib/apk/db/lock && apk list luci-app-openclash 2>/dev/null|grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*' | head -1 2>/dev/null)
+   OP_CV=$(rm -f /lib/apk/db/lock && apk list luci-app-openclash 2>/dev/null|grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*(_p[0-9]+)?' | head -1 2>/dev/null)
 fi
 OP_LV="$LAST_VER"
 github_address_mod=$(uci_get_config "github_address_mod" || echo 0)
@@ -138,36 +149,28 @@ if [ "$PLUGIN_DIRECT" -eq 1 ]; then
       DOWNLOAD_URL="$3"
       DOWNLOAD_PATH="/tmp/openclash.apk"
    fi
-   LAST_VER=$(echo "$DOWNLOAD_URL" | grep -oE 'luci-app-openclash[_-][0-9]+(\.[0-9]+)*' | head -1 | sed 's/^luci-app-openclash[_-]//')
+   LAST_VER=$(echo "$DOWNLOAD_URL" | grep -oE 'luci-app-openclash[_-][0-9]+(\.[0-9]+)*(_p[0-9]+)?' | head -1 | sed 's/^luci-app-openclash[_-]//')
    LOG_TIP "Start downloading【OpenClash - v$LAST_VER】..."
 elif [ -n "$OP_CV" ] && [ -n "$OP_LV" ] && version_compare "$OP_CV" "$OP_LV" && [ -n "$PLUGIN_LATEST" ]; then
    LOG_TIP "Start downloading【OpenClash - v$LAST_VER】..."
-   if [ "$github_address_mod" != "0" ]; then
-      if [ "$github_address_mod" == "https://cdn.jsdelivr.net/" ] || [ "$github_address_mod" == "https://fastly.jsdelivr.net/" ] || [ "$github_address_mod" == "https://testingcf.jsdelivr.net/" ]; then
-         if [ "$PKG_TYPE" = "opkg" ]; then
-            DOWNLOAD_URL="${github_address_mod}gh/vernesong/OpenClash@package/${RELEASE_BRANCH}/luci-app-openclash_${LAST_VER}_all.ipk"
-            DOWNLOAD_PATH="/tmp/openclash.ipk"
-         else
-            DOWNLOAD_URL="${github_address_mod}gh/vernesong/OpenClash@package/${RELEASE_BRANCH}/luci-app-openclash-${LAST_VER}.apk"
-            DOWNLOAD_PATH="/tmp/openclash.apk"
-         fi
-      else
-         if [ "$PKG_TYPE" = "opkg" ]; then
-            DOWNLOAD_URL="${github_address_mod}https://raw.githubusercontent.com/vernesong/OpenClash/package/${RELEASE_BRANCH}/luci-app-openclash_${LAST_VER}_all.ipk"
-            DOWNLOAD_PATH="/tmp/openclash.ipk"
-         else
-            DOWNLOAD_URL="${github_address_mod}https://raw.githubusercontent.com/vernesong/OpenClash/package/${RELEASE_BRANCH}/luci-app-openclash-${LAST_VER}.apk"
-            DOWNLOAD_PATH="/tmp/openclash.apk"
-         fi
-      fi
+   # the package is a file of this fork's GitHub release (TXE-12064): the test tag the router is
+   # pointed at, or v<version>; openclash_curl.sh checks it against that release's SHA256SUMS
+   if [ "$PKG_TYPE" = "opkg" ]; then
+      PKG_FILE="luci-app-openclash_${LAST_VER}_all.ipk"
+      DOWNLOAD_PATH="/tmp/openclash.ipk"
    else
-      if [ "$PKG_TYPE" = "opkg" ]; then
-         DOWNLOAD_URL="https://raw.githubusercontent.com/vernesong/OpenClash/package/${RELEASE_BRANCH}/luci-app-openclash_${LAST_VER}_all.ipk"
-         DOWNLOAD_PATH="/tmp/openclash.ipk"
-      else
-         DOWNLOAD_URL="https://raw.githubusercontent.com/vernesong/OpenClash/package/${RELEASE_BRANCH}/luci-app-openclash-${LAST_VER}.apk"
-         DOWNLOAD_PATH="/tmp/openclash.apk"
-      fi
+      PKG_FILE="luci-app-openclash-${LAST_VER}.apk"
+      DOWNLOAD_PATH="/tmp/openclash.apk"
+   fi
+   DOWNLOAD_URL=$(OC_MOD="$github_address_mod" OC_TAG="v$LAST_VER" OC_FILE="$PKG_FILE" lua -e '
+      local fs = require "luci.openclash"
+      local tag = fs.plugin_release_tag()
+      if tag == "" then tag = os.getenv("OC_TAG") end
+      print(fs.github_fetch_urls(os.getenv("OC_MOD"), fs.plugin_release_url(tag, os.getenv("OC_FILE")))[1])
+   ' 2>/dev/null)
+   if [ -z "$DOWNLOAD_URL" ]; then
+      LOG_ERROR "Failed to build the download address of【OpenClash - v$LAST_VER】"
+      early_exit
    fi
 else
    if [ -z "$PLUGIN_LATEST" ] || [ -z "$OP_CV" ] || [ -z "$OP_LV" ]; then
@@ -326,7 +329,7 @@ check_install_success()
    if [ "$PKG_TYPE" = "opkg" ]; then
       current_version=$(rm -f /var/lock/opkg.lock && opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
    else
-      current_version=$(apk list luci-app-openclash 2>/dev/null |grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*' | head -1 2>/dev/null)
+      current_version=$(apk list luci-app-openclash 2>/dev/null |grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*(_p[0-9]+)?' | head -1 2>/dev/null)
    fi
 
    if [ -n "$current_version" ] && [ "$current_version" = "$target_version" ]; then
