@@ -17,9 +17,17 @@
 #   (ip6 saddr @openclash_excl6 in the IPv6 chains), like upstream's lan_ac return rules.
 #   The sets hold what the live source sets of the instances that are up hold, so instance 1
 #   never takes the sources a running instance serves, even when a list in UCI is refused.
-# Only set elements and these exclusion rules change; no core is restarted.
+#   Its own rules directly in fw4's base chains (DNS hijack, QUIC and ICMP rejects, its
+#   jumps: the choice is OC_GUARD_AWK of nft.sh) carry "ip saddr != @openclash_excl" or
+#   "ip6 saddr != @openclash_excl6" then; a rule that lacks it gets it by "replace rule",
+#   which keeps its handle and counters. An instance with source CIDRs has the same rules
+#   guarded by its own set, and gets a missing guard the same way.
+# Only set elements, these exclusion rules and these guards change; no core is restarted.
 # A change between "serves every source" and "has source CIDRs" changes the rules
 # themselves and needs a restart of that instance.
+
+# OC_GUARD_AWK, the one choice of the rules that carry a source guard
+. /usr/share/openclash/nft.sh
 
 OC_RANGES_COMMENT="OpenClash Instance Exclusion"
 OC_RANGES_V4_CHAINS="openclash openclash_mangle openclash_dns_redirect"
@@ -67,9 +75,11 @@ oc_inst_up() {
    return 1
 }
 
-# instance 1 is up and serves every source: no guard set
+# instance 1 serves every source (no guard set) and is up, or is setting up its firewall
+# (OC_RANGES_INST1_START=1 from its set_firewall, before it adds its rules)
 oc_inst1_catch_all() {
-   oc_inst_up 1 && ! oc_has_set openclash_src
+   oc_has_set openclash_src && return 1
+   [ "$OC_RANGES_INST1_START" = 1 ] || oc_inst_up 1
 }
 
 # what the live source sets of the up instances 2..9 hold, one element per line
@@ -194,6 +204,49 @@ oc_excl_chains() {
    echo $OC_RANGES_V4_CHAINS $OC_RANGES_V6_CHAINS | tr ' ' '\n' | sort -u
 }
 
+# rules of an instance in fw4's base chains that carry a source guard (OC_GUARD_AWK), one per
+# line: "<chain> <handle> <guarded 0|1> <v6 0|1>" a tab and the rule as nft lists it
+oc_guard_rules() { # <instance> <guard: src|excl>
+   local c re
+   if [ "$2" = excl ]; then re='^ip6? saddr != @openclash_excl6? '
+   else re="^ip6? saddr @$(oc_pfx "$1")openclash_src6? "; fi
+   for c in dstnat mangle_prerouting forward input; do
+      oc_rnft -a list chain inet fw4 "$c" 2>/dev/null | awk -v c="$c" -v n="$1" -v re="$re" "$OC_GUARD_AWK"'
+         /# handle/ && !/^[ \t]*chain / {
+            if (n == 1) { if ($0 !~ /[Oo]pen[Cc]lash/ || $0 ~ /\[oc[2-9]\]|oc[2-9]_/) next }
+            else if (index($0, "[oc" n "]") == 0 && index($0, "oc" n "_") == 0) next
+            h = $0; sub(/.*# handle /, "", h)
+            t = $0; sub(/ # handle.*/, "", t); sub(/^[ \t]+/, "", t)
+            if (!oc_guarded(c, t)) next
+            printf "%s %s %d %d\t%s\n", c, h, (t ~ re) ? 1 : 0, oc_rule_v6(t) ? 1 : 0, t
+         }'
+   done
+}
+
+# batch lines that give every chosen rule of an instance its guard ("on") or take the
+# exclusion guard of instance 1 off ("off"); "replace rule" keeps handle and counters. nft
+# lists "meta nfproto" no more once a saddr match comes first, so taking a guard off puts it
+# back unless the rule still has it.
+oc_guard_fix() { # <instance> <src|excl> <on|off>
+   local p g4 g6 chain h has v6 t op="$3"
+   p=$(oc_pfx "$1")
+   if [ "$2" = excl ]; then g4="ip saddr != @openclash_excl"; g6="ip6 saddr != @openclash_excl6"
+   else g4="ip saddr @${p}openclash_src"; g6="ip6 saddr @${p}openclash_src6"; fi
+   oc_guard_rules "$1" "$2" | while IFS="$(printf '\t')" read -r head t; do
+      set -- $head; chain=$1; h=$2; has=$3; v6=$4
+      if [ "$has" = 0 ] && [ "$op" = on ]; then
+         [ "$v6" = 1 ] && echo "replace rule inet fw4 $chain handle $h $g6 $t" || echo "replace rule inet fw4 $chain handle $h $g4 $t"
+      elif [ "$has" = 1 ] && [ "$op" = off ]; then
+         t="${t#ip saddr != @openclash_excl }"; t="${t#ip6 saddr != @openclash_excl6 }"
+         case "$t" in
+            "meta nfproto "*) ;;
+            *) [ "$v6" = 1 ] && t="meta nfproto ipv6 $t" || t="meta nfproto ipv4 $t" ;;
+         esac
+         echo "replace rule inet fw4 $chain handle $h $t"
+      fi
+   done
+}
+
 oc_ranges_warn() {
    echo "$*" >&2
    echo "$(date "+%Y-%m-%d %H:%M:%S") [Warning] $*" >> /tmp/openclash.log
@@ -224,7 +277,10 @@ oc_apply_ranges_batch() {
       [ "$n" = 1 ] && continue
       if [ "$add" = 1 ]; then claimed="$claimed $cidrs"
       else claimed="$claimed $(oc_set_elems "${p}openclash_src") $(oc_set_elems "${p}openclash_src6")"; fi
+      # rules of this instance added before their guard existed (an older version) get it
+      oc_guard_fix "$n" src on
    done
+   oc_has_set openclash_src && oc_guard_fix 1 src on
 
    if oc_inst1_catch_all && oc_others_exist; then
       [ -n "$(oc_cidrs 1)" ] && oc_ranges_warn "instance 1: source CIDRs set, but it serves every source until it is restarted"
@@ -237,10 +293,12 @@ oc_apply_ranges_batch() {
       for c in $(oc_excl_chains); do
          oc_has_chain "$c" && oc_chain_fix "$c" $(oc_chain_wants "$c")
       done
+      oc_guard_fix 1 excl on
    else
       for c in $(oc_excl_chains); do
          oc_has_chain "$c" && oc_chain_fix "$c" 0 0
       done
+      oc_guard_fix 1 excl off
       oc_has_set openclash_excl && echo "delete set inet fw4 openclash_excl"
       oc_has_set openclash_excl6 && echo "delete set inet fw4 openclash_excl6"
    fi
@@ -289,11 +347,10 @@ check_ranges() {
          [ -n "$cidrs" ] || d "instance $n serves only its source set, its UCI list is empty"
          oc_same "${p}openclash_src" $(oc_v4 $cidrs) || d "${p}openclash_src is [$(oc_raw "${p}openclash_src")], UCI says [$(oc_v4 $cidrs | oc_join)]"
          oc_same "${p}openclash_src6" $(oc_v6 $cidrs) || d "${p}openclash_src6 is [$(oc_raw "${p}openclash_src6")], UCI says [$(oc_v6 $cidrs | oc_join)]"
-         # every jump of the instance from a prerouting chain is guarded by its set
-         for c in dstnat mangle_prerouting; do
-            oc_rnft list chain inet fw4 "$c" | grep -E "jump ${p}openclash" | grep -vq "saddr @${p}openclash_src" \
-               && d "$c has an unguarded jump to a ${p}openclash chain"
-         done
+         # every chosen base-chain rule of the instance is guarded by its set
+         oc_guard_rules "$n" src | while IFS="$(printf '\t')" read -r head t; do
+            set -- $head; [ "$3" = 1 ] || echo "DRIFT: instance $n: $1 rule (handle $2) has no guard @${p}openclash_src: $t"
+         done | grep . && drift=1
       else
          [ -n "$cidrs" ] && d "instance $n serves every source, its UCI list is [$cidrs]"
       fi
@@ -308,11 +365,18 @@ check_ranges() {
          oc_has_chain "$c" || continue
          oc_chain_ok "$c" $(oc_chain_wants "$c") || d "chain $c: exclusion rules missing or not first ($(oc_chain_layout "$c" | awk '{printf "%s ", $2}'))"
       done
+      # every chosen rule of instance 1 in fw4's base chains skips the other instances' sources
+      oc_guard_rules 1 excl | while IFS="$(printf '\t')" read -r head t; do
+         set -- $head; [ "$3" = 1 ] || echo "DRIFT: instance 1: $1 rule (handle $2) has no guard != @openclash_excl: $t"
+      done | grep . && drift=1
    else
       for c in $(oc_excl_chains); do
          oc_has_chain "$c" || continue
          oc_chain_ok "$c" 0 0 || d "chain $c has exclusion rules, but instance 1 needs none"
       done
+      oc_guard_rules 1 excl | while IFS="$(printf '\t')" read -r head t; do
+         set -- $head; [ "$3" = 0 ] || echo "DRIFT: instance 1: $1 rule (handle $2) has an exclusion guard, but instance 1 needs none: $t"
+      done | grep . && drift=1
       oc_has_set openclash_excl && d "set openclash_excl exists, but instance 1 needs none"
       oc_has_set openclash_excl6 && d "set openclash_excl6 exists, but instance 1 needs none"
    fi

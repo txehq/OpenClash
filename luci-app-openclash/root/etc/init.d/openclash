@@ -1395,6 +1395,14 @@ if [ -n "$FW4" ]; then
    if [ "$OC_SRC_GUARD" = "1" ]; then
       LOG_TIP "Instance $OC_INSTANCE Serves Source CIDRs【$(echo $instance_src_cidr)】Only..."
    fi
+   #instance 1 serving every source next to other instances: its exclusion sets first, then
+   #every rule below that a source guard applies to skips the other instances' sources
+   OC_EXCL_GUARD=0
+   if [ "$OC_INSTANCE" = "1" ] && [ "$OC_SRC_GUARD" != "1" ] && ls /etc/config/openclash_[2-9] >/dev/null 2>&1; then
+      oc_ranges_out=$(OC_RANGES_INST1_START=1 sh /usr/share/openclash/openclash_instance.sh apply-ranges 2>&1) || \
+         LOG_WARN "Source CIDRs of the other instances:【$(echo "$oc_ranges_out" | tr '\n' ' ')】"
+      nft list set inet fw4 openclash_excl >/dev/null 2>&1 && OC_EXCL_GUARD=1
+   fi
 
    #china ip route
    if [ "$china_ip_route" != "0" ] || [ "$disable_udp_quic" = "1" ]; then
@@ -3079,7 +3087,7 @@ if [ -f "${OC_ETC}/custom/openclash_custom_firewall_rules.sh" ]; then
    chmod +x ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
    # a separate process: nft-bin/nft gives its nft calls the names, tags and source guard
    # of this instance (TXE-12019)
-   PATH="/usr/share/openclash/nft-bin:$PATH" OC_SRC_GUARD="$OC_SRC_GUARD" ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
+   PATH="/usr/share/openclash/nft-bin:$PATH" OC_SRC_GUARD="$OC_SRC_GUARD" OC_EXCL_GUARD="$OC_EXCL_GUARD" ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
 fi
 
 #source ranges of every instance (TXE-12019): the sets of this instance, the exclusions of a

@@ -6,8 +6,10 @@
 # instance 1 script would run and, for instance N, renames its chains and sets with the
 # "ocN_" prefix and tags its comments "[ocN] ". With OC_SRC_GUARD=1 (the instance has source
 # CIDRs) each rule added to a prerouting-side fw4 chain gets "ip saddr @openclash_src"
-# (IPv6: @openclash_src6), so other sources never reach it. Instance 1 without source CIDRs
-# passes through unchanged, so its rules stay the upstream ones.
+# (IPv6: @openclash_src6), so other sources never reach it. With OC_EXCL_GUARD=1 (instance 1
+# without source CIDRs, next to other instances) the same rules get "ip saddr !=
+# @openclash_excl" (IPv6: @openclash_excl6), so the sources of the other instances never
+# reach them. Instance 1 alone passes through unchanged, so its rules stay the upstream ones.
 
 # the nft binary itself: PATH may start with the wrapper directory (nft-bin/nft)
 OC_NFT_BIN=""
@@ -16,6 +18,17 @@ for _oc_nft in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
 done
 unset _oc_nft
 OC_SRC_GUARD="${OC_SRC_GUARD:-0}"
+OC_EXCL_GUARD="${OC_EXCL_GUARD:-0}"
+# The one choice of the rules that carry a source guard, used when rules are added (here)
+# and when ranges.sh puts guards on live rules and checks them: every rule in dstnat and
+# mangle_prerouting, and the rejects (QUIC, ICMP) in forward and input. The other rules there
+# accept traffic another rule already chose, or concern the WAN side, not a LAN source.
+OC_GUARD_AWK='
+function oc_guarded(chain, rule) {
+   return chain ~ /^(dstnat|mangle_prerouting)$/ || (chain ~ /^(forward|input)$/ && rule ~ /REJECT/)
+}
+function oc_rule_v6(rule) { return rule ~ /ipv6|ip6 / }
+'
 OC_NFT_NAMES='openclash[a-z0-9_]*|localnetwork6?|lan_ac_(white|black)_(ips|ipv6s|macs)|wan_ac_black_(ips|ipv6s|ports)|common_ports|china_ip6?_route(_pass)?'
 
 oc_nft_map()
@@ -24,16 +37,18 @@ oc_nft_map()
    if [ "$OC_SRC_GUARD" = "1" ]; then
       guard4="ip saddr @openclash_src "
       guard6="ip6 saddr @openclash_src6 "
+   elif [ "$OC_EXCL_GUARD" = "1" ]; then
+      guard4="ip saddr != @openclash_excl "
+      guard6="ip6 saddr != @openclash_excl6 "
    fi
-   awk -v pfx="$OC_NFT_PFX" -v tag="$OC_NFT_TAG" -v g4="$guard4" -v g6="$guard6" -v names="$OC_NFT_NAMES" '
-   function guard(line,   m, head, rest, g) {
+   awk -v pfx="$OC_NFT_PFX" -v tag="$OC_NFT_TAG" -v g4="$guard4" -v g6="$guard6" -v names="$OC_NFT_NAMES" "$OC_GUARD_AWK"'
+   function guard(line,   head, rest, chain) {
       if (g4 == "") return line
-      if (!match(line, /^[ \t]*(add|insert) rule inet fw4 (dstnat|mangle_prerouting|forward|input)( position [0-9]+)? /)) return line
+      if (!match(line, /^[ \t]*(add|insert) rule inet fw4 [a-z_]+( position [0-9]+)? /)) return line
       head = substr(line, 1, RLENGTH); rest = substr(line, RLENGTH + 1)
-      # forward and input only carry the QUIC reject, the other rules there are not per source
-      if (head ~ / (forward|input)( |$)/ && rest !~ /QUIC REJECT/) return line
-      g = (rest ~ /ipv6|ip6 /) ? g6 : g4
-      return head g rest
+      chain = head; sub(/^[ \t]*(add|insert) rule inet fw4 /, "", chain); sub(/ .*/, "", chain)
+      if (!oc_guarded(chain, rest)) return line
+      return head (oc_rule_v6(rest) ? g6 : g4) rest
    }
    function rename(line,   out, re, s, pre) {
       if (pfx == "") return line
@@ -72,7 +87,7 @@ oc_nft_fail()
 # /dev/stdin; the commands or the file content go through oc_nft_map.
 nft()
 {
-   if [ -z "$OC_NFT_PFX" ] && [ "$OC_SRC_GUARD" != "1" ]; then
+   if [ -z "$OC_NFT_PFX" ] && [ "$OC_SRC_GUARD" != "1" ] && [ "$OC_EXCL_GUARD" != "1" ]; then
       "$OC_NFT_BIN" "$@"
       return
    fi
