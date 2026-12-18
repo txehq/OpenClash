@@ -290,6 +290,9 @@ opkg; apk-based releases are not covered.
 
 ### Later package upgrades
 
+The in-app updater installs this fork's own releases, never upstream's package: see
+[releases.md](releases.md).
+
 An opkg upgrade or reinstall runs the package's `postrm`, which deletes every
 file of the app, extra instances included. As upstream does for instance 1,
 `preinst` and `prerm` first copy instances 2..9 (UCI file, home, enabled flag)
