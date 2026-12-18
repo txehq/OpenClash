@@ -65,6 +65,11 @@ echo "$(sha256sum "$S/pkg" | cut -d' ' -f1)  $IPK" > "$S/sums"
 fresh; bash /usr/share/openclash/openclash_update.sh plugin_update "https://gh-proxy.example/" >/dev/null 2>&1
 check_urls "u06 updater download through the proxy" "https://gh-proxy.example/"
 grep -q 'Checksum Verification Successful' /tmp/openclash.log 2>/dev/null && pass "u06b a matching download passes the SHA256SUMS check" || fail "u06b matching download not accepted"
+if grep -q '^https://github.com/txehq/OpenClash/releases/download/.*/SHA256SUMS$' "$STUB_LOG" && ! grep -q '^https://gh-proxy.example/.*SHA256SUMS' "$STUB_LOG"; then
+	pass "u06c SHA256SUMS comes directly from github.com, not through the proxy"
+else
+	fail "u06c SHA256SUMS fetched through the proxy"
+fi
 
 # 7: a version picked in LuCI's history list (a direct URL): sums from the same release
 fresh; bash /usr/share/openclash/openclash_update.sh plugin_update "" "${REL}download/v${VER}/${IPK}" >/dev/null 2>&1

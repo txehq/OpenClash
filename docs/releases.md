@@ -81,7 +81,7 @@ The plugin update (Update in LuCI, the version list and the one-key update) read
 - the version list: `https://github.com/txehq/OpenClash/releases.atom`, keeping only tags
   `v<version>_p<n>` (a test tag such as `v0.0.0-test` is never listed);
 - the package: `https://github.com/txehq/OpenClash/releases/download/<tag>/<file>`, then the
-  same release's `SHA256SUMS`. A package whose hash does not match, or whose release has no
+  same release's `SHA256SUMS`, directly from github.com. A package whose hash does not match, or whose release has no
   entry for it, is refused (for this fork's release URLs the check is required, not best
   effort as it is for upstream's files).
 
@@ -102,7 +102,10 @@ and remove the option afterwards; with it empty the updater reads the latest rel
 Release files live on github.com, not in the repository, so:
 
 - a prefix proxy (any address that is not jsDelivr, such as `https://ghfast.top/`): the
-  version, the package and `SHA256SUMS` are fetched through it, as before;
+  version and the package are fetched through it, as before. `SHA256SUMS` is not: it always
+  comes directly from github.com, so that a proxy cannot hand out a package and a matching
+  sums file together (upstream fetches its own checksums directly as well). A router that
+  cannot reach github.com at all cannot update the plugin;
 - "0" (automatic): directly, then through each address of `res/cdn.list`;
 - the jsDelivr options (`cdn.jsdelivr.net`, `fastly.jsdelivr.net`, `testingcf.jsdelivr.net`)
   do not apply to the plugin: jsDelivr serves repository files, not release files, so the

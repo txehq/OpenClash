@@ -246,9 +246,15 @@ resolve_checksum_from_url() {
     esac
 
     case "$base" in
-        *"github.com/${PLUGIN_RELEASE_REPO}/releases/download/"*)
-            # the release's own SHA256SUMS, through the same proxy; a release without one is refused
-            CHECKSUM_URL="${base%/*}/SHA256SUMS"
+        "https://github.com/${PLUGIN_RELEASE_REPO}/releases/download/"*|*"/https://github.com/${PLUGIN_RELEASE_REPO}/releases/download/"*)
+            # this fork's package: the release's own SHA256SUMS, always fetched directly from
+            # github.com (never through the proxy that served the package, which could serve
+            # both); a release without an entry is refused
+            path="${base#*github.com/${PLUGIN_RELEASE_REPO}/releases/download/}"
+            local tag="${path%%/*}"
+            [ "$path" = "$tag/$name" ] || return 1
+            echo "$tag" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || return 1
+            CHECKSUM_URL="https://github.com/${PLUGIN_RELEASE_REPO}/releases/download/${tag}/SHA256SUMS"
             CHECKSUM_REQUIRED=1
             ;;
         *"jsdelivr.net/gh/vernesong/OpenClash@"*)
