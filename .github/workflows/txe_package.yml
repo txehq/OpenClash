@@ -164,7 +164,8 @@ jobs:
           fi
 
           # 更新 GeoSite.dat
-          RULES_RELEASE=$(curl -sf https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest -H "Authorization: Bearer ${{ github.token }}" | jq -r '.tag_name')
+          RULES_RELEASE=$(curl -s https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest | jq -r '.tag_name')
+          [ -n "$RULES_RELEASE" ] && [ "$RULES_RELEASE" != "null" ] || { echo "::error::no v2ray-rules-dat release tag"; exit 1; }
           curl -sSLf "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${RULES_RELEASE}/geosite.dat" -o tmp/GeoSite.dat
           mkdir -p $(dirname "$GEOSITE_PATH")
           cp tmp/GeoSite.dat "$GEOSITE_PATH"
