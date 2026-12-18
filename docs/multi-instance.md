@@ -65,9 +65,13 @@ other.
 
 Each instance has a UCI list `config.instance_src_cidr` (IPv4 and IPv6 CIDRs).
 When the list is set, every rule the instance puts in a prerouting-side `fw4`
-chain (`dstnat`, `mangle_prerouting`, `forward`, and its QUIC reject in `input`)
-carries `ip saddr @openclash_src` (or `ip6 saddr @openclash_src6`), so traffic
-from other sources never reaches the instance's chains.
+base chain carries `ip saddr @openclash_src` (or `ip6 saddr @openclash_src6`), so
+traffic from other sources never reaches the instance. Which rules those are is
+one choice (`OC_GUARD_AWK` in `nft.sh`), used when rules are added and when they
+are checked: every rule in `dstnat` and `mangle_prerouting` (the jumps to the
+instance's chains, the DNS hijack and DNS redirect), and the rejects in `input` and
+`forward` (QUIC, ICMP to the fake-ip range). The accept rules there accept traffic
+another rule already chose, and the WAN input rule concerns the WAN side.
 
 When the list is empty the instance serves every source, as upstream does; that
 is how an upgraded instance 1 behaves. Only instance 1 may stay empty next to
@@ -83,15 +87,26 @@ ip saddr @openclash_excl counter return comment "OpenClash Instance Exclusion"
 ip6 saddr @openclash_excl6 counter return comment "OpenClash Instance Exclusion"
 ```
 
-The sets and rules exist while any instance N exists (`/etc/config/openclash_N`);
-the sets hold the source CIDRs of the instances whose firewall rules are up. So
-instance 1 can keep running, unchanged, while instances are added next to it.
+Its rules directly in fw4's base chains, chosen as above, carry
+`ip saddr != @openclash_excl` (or `ip6 saddr != @openclash_excl6`). So its DNS
+hijack at the top of `dstnat` (`enable_redirect_dns=1`), its QUIC and ICMP rejects
+and its jumps all let the other instances' sources pass to their own instance.
+Instance 1 sets the guard as it adds those rules, and `apply-ranges` puts it on a
+rule that lacks it, or takes it off when no other instance is left, with
+`replace rule`, which keeps the rule's handle and counters.
+
+The sets, return rules and guards exist while any instance N exists
+(`/etc/config/openclash_N`). The sets hold what the live source sets of the
+instances that are up hold, not what UCI says, so instance 1 never takes the
+sources of a running instance, even while a list in UCI is refused. So instance 1
+can keep running, without a restart, while instances are added next to it.
 
 At start, an instance is refused, with the reason in its log, when:
 
-* its source CIDRs overlap each other or another instance's, or it is instance
-  2..9 with an empty list, or another instance 2..9 with an empty list is
-  enabled;
+* its source CIDRs overlap another instance's (overlaps within its own list are
+  fine: nft merges them), or it is instance 2..9 with an empty list, or another
+  instance 2..9 with an empty list runs (one that is only enabled is refused by
+  its own check and stands in no one's way);
 * any of its ports (redir, tproxy, mixed, socks, http, DNS, API) is used by
   another instance;
 * its fake-ip range overlaps another instance's;
@@ -99,7 +114,9 @@ At start, an instance is refused, with the reason in its log, when:
   proxy the router's own traffic (`router_self_proxy=1`);
 * it is instance 2..9 and uses TUN mode, or runs on iptables (fw3).
 
-The LuCI settings page runs the same check when you save.
+The LuCI settings page runs the same check on the values of the form when you
+save, so a list that a start or `apply-ranges` would refuse is not saved; that
+covers emptying the list of an instance 2..9.
 
 ### Live source ranges
 
@@ -112,10 +129,13 @@ Source CIDR changes go into the running instances without a restart:
 
 `apply-ranges` reads every instance's list from UCI and writes, in one `nft -f`
 transaction, the elements of each running instance's `openclash_src` and
-`openclash_src6` sets and, for a catch-all instance 1, the exclusion sets and
-their return rules. It changes no other rule: instance 1's rules keep their
-handles and counters, and no core restarts, so open connections stay up. It
-refuses, and changes nothing, when the lists fail the check above.
+`openclash_src6` sets and, for a catch-all instance 1, the exclusion sets, their
+return rules and the guards of its base-chain rules. It changes no other rule:
+instance 1's rules keep their handles and counters, and no core restarts, so open
+connections stay up. When the lists fail the check above it leaves the elements of
+the source sets as they are and exits 1, but still makes instance 1's exclusions
+follow the live sets. A failure during a firewall setup lands in the instance's
+log.
 
 It runs:
 
@@ -124,30 +144,34 @@ It runs:
   trigger for its own config that runs `/etc/init.d/openclash[_N] reload ranges`.
   A plain `reload` still does what upstream's does. A failure lands in the
   instance's log as "Source CIDRs Not Applied";
-* when instance N starts or stops, and when it is removed (`openclash_instance.sh
-  remove N`): the exclusions of instance 1 follow;
+* when instance N starts, when it stops for good (`stop`, not a restart or a
+  firewall reload, during which its core keeps serving its sources), and when it
+  is removed (`openclash_instance.sh remove N`): the exclusions of instance 1
+  follow;
 * at the end of every firewall setup (start, restart, firewall reload), so a
   reboot or `fw4 reload` regenerates the same sets and rules through the same
   code.
 
 `check-ranges` compares the live firewall with what a full regeneration would
 produce: each running instance's `openclash_src` elements against its UCI list,
-the exclusion sets against the CIDRs of the running instances, the place of the
-exclusion rules (first in each chain, once per family), and the guards of the
-instances' jumps in `dstnat` and `mangle_prerouting`. It prints one `DRIFT:` line
-per difference and exits 1, or exits 0. Elements are compared as address
-intervals, because nft's `auto-merge` joins adjacent CIDRs (`10.40.0.0/16` and
-`10.41.0.0/24` are listed as `10.40.0.0-10.41.0.255`).
+the exclusion sets against the live source sets of the running instances, the
+place of the exclusion rules (first in each chain, once per family), and the guard
+of every chosen base-chain rule of every instance (so a rule added upstream later
+without one shows up). It prints one `DRIFT:` line per difference and exits 1, or
+exits 0. IPv4 elements are compared as address intervals, because nft's
+`auto-merge` joins adjacent CIDRs (`10.40.0.0/16` and `10.41.0.0/24` are listed as
+`10.40.0.0-10.41.0.255`); IPv6 lists go through a scratch nft set first, so they
+are compared in nft's form (`2001:DB8::/33` and `2001:db8:8000::/33` are listed as
+`2001:db8::/32`).
 
 Limits:
 
 * A change made with the `uci` CLI sends no event: run `apply-ranges` after it.
 * Switching instance 1 between "no list" (catch-all) and "a list" changes its
   rules themselves, not only set elements: restart instance 1 for that.
-* Instance 1's few rules directly in fw4's base chains (its QUIC reject in
-  `input` and `forward`, the ICMP reject for fake-ip addresses, and with
-  `lan_ac` its DNS redirect at the top of `dstnat`) carry no exclusion and still
-  apply to every source.
+* Instance 1's rules in the router's own chains (`nat_output`, `mangle_output`,
+  `output`, `srcnat`) carry no guard: they concern the router's traffic, which only
+  one instance may proxy.
 * An instance started before this version runs the old firewall code until its
   next start: it has no trigger, so run `apply-ranges` by hand after saving.
 
@@ -240,12 +264,17 @@ tar -xzOf luci-app-openclash.ipk ./data.tar.gz \
 sh /tmp/oc-hot.sh luci-app-openclash.ipk
 ```
 
-It writes down every running core's pid, replaces the installed package's
-`prerm` and `postrm` with ones that only take the backups the new package
-restores (instance 1's as upstream does, and instances 2..9), and runs
-`opkg install --force-reinstall` with `OC_HOT_INSTALL=1`, which tells the new
-`uci-defaults` not to restart instances 2..9. Afterwards it checks that every
-core kept its pid and exits 1 if one did not. No nft rule of any instance is
+It writes down every running core's pid and the inode and mtime of every
+instance's `cache.db`, replaces the installed package's `prerm` and `postrm` with
+ones that only take backups and delete nothing, and runs
+`opkg install --force-reinstall` with `OC_HOT_INSTALL=1`. With it, the new
+`uci-defaults` restores only the files opkg wrote anew, the package's own files
+under `/etc/openclash` (custom lists, overwrite modules, data files) and
+`/etc/config/openclash`, each by rename, leaves every other file and the homes of
+instances 2..9 as they are (nothing rolls back, no open file is rewritten), and
+restarts nothing. Afterwards the helper checks that every core kept its pid and
+every `cache.db` its inode and mtime, and exits 1 if not (a core that writes its
+`cache.db` during the install also trips it: check again). No nft rule of any instance is
 touched; LuCI (uhttpd) is restarted. With no core running it is a plain
 `opkg install --force-reinstall`.
 
