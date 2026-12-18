@@ -348,13 +348,16 @@ function M.check(n, opts)
 			local other_src = get_list(c, o, "instance_src_cidr")
 			-- instance 1 may serve every source next to instances with source CIDRs: it then
 			-- serves every source except theirs (exclusion set, ranges.sh)
-			if #my_src == 0 and #other_src == 0 then
+			-- an instance 2..9 with an empty list is refused by its own check; it stands in the
+			-- way of another instance only when its core runs (it started before the rule)
+			local o_blocks = opts.all or M.core_running(o)
+			if #my_src == 0 and #other_src == 0 and (n ~= 1 or o_blocks) then
 				err("instances %d and %d both serve every source; set the source CIDRs of instance %d",
 					n, o, n == 1 and o or n)
 			elseif #my_src == 0 and n ~= 1 then
 				err("instance %d serves every source but instance %d is %s; only instance 1 may serve every source, set the source CIDRs of instance %d",
 					n, o, opts.all and "configured" or "enabled", n)
-			elseif #other_src == 0 and o ~= 1 then
+			elseif #other_src == 0 and o ~= 1 and #my_src > 0 and o_blocks then
 				err("instance %d serves every source (no source CIDRs set), so instance %d cannot run next to it; only instance 1 may serve every source", o, n)
 			elseif #my_src > 0 and #other_src > 0 then
 				for _, a in ipairs(my_src) do

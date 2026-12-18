@@ -3084,7 +3084,10 @@ fi
 
 #source ranges of every instance (TXE-12019): the sets of this instance, the exclusions of a
 #catch-all instance 1; the same code applies them live (openclash_instance.sh apply-ranges)
-[ -n "$FW4" ] && sh /usr/share/openclash/openclash_instance.sh apply-ranges
+if [ -n "$FW4" ]; then
+   oc_ranges_out=$(sh /usr/share/openclash/openclash_instance.sh apply-ranges 2>&1) || \
+      LOG_WARN "Source CIDRs Not Applied:【$(echo "$oc_ranges_out" | tr '\n' ' ')】"
+fi
 
 } >/dev/null 2>&1
 

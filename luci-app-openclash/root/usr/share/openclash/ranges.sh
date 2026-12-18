@@ -15,10 +15,11 @@
 #   the first rules of each of its prerouting-side chains, one return rule per family:
 #     ip saddr @openclash_excl counter return comment "OpenClash Instance Exclusion"
 #   (ip6 saddr @openclash_excl6 in the IPv6 chains), like upstream's lan_ac return rules.
-#   The sets hold the source CIDRs of the instances whose firewall rules are up.
-# Only set elements and these exclusion rules change; no other rule of any instance is
-# touched, no core is restarted. A change between "serves every source" and "has source
-# CIDRs" changes the rules themselves and needs a restart of that instance.
+#   The sets hold what the live source sets of the instances that are up hold, so instance 1
+#   never takes the sources a running instance serves, even when a list in UCI is refused.
+# Only set elements and these exclusion rules change; no core is restarted.
+# A change between "serves every source" and "has source CIDRs" changes the rules
+# themselves and needs a restart of that instance.
 
 OC_RANGES_COMMENT="OpenClash Instance Exclusion"
 OC_RANGES_V4_CHAINS="openclash openclash_mangle openclash_dns_redirect"
@@ -71,13 +72,15 @@ oc_inst1_catch_all() {
    oc_inst_up 1 && ! oc_has_set openclash_src
 }
 
-# the CIDRs the up instances 2..9 claim, one per line
-oc_claimed() {
+# what the live source sets of the up instances 2..9 hold, one element per line
+oc_claimed_live() {
    local n
    for n in $(oc_ranges_instances); do
       [ "$n" = 1 ] && continue
-      oc_inst_up "$n" && oc_cidrs "$n" | tr ' ' '\n'
-   done | grep -v '^$'
+      oc_has_set "oc${n}_openclash_src" || continue
+      oc_set_elems "oc${n}_openclash_src"
+      oc_set_elems "oc${n}_openclash_src6"
+   done
 }
 
 # elements of a live set, one per line, sorted; /32 and /128 written as plain addresses
@@ -196,27 +199,35 @@ oc_ranges_warn() {
    echo "$(date "+%Y-%m-%d %H:%M:%S") [Warning] $*" >> /tmp/openclash.log
 }
 
+# the batch; OC_RANGES_ELEMS=0 leaves the elements of the source sets as they are (the lists
+# in UCI were refused), the exclusions and guards still follow the live sets
 oc_apply_ranges_batch() {
-   local n p cidrs c w claimed
+   local n p cidrs c claimed="" add
    for n in $(oc_ranges_instances); do
       p=$(oc_pfx "$n")
       oc_has_set "${p}openclash_src" || continue
       cidrs=$(oc_cidrs "$n")
-      if [ -z "$cidrs" ]; then
+      add=0
+      if [ "$OC_RANGES_ELEMS" = 0 ]; then
+         :
+      elif [ -z "$cidrs" ]; then
          oc_ranges_warn "instance $n: no source CIDRs set, but its rules serve only its old ones; restart instance $n to serve every source"
-         continue
+      else
+         add=1
+         echo "flush set inet fw4 ${p}openclash_src"
+         oc_elem_line "${p}openclash_src" $(oc_v4 $cidrs)
+         echo "add set inet fw4 ${p}openclash_src6 { type ipv6_addr; flags interval; auto-merge; }"
+         echo "flush set inet fw4 ${p}openclash_src6"
+         oc_elem_line "${p}openclash_src6" $(oc_v6 $cidrs)
       fi
-      echo "flush set inet fw4 ${p}openclash_src"
-      oc_elem_line "${p}openclash_src" $(oc_v4 $cidrs)
-      echo "add set inet fw4 ${p}openclash_src6 { type ipv6_addr; flags interval; auto-merge; }"
-      echo "flush set inet fw4 ${p}openclash_src6"
-      oc_elem_line "${p}openclash_src6" $(oc_v6 $cidrs)
+      # what the set holds after this batch
+      [ "$n" = 1 ] && continue
+      if [ "$add" = 1 ]; then claimed="$claimed $cidrs"
+      else claimed="$claimed $(oc_set_elems "${p}openclash_src") $(oc_set_elems "${p}openclash_src6")"; fi
    done
 
-   oc_inst1_catch_all || return 0
-   [ -n "$(oc_cidrs 1)" ] && oc_ranges_warn "instance 1: source CIDRs set, but it serves every source until it is restarted"
-   if oc_others_exist; then
-      claimed=$(oc_claimed)
+   if oc_inst1_catch_all && oc_others_exist; then
+      [ -n "$(oc_cidrs 1)" ] && oc_ranges_warn "instance 1: source CIDRs set, but it serves every source until it is restarted"
       echo "add set inet fw4 openclash_excl { type ipv4_addr; flags interval; auto-merge; }"
       echo "add set inet fw4 openclash_excl6 { type ipv6_addr; flags interval; auto-merge; }"
       echo "flush set inet fw4 openclash_excl"
@@ -237,28 +248,29 @@ oc_apply_ranges_batch() {
 }
 
 apply_ranges() {
-   local batch rc n errs
+   local batch rc=0 n errs elems=1
    [ -n "$OC_RANGES_NFT" ] && command -v fw4 >/dev/null 2>&1 || return 0
    oc_rnft list table inet fw4 >/dev/null 2>&1 || return 0
    exec 886>"/tmp/lock/openclash_ranges.lock" 2>/dev/null
    flock -x 886 2>/dev/null
-   # refuse ranges that overlap: the overlap check of a start, for every up instance
+   # lists that fail the overlap check of a start (for an up instance) leave the elements of
+   # the source sets alone; instance 1's exclusions still follow what the up instances serve
    for n in $(oc_ranges_instances); do
       oc_inst_up "$n" || continue
       errs=$(lua /usr/share/openclash/openclash_instance.lua check "$n" 2>&1 | grep -i 'source\|serves every') || continue
       [ -n "$errs" ] || continue
       echo "$errs" >&2
-      echo "apply-ranges: nothing changed" >&2
-      flock -u 886 2>/dev/null
-      return 1
+      elems=0
+      rc=1
    done
+   [ "$elems" = 0 ] && echo "apply-ranges: source CIDRs refused, the source sets keep their elements" >&2
    batch="/tmp/openclash_ranges.$$.nft"
-   oc_apply_ranges_batch > "$batch"
-   rc=0
+   OC_RANGES_ELEMS=$elems oc_apply_ranges_batch > "$batch"
    if [ -s "$batch" ]; then
-      oc_rnft -f "$batch"
-      rc=$?
-      [ "$rc" -ne 0 ] && echo "apply-ranges: nft refused the batch, nothing changed" >&2
+      if ! oc_rnft -f "$batch"; then
+         echo "apply-ranges: nft refused the batch, nothing changed" >&2
+         rc=1
+      fi
    fi
    rm -f "$batch"
    flock -u 886 2>/dev/null
@@ -287,7 +299,7 @@ check_ranges() {
       fi
    done
    if oc_inst1_catch_all && oc_others_exist; then
-      claimed=$(oc_claimed)
+      claimed=$(oc_claimed_live)
       oc_has_set openclash_excl || d "set openclash_excl missing"
       oc_same openclash_excl $(oc_v4 $claimed) || d "openclash_excl is [$(oc_raw openclash_excl)], the other instances claim [$(oc_v4 $claimed | oc_join)]"
       oc_has_set openclash_excl6 || d "set openclash_excl6 missing"
