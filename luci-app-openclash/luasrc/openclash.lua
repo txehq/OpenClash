@@ -52,6 +52,7 @@ local tostring = tostring
 local table = table
 local math = math
 local pcall = pcall
+local ipairs = ipairs
 local b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
 --- LuCI filesystem library.

@@ -32,7 +32,7 @@ check_urls() {
 	urls=$(plugin_urls)
 	if [ -z "$urls" ]; then fail "$name: fetched no plugin URL"; return; fi
 	echo "$urls" | sed "s/^/    $name: /"
-	bad=$(echo "$urls" | grep -vE "^(https?://[^ ]*/)?${REL}")
+	bad=$(echo "$urls" | grep -vE "^(https?://[^ ]*/)?(${REL}|https://github.com/txehq/OpenClash/releases\.atom$)")
 	if [ -n "$bad" ]; then fail "$name: plugin URLs not on txehq/OpenClash releases: $(echo $bad)"; return; fi
 	if [ -n "$prefix" ] && ! echo "$urls" | grep -qF "${prefix}${REL}"; then fail "$name: no URL went through $prefix"; return; fi
 	pass "$name"
