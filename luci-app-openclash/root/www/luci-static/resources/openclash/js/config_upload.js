@@ -1,3 +1,8 @@
+// Home of the OpenClash instance this page edits: the oc_instance cookie (TXE-12019).
+var OC_ETC = (function () {
+    var m = document.cookie.match(/(?:^|;\s*)oc_instance=([2-9])(?:;|$)/);
+    return m ? '/etc/openclash_' + m[1] : '/etc/openclash';
+})();
 // Extracted from luasrc/view/openclash/config_upload.htm - edit this file, not the template.
 // <%:Message%> markers and <%=...%> islands are compiled server-side by the "openclash/translate_js" controller action.
 
@@ -1751,7 +1756,7 @@ var SubPanel = {
         this.startTimer('sw-elapsed', 0);
         this.startStream('sw-log-host', 'init');
         XHR.get('<%=url("admin", "services", "openclash", "switch_config")%>', {
-            config_file: '/etc/openclash/config/' + name + '.yaml'
+            config_file: OC_ETC + '/config/' + name + '.yaml'
         }, function(x, data) {
             if (x && x.status == 200 && data && data.status === 'success') {
                 self.setSwitchStage(1);
@@ -3574,7 +3579,7 @@ var ConfigUploader = {
             var targetName = /\.ya?ml$/i.test(filename) ? filename : filename + '.yaml';
             XHR.get('<%=url("admin", "services", "openclash", "create_file")%>', {
                 filename: targetName,
-                filepath: '/etc/openclash/config/'
+                filepath: OC_ETC + '/config/'
             }, function(x, status) {
                 if (x && x.status == 200) {
                     self.finishUpload(targetName);

@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local m, s, o
 local openclash = "openclash"
@@ -37,7 +39,7 @@ s.addremove = false
 o = s:option(ListValue, "config", translate("Config File"))
 o:value("all", translate("Use For All Config File"))
 local e,a={}
-for t,f in ipairs(fs.glob("/etc/openclash/config/*"))do
+for t,f in ipairs(fs.glob((OCI.etc() .. "/config/*")))do
 	a=fs.stat(f)
 	if a then
 		e[t]={}
@@ -180,7 +182,7 @@ end
 o = s:option(DynamicList, "other_group", translate("Other Group (Support Regex)"))
 o.description = font_red..bold_on..translate("The Added Proxy Groups Must Exist Except 'DIRECT' & 'REJECT' & 'REJECT-DROP' & 'PASS' & 'GLOBAL'")..bold_off..font_off
 o:value("all", translate("All Groups"))
-uci:foreach("openclash", "proxy_groups",
+uci:foreach(OCI.pkg(), "proxy_groups",
 function(s)
 		if s.name ~= "" and s.name ~= nil and s.name ~= m.uci:get(openclash, sid, "name") and (s.config == m.uci:get(openclash, sid, "config") or s.config == "all") then
 			o:value(s.name)
@@ -210,8 +212,8 @@ local function sync_group_name(section, old_name, new_name)
 		return value == pattern
 	end
 
-	uci:foreach("openclash", "proxies", function(s)
-		local groups = uci:get("openclash", s[".name"], "groups")
+	uci:foreach(OCI.pkg(), "proxies", function(s)
+		local groups = uci:get(OCI.pkg(), s[".name"], "groups")
 		if groups then
 			local new_groups = {}
 			local changed = false
@@ -224,14 +226,14 @@ local function sync_group_name(section, old_name, new_name)
 				end
 			end
 			if changed then
-				uci:delete("openclash", s[".name"], "groups")
-				uci:set_list("openclash", s[".name"], "groups", new_groups)
+				uci:delete(OCI.pkg(), s[".name"], "groups")
+				uci:set_list(OCI.pkg(), s[".name"], "groups", new_groups)
 			end
 		end
 	end)
 
-	uci:foreach("openclash", "proxy_providers", function(s)
-		local groups = uci:get("openclash", s[".name"], "groups")
+	uci:foreach(OCI.pkg(), "proxy_providers", function(s)
+		local groups = uci:get(OCI.pkg(), s[".name"], "groups")
 		if groups then
 			local new_groups = {}
 			local changed = false
@@ -244,15 +246,15 @@ local function sync_group_name(section, old_name, new_name)
 				end
 			end
 			if changed then
-				uci:delete("openclash", s[".name"], "groups")
-				uci:set_list("openclash", s[".name"], "groups", new_groups)
+				uci:delete(OCI.pkg(), s[".name"], "groups")
+				uci:set_list(OCI.pkg(), s[".name"], "groups", new_groups)
 			end
 		end
 	end)
 
-	uci:foreach("openclash", "proxy_groups", function(s)
+	uci:foreach(OCI.pkg(), "proxy_groups", function(s)
 		if s[".name"] ~= section then
-			local other_group = uci:get("openclash", s[".name"], "other_group")
+			local other_group = uci:get(OCI.pkg(), s[".name"], "other_group")
 			if other_group then
 				local new_other = {}
 				local changed = false
@@ -265,29 +267,29 @@ local function sync_group_name(section, old_name, new_name)
 					end
 				end
 				if changed then
-				uci:delete("openclash", s[".name"], "other_group")
-				uci:set_list("openclash", s[".name"], "other_group", new_other)
+				uci:delete(OCI.pkg(), s[".name"], "other_group")
+				uci:set_list(OCI.pkg(), s[".name"], "other_group", new_other)
 				end
 			end
 		end
 	end)
 
-	main_uci:foreach("openclash", "dns_servers", function(s)
-		local specific_group = main_uci:get("openclash", s[".name"], "specific_group")
+	main_uci:foreach(OCI.pkg(), "dns_servers", function(s)
+		local specific_group = main_uci:get(OCI.pkg(), s[".name"], "specific_group")
 		if matches(old_name, specific_group) then
-			main_uci:set("openclash", s[".name"], "specific_group", new_name)
+			main_uci:set(OCI.pkg(), s[".name"], "specific_group", new_name)
 		end
 	end)
 
-	uci:foreach("openclash", "proxies", function(s)
-		local dialer_proxy = uci:get("openclash", s[".name"], "dialer_proxy")
+	uci:foreach(OCI.pkg(), "proxies", function(s)
+		local dialer_proxy = uci:get(OCI.pkg(), s[".name"], "dialer_proxy")
 		if matches(old_name, dialer_proxy) then
-			uci:set("openclash", s[".name"], "dialer_proxy", new_name)
+			uci:set(OCI.pkg(), s[".name"], "dialer_proxy", new_name)
 		end
 	end)
 
-	main_uci:commit("openclash")
-	uci:commit("openclash")
+	main_uci:commit(OCI.pkg())
+	uci:commit(OCI.pkg())
 end
 
 local t = {

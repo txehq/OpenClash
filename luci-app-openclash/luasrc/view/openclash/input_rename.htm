@@ -4,7 +4,7 @@
 function import_new_file_name(btn, file_path, file_name) {
 		ocPrompt('<%:Paste the new file name (including the extension) here:%>', file_name, function(value, setError, close) {
 			if (!value) return;
-			if (file_path == "/etc/openclash/config/" && value.split('.').pop() != "yaml" && value.split('.').pop() != "yml") {
+			if (/^\/etc\/openclash(_[2-9])?\/config\/$/.test(file_path) && value.split('.').pop() != "yaml" && value.split('.').pop() != "yml") {
 				setError('<%:Illegal extension!%>');
 				return;
 			}

@@ -1,4 +1,5 @@
 #!/bin/sh
+. $IPKG_INSTROOT/usr/share/openclash/instance.sh
 . /lib/functions.sh
 
 # The stock loader evaluates the whole export in the shell, seconds once the dynamic sections
@@ -69,16 +70,16 @@ config_load_full() {
 
 uci_get_config() {
     local key="$1"
-    uci -q get openclash.@overwrite[0]."$key" || uci -q get openclash.config."$key"
+    uci -q get ${OC_UCI}.@overwrite[0]."$key" || uci -q get ${OC_UCI}.config."$key"
 }
 
 # Prints one "<tag>\t<name>\t<value>" line per age key, tag P = public / S = secret, from a
 # single "uci show" dump; a tag or a name restricts the output.
 uci_age_keys_dump() {
-  [ -f /etc/config/openclash ] || return 0
-  grep -q config_age_secret /etc/config/openclash 2>/dev/null || return 0
+  [ -f /etc/config/$OC_UCI ] || return 0
+  grep -q config_age_secret /etc/config/$OC_UCI 2>/dev/null || return 0
 
-  uci -q show openclash 2>/dev/null | awk -v only_tag="$1" -v only_name="$2" '
+  uci -q show ${OC_UCI} 2>/dev/null | awk -v only_tag="$1" -v only_name="$2" -v pkg="$OC_UCI." '
     BEGIN {
       sq = sprintf("%c", 39)
       escaped = sq sprintf("%c", 92) sq sq
@@ -93,8 +94,8 @@ uci_age_keys_dump() {
         val = substr(val, 2, length(val) - 2)
         while ((p = index(val, escaped)) > 0) val = substr(val, 1, p - 1) sq substr(val, p + 4)
       }
-      if (index(key, "openclash.") != 1) next
-      rest = substr(key, 11)
+      if (index(key, pkg) != 1) next
+      rest = substr(key, length(pkg) + 1)
       dot = 0
       for (i = 1; i <= length(rest); i++) if (substr(rest, i, 1) == ".") dot = i
       if (dot == 0) { type[rest] = val; next }
@@ -153,19 +154,19 @@ uci_set_age_keys_by_name() {
     [ "$cfg_name" = "$name" ] && target_section="$section"
   }
 
-  config_load openclash
+  config_load "$OC_UCI"
   config_foreach _find_age_section config_age_secret
 
   if [ -z "$target_section" ]; then
-    target_section=$(uci -q add openclash config_age_secret)
+    target_section=$(uci -q add ${OC_UCI} config_age_secret)
   fi
 
   [ -n "$target_section" ] || return 1
 
-  uci -q set openclash."$target_section".name="$name"
-  [ -n "$secret" ] && uci -q set openclash."$target_section".secret="$secret"
-  [ -n "$public" ] && uci -q set openclash."$target_section".public="$public"
-  uci -q commit openclash
+  uci -q set ${OC_UCI}."$target_section".name="$name"
+  [ -n "$secret" ] && uci -q set ${OC_UCI}."$target_section".secret="$secret"
+  [ -n "$public" ] && uci -q set ${OC_UCI}."$target_section".public="$public"
+  uci -q commit ${OC_UCI}
 
   return 0
 }

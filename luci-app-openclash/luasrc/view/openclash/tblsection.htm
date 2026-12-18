@@ -3,6 +3,7 @@ local rowcnt = 1
 -- Follow the parent Map cursor so every caller keeps its own config dir
 local uci = self.map.uci or require("luci.model.uci").cursor()
 local fs = require "luci.openclash"
+local OCI = require "luci.openclash_instance"
 
 function rowstyle()
     rowcnt = rowcnt + 1
@@ -26,7 +27,7 @@ if self.sectiontype == "dns_servers" then
     table.insert(e, {name="fallback", title="fallback"})
     table.insert(e, {name="default", title="default-nameserver"})
 else
-    for t,o in ipairs(fs.glob("/etc/openclash/config/*"))do
+    for t,o in ipairs(fs.glob(OCI.etc() .. "/config/*"))do
         a=fs.stat(o)
         if a then
             e[t]={}
@@ -55,7 +56,7 @@ local function tab_exists(name)
 end
 
 if not tab_exists(cfg_name) then
-    local current_path = uci:get("openclash", "config", "config_path")
+    local current_path = uci:get(OCI.pkg(), "config", "config_path")
     cfg_name = current_path and fs.basename(current_path) or nil
 
     if not tab_exists(cfg_name) then
@@ -316,9 +317,9 @@ local pin_tab = file_path and self.sectiontype ~= "dns_servers"
                         local should_render = false
                         local section_name
                         if self.sectiontype == "dns_servers" then
-                            section_name = uci:get("openclash", section, "group")
+                            section_name = uci:get(OCI.pkg(), section, "group")
                         else
-                            section_name = uci:get("openclash", section, "config")
+                            section_name = uci:get(OCI.pkg(), section, "config")
                         end
                         if section_name == tab.name then
                             should_render = true

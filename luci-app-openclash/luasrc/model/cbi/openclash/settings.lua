@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local NXFS = require "nixio.fs"
 local SYS = require "luci.sys"
@@ -39,7 +41,7 @@ bold_off = [[</strong>]]
 local op_mode = fs.uci_get_config("config", "operation_mode")
 if not op_mode then op_mode = "redir-host" end
 local lan_ip = fs.lanip()
-m = Map("openclash", translate("Plugin Settings"))
+m = Map(OCI.pkg(), translate("Plugin Settings"))
 m.pageaction = false
 m.description = translate("Note: To restore the default configuration, try accessing:").." <a href='javascript:void(0)' onclick='javascript:restore_config(this)'>http://"..lan_ip.."/cgi-bin/luci/admin/services/openclash/restore</a>"..
 "<br/>"..translate("Note: It is not recommended to enable IPv6 and related services for routing. Most of the network connection problems reported so far are related to it")..
@@ -56,6 +58,7 @@ s.anonymous = true
 
 s:tab("op_mode", translate("Operation Mode"))
 s:tab("traffic_control", translate("Traffic Control"))
+s:tab("instance", translate("Instance"))
 s:tab("dns", "DNS "..translate("Settings"))
 s:tab("stream_enhance", translate("Streaming Enhance"))
 s:tab("lan_ac", translate("Black&White"))
@@ -69,6 +72,47 @@ s:tab("debug", translate("Core Tests"))
 s:tab("developer", translate("Developer Settings"))
 s:tab("version_update", translate("Version Update"))
 s:tab("oixcloud", translate("oixCloud"))
+
+-- Multi-instance (TXE-12019, docs/multi-instance.md)
+local oc_n = OCI.current()
+o = s:taboption("instance", DummyValue, "_oc_instance", translate("Instance"))
+o.rawhtml = true
+o.cfgvalue = function()
+	return "#" .. oc_n .. " (" .. OCI.pkg(oc_n) .. ", " .. OCI.etc(oc_n) .. ")"
+end
+
+o = s:taboption("instance", DynamicList, "instance_src_cidr", translate("Source CIDRs"))
+o.description = translate("Client source networks this instance serves, e.g. 10.0.0.0/16. Traffic from other sources is never hijacked by this instance. Empty: every source; only instance 1 may stay empty next to other instances, it then serves every source except theirs. CIDRs may not overlap. Save & Apply puts the change into the running instances in place, without a restart (an instance started before this version: run openclash_instance.sh apply-ranges).")
+o.datatype = "cidr"
+o.placeholder = "10.0.0.0/16"
+-- the checks a start runs, on the values of the form (TXE-12019): a list that would leave the
+-- instance "Not Started" or that apply-ranges refuses is not saved
+o.validate = function(self, value, section)
+	local vals = {}
+	for _, v in ipairs(type(value) == "table" and value or { value }) do
+		if v and v ~= "" then
+			if not OCI.cidr_valid(v) then
+				return nil, translate("Not a valid IPv4/IPv6 CIDR") .. ": " .. v
+			end
+			vals[#vals + 1] = v
+		end
+	end
+	local e = OCI.src_errors(oc_n, vals, self.map.uci)
+	if e then return nil, e end
+	return value
+end
+-- emptying the list: an empty list may be refused too (instance 2..9 next to another one)
+o.remove = function(self, section)
+	local cur = self:cfgvalue(section)
+	if cur and (type(cur) ~= "table" or #cur > 0) then
+		local e = OCI.src_errors(oc_n, {}, self.map.uci)
+		if e then
+			self:add_error(section, "invalid", e)
+			return false
+		end
+	end
+	return DynamicList.remove(self, section)
+end
 
 o = s:taboption("op_mode", ListValue, "en_mode", font_red..bold_on..translate("Select Mode")..bold_off..font_off)
 o.description = translate("Select Mode For OpenClash Work, Try Flush DNS Cache If Network Error")
@@ -127,7 +171,7 @@ o.description = font_red..bold_on..translate("Suggestion: If Encountering Issues
 o.default = 0
 
 o = s:taboption("op_mode", Flag, "small_flash_memory", translate("Small Flash Memory"))
-o.description = translate("Move Core And GEOIP Data File To /tmp/etc/openclash For Small Flash Memory Device")
+o.description = translate(("Move Core And GEOIP Data File To /tmp" .. OCI.etc() .. " For Small Flash Memory Device"))
 o.default = 0
 
 ---- Operation Mode
@@ -183,9 +227,9 @@ o.write = function()
 		fs.writefile(resolv_file, "# Interface lan\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n")
 		uci:set("dhcp", "@dnsmasq[0]", "resolvfile", resolv_file)
 	end
-	uci:set("openclash", "config", "redirect_dns", "0")
+	uci:set(OCI.pkg(), "config", "redirect_dns", "0")
 	uci:commit("dhcp")
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 	SYS.call("/etc/init.d/dnsmasq restart")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "settings"))
 end
@@ -209,14 +253,14 @@ custom_domain_dns.wrap = "off"
 custom_domain_dns:depends{enable_redirect_dns = "1", enable_custom_domain_dns_server = "1"}
 
 function custom_domain_dns.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_domain_dns.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_domain_dns.list")) or ""
 end
 function custom_domain_dns.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_domain_dns.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_domain_dns.list"))
 	if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_domain_dns.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_domain_dns.list"), value)
 		end
 	end
 	return true
@@ -531,14 +575,14 @@ o.rows = 20
 o.wrap = "off"
 
 function o.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_localnetwork_ipv4.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv4.list")) or ""
 end
 function o.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_localnetwork_ipv4.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv4.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_localnetwork_ipv4.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv4.list"), value)
 		end
 	end
 	return true
@@ -553,14 +597,14 @@ o:depends("enable_redirect_dns", "1")
 o:depends("enable_redirect_dns", "0")
 
 function o.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_chnroute_pass.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_chnroute_pass.list")) or ""
 end
 function o.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_chnroute_pass.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_chnroute_pass.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_chnroute_pass.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_chnroute_pass.list"), value)
 		end
 	end
 	return true
@@ -577,7 +621,7 @@ o.title = translate("Flush Unlock Test Cache")
 o.inputtitle = translate("Flush Cache")
 o.inputstyle = "reload"
 o.write = function()
-	SYS.call("rm -rf /etc/openclash/history/streaming_unlock_cache >/dev/null 2>&1 &")
+	SYS.call(("rm -rf " .. OCI.etc() .. "/history/streaming_unlock_cache >/dev/null 2>&1 &"))
 end
 o:depends("stream_auto_select", "1")
 
@@ -1109,12 +1153,12 @@ o:depends("geo_auto_update", "1")
 
 o = s:taboption("geo_update", Button, translate("GEOIP Update"))
 o.title = translate("Update GeoIP MMDB")
-o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime("/etc/openclash/Country.mmdb")..bold_off..font_off
+o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime((OCI.etc() .. "/Country.mmdb"))..bold_off..font_off
 o.inputtitle = translate("Check And Update")
 o.inputstyle = "reload"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
 	SYS.call("/usr/share/openclash/openclash_geo.sh ipdb >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
@@ -1153,12 +1197,12 @@ o:depends("geoip_auto_update", "1")
 
 o = s:taboption("geo_update", Button, translate("GEOIP Dat Update"))
 o.title = translate("Update GeoIP Dat")
-o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime("/etc/openclash/GeoIP.dat")..bold_off..font_off
+o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime((OCI.etc() .. "/GeoIP.dat"))..bold_off..font_off
 o.inputtitle = translate("Check And Update")
 o.inputstyle = "reload"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
 	SYS.call("/usr/share/openclash/openclash_geo.sh geoip >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
@@ -1197,12 +1241,12 @@ o:depends("geosite_auto_update", "1")
 
 o = s:taboption("geo_update", Button, translate("GEOSITE Update"))
 o.title = translate("Update GeoSite Database")
-o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime("/etc/openclash/GeoSite.dat")..bold_off..font_off
+o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime((OCI.etc() .. "/GeoSite.dat"))..bold_off..font_off
 o.inputtitle = translate("Check And Update")
 o.inputstyle = "reload"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
 	SYS.call("/usr/share/openclash/openclash_geo.sh geosite >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
@@ -1241,12 +1285,12 @@ o:depends("geoasn_auto_update", "1")
 
 o = s:taboption("geo_update", Button, translate("ASN Update"))
 o.title = translate("Update Geo ASN Database")
-o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime("/etc/openclash/ASN.mmdb")..bold_off..font_off
+o.description = translate("Current Version:").." "..font_green..bold_on..fs.get_resourse_mtime((OCI.etc() .. "/ASN.mmdb"))..bold_off..font_off
 o.inputtitle = translate("Check And Update")
 o.inputstyle = "reload"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
 	SYS.call("/usr/share/openclash/openclash_geo.sh geoasn >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
@@ -1293,12 +1337,12 @@ o.default = "https://ispip.clang.cn/all_cn_ipv6.txt"
 
 o = s:taboption("chnr_update", Button, translate("Chnroute Lists Update"))
 o.title = translate("Update Chnroute Lists")
-o.description = translate("Current Version:").." "..font_green..bold_on.. "IPv4 ("..fs.get_resourse_mtime("/etc/openclash/china_ip_route.ipset")..")"..bold_off..font_off.." "..font_green..bold_on.. "& IPv6 ("..fs.get_resourse_mtime("/etc/openclash/china_ip6_route.ipset")..")"..bold_off..font_off
+o.description = translate("Current Version:").." "..font_green..bold_on.. "IPv4 ("..fs.get_resourse_mtime((OCI.etc() .. "/china_ip_route.ipset"))..")"..bold_off..font_off.." "..font_green..bold_on.. "& IPv6 ("..fs.get_resourse_mtime((OCI.etc() .. "/china_ip6_route.ipset"))..")"..bold_off..font_off
 o.inputtitle = translate("Check And Update")
 o.inputstyle = "reload"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
 	SYS.call("/usr/share/openclash/openclash_chnroute.sh >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
@@ -1325,11 +1369,12 @@ end
 o.default = "0"
 
 ---- Dashboard Settings
-local cn_port=SYS.exec("uci get openclash.config.cn_port 2>/dev/null |tr -d '\n'")
+local cn_port=SYS.exec("uci get " .. OCI.pkg() .. ".config.cn_port 2>/dev/null |tr -d '\n'")
 o = s:taboption("dashboard", Value, "cn_port")
 o.title = translate("Dashboard Port")
 o.default = "9090"
 o.datatype = "port"
+o.validate = OCI.port_validator(OCI.current(), o.validate)
 o.rmempty = false
 o.description = translate("Dashboard Address Example:").." "..font_green..bold_on..lan_ip..':'..cn_port..'/ui/yacd'..'、'..lan_ip..':'..cn_port..'/ui/dashboard'..bold_off..font_off
 local cn_port_write = o.write
@@ -1512,14 +1557,14 @@ o.wrap = "off"
 o:depends("ipv6_enable", "1")
 
 function o.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_localnetwork_ipv6.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv6.list")) or ""
 end
 function o.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_localnetwork_ipv6.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv6.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_localnetwork_ipv6.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv6.list"), value)
 		end
 	end
 	return true
@@ -1533,14 +1578,14 @@ o.wrap = "off"
 o:depends({ipv6_enable = "1", enable_redirect_dns = "1"})
 
 function o.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_chnroute6_pass.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_chnroute6_pass.list")) or ""
 end
 function o.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_chnroute6_pass.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_chnroute6_pass.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_chnroute6_pass.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_chnroute6_pass.list"), value)
 		end
 	end
 	return true
@@ -1559,14 +1604,14 @@ o.rows = 30
 o.wrap = "off"
 
 function o.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_firewall_rules.sh") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_firewall_rules.sh")) or ""
 end
 function o.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_firewall_rules.sh")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_firewall_rules.sh"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_firewall_rules.sh", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_firewall_rules.sh"), value)
 		end
 	end
 	return true
@@ -1596,11 +1641,11 @@ o.inputtitle = translate("Commit Settings")
 o.inputstyle = "apply"
 o.write = function()
 	if CORE_VERSION and RELEASE_BRANCH and SMART_ENABLE then
-		m.uci:set("openclash", "config", "core_version", CORE_VERSION)
-		m.uci:set("openclash", "config", "release_branch", RELEASE_BRANCH)
-		m.uci:set("openclash", "config", "smart_enable", SMART_ENABLE)
+		m.uci:set(OCI.pkg(), "config", "core_version", CORE_VERSION)
+		m.uci:set(OCI.pkg(), "config", "release_branch", RELEASE_BRANCH)
+		m.uci:set(OCI.pkg(), "config", "smart_enable", SMART_ENABLE)
 	end
-	m.uci:commit("openclash")
+	m.uci:commit(OCI.pkg())
 end
 
 o = a:option(Button, "Apply", " ")
@@ -1608,13 +1653,13 @@ o.inputtitle = translate("Apply Settings")
 o.inputstyle = "apply"
 o.write = function()
 	if CORE_VERSION and RELEASE_BRANCH and SMART_ENABLE then
-		m.uci:set("openclash", "config", "core_version", CORE_VERSION)
-		m.uci:set("openclash", "config", "release_branch", RELEASE_BRANCH)
-		m.uci:set("openclash", "config", "smart_enable", SMART_ENABLE)
+		m.uci:set(OCI.pkg(), "config", "core_version", CORE_VERSION)
+		m.uci:set(OCI.pkg(), "config", "release_branch", RELEASE_BRANCH)
+		m.uci:set(OCI.pkg(), "config", "smart_enable", SMART_ENABLE)
 	end
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
-	SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
+	SYS.call((OCI.init() .. " restart >/dev/null 2>&1 &"))
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
 

@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 local m, s, o
 local openclash = "openclash"
 local uci = luci.model.uci.cursor()
@@ -147,7 +149,7 @@ if filename then
 	end
 end
 
-dynamic_uci:foreach("openclash", "proxy_groups",
+dynamic_uci:foreach(OCI.pkg(), "proxy_groups",
 function(s)
 	if s.name ~= "" and s.name ~= nil then
 		o:value(s.name)

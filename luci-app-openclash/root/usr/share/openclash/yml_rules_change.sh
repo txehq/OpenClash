@@ -4,7 +4,7 @@
 . /usr/share/openclash/log.sh
 . /usr/share/openclash/uci.sh
 
-LOG_FILE="/tmp/openclash.log"
+LOG_FILE="/tmp/openclash${OC_SFX}.log"
 github_address_mod=$(uci_get_config "github_address_mod" || echo 0)
 urltest_address_mod=$(uci_get_config "urltest_address_mod" || echo 0)
 tolerance=$(uci_get_config "tolerance" || echo 0)
@@ -14,7 +14,7 @@ yml_other_set()
 {
    ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
    begin
-      Value = YAML.load_file_cached('$2', '/tmp/yaml_change_marshal');
+      Value = YAML.load_file_cached('$2', '/tmp/yaml${OC_SFX}_change_marshal');
    rescue Exception => e
       YAML.LOG_ERROR('Load File Failed,【' + e.message + '】');
    end;
@@ -28,7 +28,7 @@ yml_other_set()
          #BT/P2P DIRECT Rules
          begin
             if $3 == 1 then
-               if system('grep -qai category-public-tracker /etc/openclash/GeoSite.dat >/dev/null 2>&1') then
+               if system('grep -qai category-public-tracker ${OC_ETC}/GeoSite.dat >/dev/null 2>&1') then
                   bt_rules = ['GEOSITE,category-public-tracker,DIRECT'];
                else
                   bt_rules = [
@@ -114,8 +114,8 @@ yml_other_set()
          end;
 
          begin
-            CUSTOM_RULE = File::exist?('/etc/openclash/custom/openclash_custom_rules.list') ? YAML.load_file('/etc/openclash/custom/openclash_custom_rules.list') : {};
-            CUSTOM_RULE_2 = File::exist?('/etc/openclash/custom/openclash_custom_rules_2.list') ? YAML.load_file('/etc/openclash/custom/openclash_custom_rules_2.list') : {};
+            CUSTOM_RULE = File::exist?('${OC_ETC}/custom/openclash_custom_rules.list') ? YAML.load_file('${OC_ETC}/custom/openclash_custom_rules.list') : {};
+            CUSTOM_RULE_2 = File::exist?('${OC_ETC}/custom/openclash_custom_rules_2.list') ? YAML.load_file('${OC_ETC}/custom/openclash_custom_rules_2.list') : {};
 
             CONFIG_GROUP = (['DIRECT', 'REJECT', 'GLOBAL', 'REJECT-DROP', 'PASS', 'COMPATIBLE'] +
             (Value['proxy-groups']&.map { |x| x['name'] } || []) +
@@ -132,8 +132,8 @@ yml_other_set()
          begin
             if $1 == 1 then
                custom_files = [
-                  { file: '/etc/openclash/custom/openclash_custom_rules.list', position: 'top' },
-                  { file: '/etc/openclash/custom/openclash_custom_rules_2.list', position: 'bottom' }
+                  { file: '${OC_ETC}/custom/openclash_custom_rules.list', position: 'top' },
+                  { file: '${OC_ETC}/custom/openclash_custom_rules_2.list', position: 'bottom' }
                ];
 
                   # 在开始对 custom_files 进行插入之前，记录当前 rules 中 GEOIP、MATCH、DST-PORT,80 的原始规则文本（锚点）
@@ -436,7 +436,7 @@ yml_other_set()
       rescue Exception => e
          YAML.LOG_ERROR('Write file failed:【%s】' % [e.message])
       end
-      File.delete('/tmp/yaml_change_marshal') rescue nil
+      File.delete('/tmp/yaml${OC_SFX}_change_marshal') rescue nil
    end" 2>/dev/null >> $LOG_FILE
 }
 

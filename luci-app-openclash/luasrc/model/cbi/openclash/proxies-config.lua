@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local m, s, o
 local openclash = "openclash"
@@ -197,7 +199,7 @@ o.value = sid
 o = s:option(ListValue, "config", translate("Config File"))
 o:value("all", translate("Use For All Config File"))
 local e,a={}
-for t,f in ipairs(fs.glob("/etc/openclash/config/*"))do
+for t,f in ipairs(fs.glob((OCI.etc() .. "/config/*")))do
 	a=fs.stat(f)
 	if a then
 		e[t]={}
@@ -1515,13 +1517,13 @@ o:depends("type", "zerotier")
 
 o = s:option(Value, "planet", translate("planet"))
 o.rmempty = true
-o.placeholder = translate("/etc/openclash/planet")
+o.placeholder = translate((OCI.etc() .. "/planet"))
 o.description = font_red..bold_on..translate("A custom planet file. An orbit (a world and its seed) belongs to Other Parameters")..bold_off..font_off
 o:depends("type", "zerotier")
 
 o = s:option(Value, "state_dir", translate("state-dir"))
 o.rmempty = true
-o.placeholder = translate("/etc/openclash/state")
+o.placeholder = translate((OCI.etc() .. "/state"))
 o:depends("type", "tailscale")
 o:depends("type", "zerotier")
 
@@ -1760,7 +1762,7 @@ end
 o = s:option(Value, "dialer_proxy", translate("Dialer-proxy"))
 o.rmempty = true
 o.description = font_red..bold_on..translate("The added Dialer Proxy or Group Must Exist")..bold_off..font_off
-m.uci:foreach("openclash", "proxy_groups",
+m.uci:foreach(OCI.pkg(), "proxy_groups",
 function(s)
 	if s.name ~= "" and s.name ~= nil and (s.config == m.uci:get(openclash, sid, "config") or s.config == "all") then
 		o:value(s.name)
@@ -1771,7 +1773,7 @@ o = s:option(DynamicList, "groups", translate("Proxy Group (Support Regex)"))
 o.description = font_red..bold_on..translate("The added Proxy Groups Must Exist")..bold_off..font_off
 o.rmempty = true
 o:value("all", translate("All Groups"))
-m.uci:foreach("openclash", "proxy_groups",
+m.uci:foreach(OCI.pkg(), "proxy_groups",
 function(s)
 	if s.name ~= "" and s.name ~= nil and (s.config == m.uci:get(openclash, sid, "config") or s.config == "all") then
 		o:value(s.name)

@@ -190,7 +190,17 @@ if [ -f "/tmp/openclash.bak" ]; then
 		fi
 	fi
 	mv -f "/tmp/openclash.bak" "/etc/config/openclash" >/dev/null 2>&1
-	cp -rf "/tmp/openclash/." "/etc/openclash/" >/dev/null 2>&1
+	if [ "$OC_HOT_INSTALL" = "1" ]; then
+		#hot install (TXE-12019): nothing was deleted and the cores keep running on their files
+		#(cache.db and the rest), so only the files opkg wrote anew, the package's own, get the
+		#user's copy back, each by rename so that no open file is rewritten
+		awk '{ print $1 }' /usr/lib/opkg/info/luci-app-openclash.list 2>/dev/null | sed -n 's#^/etc/openclash/##p' | while read -r f; do
+			[ -f "/tmp/openclash/$f" ] && [ -f "/etc/openclash/$f" ] || continue
+			cp -pf "/tmp/openclash/$f" "/etc/openclash/$f.oc_hot" && mv -f "/etc/openclash/$f.oc_hot" "/etc/openclash/$f"
+		done
+	else
+		cp -rf "/tmp/openclash/." "/etc/openclash/" >/dev/null 2>&1
+	fi
 	#ui
 	if [ -d "/tmp/openclash_ui/" ]; then
 		if [ -d "/tmp/openclash_ui/metacubexd/" ] || [ -d "/tmp/openclash_ui/zashboard/" ] || [ -d "/tmp/openclash_ui/yacd/" ] || [ -d "/tmp/openclash_ui/dashboard/" ]; then
@@ -246,6 +256,16 @@ if [ -d /etc/nginx/conf.d ]; then
 	EOF
 	#same-origin proxy for the dashboard API so https pages can use wss
 	[ -x /usr/share/openclash/openclash_nginx.sh ] && /usr/share/openclash/openclash_nginx.sh -n
+fi
+
+#instances 2..9 copied aside by preinst/prerm (TXE-12019, docs/multi-instance.md)
+[ -d /tmp/openclash_instances.bak ] && sh /usr/share/openclash/openclash_instance.sh restore >/dev/null 2>&1
+#a hot install (openclash_hot_install.sh) leaves the running instances alone: they keep their
+#core and rules, the new code applies at their next start
+if [ "$OC_HOT_INSTALL" != "1" ]; then
+for n in 2 3 4 5 6 7 8 9; do
+	[ -f "/etc/config/openclash_$n" ] && [ -x "/etc/init.d/openclash_$n" ] && [ -n "$(uci -q get openclash_$n.config.enable | grep 1)" ] && (/etc/init.d/openclash_$n restart >/dev/null 2>&1 &)
+done
 fi
 
 [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1

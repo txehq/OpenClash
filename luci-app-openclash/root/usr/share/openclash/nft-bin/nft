@@ -1,0 +1,7 @@
+#!/bin/sh
+# "nft" for scripts an OpenClash instance runs as separate processes, such as its custom
+# firewall script: the init script puts this directory first on PATH, and the commands get
+# the names, comment tags and source guard of the instance (nft.sh, TXE-12019).
+. /usr/share/openclash/instance.sh
+. /usr/share/openclash/nft.sh
+nft "$@"

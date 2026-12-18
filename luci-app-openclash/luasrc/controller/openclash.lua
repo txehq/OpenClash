@@ -1,3 +1,4 @@
+local OCI = require "luci.openclash_instance"
 module("luci.controller.openclash", package.seeall)
 
 function index()
@@ -13,6 +14,9 @@ function index()
 	entry({"admin", "services", "openclash", "client"},form("openclash/client"),_("Overviews"), 20).leaf = true
 	entry({"admin", "services", "openclash", "conn_status"},call("action_conn_status")).leaf=true
 	entry({"admin", "services", "openclash", "status"},call("action_status")).leaf=true
+	entry({"admin", "services", "openclash", "instances"},call("action_instances")).leaf=true
+	entry({"admin", "services", "openclash", "instance_add"},call("action_instance_add")).leaf=true
+	entry({"admin", "services", "openclash", "instance_remove"},call("action_instance_remove")).leaf=true
 	entry({"admin", "services", "openclash", "translate_js"},call("action_translate_js")).leaf=true
 	entry({"admin", "services", "openclash", "startlog"},call("action_start")).leaf=true
 	entry({"admin", "services", "openclash", "refresh_log"},call("action_refresh_log"))
@@ -151,22 +155,28 @@ else
 	meta_core_path="/tmp/etc/openclash/core/clash_meta"
 end
 
+-- the core of the selected instance, not any clash process (TXE-12019)
 local function is_running()
-	return SYS.call("pidof clash >/dev/null") == 0
+	return OCI.core_running()
 end
 
 -- the procd instance state is the authority after an init.d restart, pidof can still
 -- see a dying process; nil means ubus itself is unavailable
 local function service_running()
-	local out = SYS.exec("ubus call service list '{\"name\":\"openclash\"}' 2>/dev/null")
+	local svc = OCI.service()
+	local out = SYS.exec("ubus call service list '{\"name\":\"" .. svc .. "\"}' 2>/dev/null")
 	if not out or out == "" then
 		return nil
 	end
 	local ok, data = pcall(json.parse, out)
-	if not ok or type(data) ~= "table" or type(data.openclash) ~= "table" then
+	if not ok or type(data) ~= "table" then
 		return nil
 	end
-	local instances = data.openclash.instances
+	-- as upstream: a service procd does not know ({}) gives nil, the key is left out
+	if type(data[svc]) ~= "table" then
+		return nil
+	end
+	local instances = data[svc].instances
 	if type(instances) ~= "table" then
 		return false
 	end
@@ -178,11 +188,11 @@ local function service_running()
 	return false
 end
 
-local CONFIG_PATH_PREFIX = "/etc/openclash/config/"
-local CONFIG_PATH_PREFIX_LEN = #CONFIG_PATH_PREFIX + 1
+-- the config dir depends on the selected instance, see config_path_name()
 
 local function is_start()
-	return process_status("/etc/init.d/openclash")
+	-- the trailing space keeps /etc/init.d/openclash from matching openclash_N
+	return process_status(OCI.init() .. " ")
 end
 
 local function cn_port()
@@ -395,23 +405,23 @@ local function opup()
 end
 
 local function coreup()
-	uci:set("openclash", "config", "enable", "1")
-	uci:commit("openclash")
+	uci:set(OCI.pkg(), "config", "enable", "1")
+	uci:commit(OCI.pkg())
 	local type = HTTP.formvalue("core_type")
 	return SYS.call(string.format("/usr/share/openclash/openclash_core.sh '%s' >/dev/null 2>&1 &", type))
 end
 
 local function save_corever_branch()
 	if HTTP.formvalue("core_ver") then
-		uci:set("openclash", "config", "core_version", HTTP.formvalue("core_ver"))
+		uci:set(OCI.pkg(), "config", "core_version", HTTP.formvalue("core_ver"))
 	end
 	if HTTP.formvalue("release_branch") then
-		uci:set("openclash", "config", "release_branch", HTTP.formvalue("release_branch"))
+		uci:set(OCI.pkg(), "config", "release_branch", HTTP.formvalue("release_branch"))
 	end
 	if HTTP.formvalue("smart_enable") then
-		uci:set("openclash", "config", "smart_enable", HTTP.formvalue("smart_enable"))
+		uci:set(OCI.pkg(), "config", "smart_enable", HTTP.formvalue("smart_enable"))
 	end
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 	return "success"
 end
 
@@ -498,25 +508,42 @@ function action_update_config()
 end
 
 function action_restore_config()
-	uci:set("openclash", "config", "enable", "0")
-	uci:commit("openclash")
-	SYS.call("mkdir -p /etc/openclash/custom >/dev/null 2>&1")
-	SYS.call("mkdir -p /etc/openclash/overwrite >/dev/null 2>&1")
-	SYS.call("mkdir -p /etc/openclash/rule_provider >/dev/null 2>&1")
-	SYS.call("/etc/init.d/openclash stop >/dev/null 2>&1")
-	SYS.call("cp -f /usr/share/openclash/backup/openclash /etc/config/openclash >/dev/null 2>&1 &")
-	SYS.call("cp -f /usr/share/openclash/backup/openclash_custom* /etc/openclash/custom/ >/dev/null 2>&1 &")
-	SYS.call("cp -f /usr/share/openclash/backup/openclash_force_sniffing* /etc/openclash/custom/ >/dev/null 2>&1 &")
-	SYS.call("cp -f /usr/share/openclash/backup/openclash_sniffing* /etc/openclash/custom/ >/dev/null 2>&1 &")
-	SYS.call("cp -f /usr/share/openclash/backup/china_ip_route.ipset /etc/openclash/china_ip_route.ipset >/dev/null 2>&1 &")
-	SYS.call("cp -f /usr/share/openclash/backup/china_ip6_route.ipset /etc/openclash/china_ip6_route.ipset >/dev/null 2>&1 &")
-	SYS.call("cp -f /usr/share/openclash/backup/overwrite/default /etc/openclash/overwrite/default >/dev/null 2>&1 &")
-	SYS.call("cp -f /usr/share/openclash/backup/oc-cn-domain.mrs /etc/openclash/rule_provider/oc-cn-domain.mrs >/dev/null 2>&1 &")
-	SYS.call("rm -rf /etc/openclash/history/* >/dev/null 2>&1 &")
+	if OCI.current() ~= 1 then
+		-- instance N: its own defaults (ports, fake-ip range, source CIDRs kept); the stock
+		-- file of instance 1 would give it instance 1's ports, and its data files are links
+		-- to the shared ones (TXE-12019)
+		-- synchronous like upstream's stop: the page reloads the settings after a 200
+		local log = OCI.tmp() .. "_restore.log"
+		if SYS.call("/usr/share/openclash/openclash_instance.sh reset " .. OCI.current() .. " >" .. log .. " 2>&1") ~= 0 then
+			HTTP.status(500, "Restore defaults of instance " .. OCI.current() .. " failed, see " .. log)
+		end
+		return
+	end
+	uci:set(OCI.pkg(), "config", "enable", "0")
+	uci:commit(OCI.pkg())
+	SYS.call(("mkdir -p " .. OCI.etc() .. "/custom >/dev/null 2>&1"))
+	SYS.call(("mkdir -p " .. OCI.etc() .. "/overwrite >/dev/null 2>&1"))
+	SYS.call(("mkdir -p " .. OCI.etc() .. "/rule_provider >/dev/null 2>&1"))
+	SYS.call((OCI.init() .. " stop >/dev/null 2>&1"))
+	SYS.call(("cp -f /usr/share/openclash/backup/openclash /etc/config/" .. OCI.pkg() .. " >/dev/null 2>&1 &"))
+	SYS.call(("cp -f /usr/share/openclash/backup/openclash_custom* " .. OCI.etc() .. "/custom/ >/dev/null 2>&1 &"))
+	SYS.call(("cp -f /usr/share/openclash/backup/openclash_force_sniffing* " .. OCI.etc() .. "/custom/ >/dev/null 2>&1 &"))
+	SYS.call(("cp -f /usr/share/openclash/backup/openclash_sniffing* " .. OCI.etc() .. "/custom/ >/dev/null 2>&1 &"))
+	SYS.call(("cp -f /usr/share/openclash/backup/china_ip_route.ipset " .. OCI.etc() .. "/china_ip_route.ipset >/dev/null 2>&1 &"))
+	SYS.call(("cp -f /usr/share/openclash/backup/china_ip6_route.ipset " .. OCI.etc() .. "/china_ip6_route.ipset >/dev/null 2>&1 &"))
+	SYS.call(("cp -f /usr/share/openclash/backup/overwrite/default " .. OCI.etc() .. "/overwrite/default >/dev/null 2>&1 &"))
+	SYS.call(("cp -f /usr/share/openclash/backup/oc-cn-domain.mrs " .. OCI.etc() .. "/rule_provider/oc-cn-domain.mrs >/dev/null 2>&1 &"))
+	SYS.call(("rm -rf " .. OCI.etc() .. "/history/* >/dev/null 2>&1 &"))
 end
 
 function action_remove_all_core()
-	SYS.call("rm -rf /etc/openclash/core/* >/dev/null 2>&1")
+	-- the core is shared: /etc/openclash_N/core links to /etc/openclash/core, so only
+	-- instance 1 may remove it (TXE-12019)
+	if OCI.current() ~= 1 then
+		HTTP.status(403, "The core is shared by every instance, remove it from instance 1")
+		return
+	end
+	SYS.call(("rm -rf " .. OCI.etc() .. "/core/* >/dev/null 2>&1"))
 end
 
 function action_one_key_update()
@@ -550,7 +577,7 @@ end
 
 local function config_name()
 	local e,a={}
-	for t,o in ipairs(fs.glob("/etc/openclash/config/*"))do
+	for t,o in ipairs(fs.glob((OCI.etc() .. "/config/*")))do
 		a=fs.stat(o)
 		if a then
 			e[t]={}
@@ -562,7 +589,7 @@ end
 
 local function config_path()
 	local p = fs.uci_get_config("config", "config_path")
-	return p and string.sub(p, CONFIG_PATH_PREFIX_LEN) or ""
+	return p and string.sub(p, #(OCI.etc() .. "/config/") + 1) or ""
 end
 
 function action_switch_config()
@@ -570,7 +597,7 @@ function action_switch_config()
 	local config_name = HTTP.formvalue("config_name")
 
 	if not config_file and config_name then
-		config_file = "/etc/openclash/config/" .. config_name
+		config_file = (OCI.etc() .. "/config/") .. config_name
 	end
 
 	if not config_file then
@@ -591,11 +618,11 @@ function action_switch_config()
 		return
 	end
 
-	uci:set("openclash", "config", "config_path", config_file)
-	uci:set("openclash", "config", "enable", "1")
-	uci:commit("openclash")
+	uci:set(OCI.pkg(), "config", "config_path", config_file)
+	uci:set(OCI.pkg(), "config", "enable", "1")
+	uci:commit(OCI.pkg())
 
-	SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
+	SYS.call((OCI.init() .. " restart >/dev/null 2>&1 &"))
 
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({
@@ -616,12 +643,12 @@ function set_subinfo_url()
 		info = "Oops: The url link format seems to be incorrect"
 	end
 	if not info then
-		uci:foreach("openclash", "subscribe_info",
+		uci:foreach(OCI.pkg(), "subscribe_info",
 			function(s)
 				if s.name == filename then
 					if not url or url == "" then
-						uci:delete("openclash", s[".name"])
-						uci:commit("openclash")
+						uci:delete(OCI.pkg(), s[".name"])
+						uci:commit(OCI.pkg())
 						info = "Delete success"
 						return false
 					else
@@ -631,9 +658,9 @@ function set_subinfo_url()
 								table.insert(url_list, line)
 							end
 						end
-						uci:delete("openclash", s[".name"], "url")
-						uci:set_list("openclash", s[".name"], "url", url_list)
-						uci:commit("openclash")
+						uci:delete(OCI.pkg(), s[".name"], "url")
+						uci:set_list(OCI.pkg(), s[".name"], "url", url_list)
+						uci:commit(OCI.pkg())
 						info = "Success"
 						return false
 					end
@@ -650,8 +677,8 @@ function set_subinfo_url()
 						url_list[#url_list + 1] = line
 					end
 				end
-				uci:section("openclash", "subscribe_info", nil, {name = filename, url = url_list})
-				uci:commit("openclash")
+				uci:section(OCI.pkg(), "subscribe_info", nil, {name = filename, url = url_list})
+				uci:commit(OCI.pkg())
 				info = "Success"
 			end
 		end
@@ -799,7 +826,7 @@ function get_sub_url(filename)
 	local providers = {}
 
 	-- Priority 1: subscribe_info
-	uci:foreach("openclash", "subscribe_info",
+	uci:foreach(OCI.pkg(), "subscribe_info",
 		function(s)
 			if s.name == filename and s.url then
 				if type(s.url) == "table" then
@@ -836,7 +863,7 @@ function get_sub_url(filename)
 	end
 
 	-- Priority 2: YAML proxy-providers (use actual config file content first)
-	local config_path = "/etc/openclash/config/" .. fs.basename(filename .. ".yaml")
+	local config_path = (OCI.etc() .. "/config/") .. fs.basename(filename .. ".yaml")
 
 	if fs.access(config_path) then
 		local ruby_result = SYS.exec(string.format([[
@@ -881,7 +908,7 @@ function get_sub_url(filename)
 	end
 
 	-- Priority 3: config_subscribe table (last fallback)
-	uci:foreach("openclash", "config_subscribe",
+	uci:foreach(OCI.pkg(), "config_subscribe",
 		function(s)
 			if s.name == filename and s.address and string.find(s.address, "http") then
 				string.gsub(s.address, '[^\n]+', function(w) info_tb[#info_tb + 1] = w end)
@@ -920,13 +947,13 @@ function sub_info_get()
 
 	-- the config list passes the file name; subscription entries are keyed by the bare config name
 	local base = filename and filename:gsub("%.ya?ml$", "") or filename
-	uci:foreach("openclash", "config_subscribe",
+	uci:foreach(OCI.pkg(), "config_subscribe",
 		function(s)
 			if s.name == filename or s.name == base then
 				if s.sub_ua then
 					sub_ua = s.sub_ua
 				end
-				local raw = uci:get_list("openclash", s['.name'], "sub_headers")
+				local raw = uci:get_list(OCI.pkg(), s['.name'], "sub_headers")
 				if raw then
 					sub_headers = table.concat(raw, "\n")
 				end
@@ -1115,9 +1142,9 @@ function action_switch_rule_mode()
 			info = info;
 		})
 	end
-	uci:set("openclash", "config", "proxy_mode", mode)
-	uci:set("openclash", "@overwrite[0]", "proxy_mode", mode)
-	uci:commit("openclash")
+	uci:set(OCI.pkg(), "config", "proxy_mode", mode)
+	uci:set(OCI.pkg(), "@overwrite[0]", "proxy_mode", mode)
+	uci:commit(OCI.pkg())
 end
 
 function action_get_run_mode()
@@ -1137,15 +1164,15 @@ function action_switch_run_mode()
 	mode = HTTP.formvalue("run_mode")
 	operation_mode = fs.uci_get_config("config", "operation_mode")
 	if operation_mode == "redir-host" then
-		uci:set("openclash", "config", "en_mode", "redir-host"..mode)
-		uci:set("openclash", "@overwrite[0]", "en_mode", "redir-host"..mode)
+		uci:set(OCI.pkg(), "config", "en_mode", "redir-host"..mode)
+		uci:set(OCI.pkg(), "@overwrite[0]", "en_mode", "redir-host"..mode)
 	elseif operation_mode == "fake-ip" then
-		uci:set("openclash", "config", "en_mode", "fake-ip"..mode)
-		uci:set("openclash", "@overwrite[0]", "en_mode", "fake-ip"..mode)
+		uci:set(OCI.pkg(), "config", "en_mode", "fake-ip"..mode)
+		uci:set(OCI.pkg(), "@overwrite[0]", "en_mode", "fake-ip"..mode)
 	end
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 	if is_running() then
-		SYS.exec("/etc/init.d/openclash restart >/dev/null 2>&1")
+		SYS.exec((OCI.init() .. " restart >/dev/null 2>&1"))
 	end
 end
 
@@ -1551,8 +1578,8 @@ function action_default_dashboard()
 		HTTP.status(500, "Set Failed")
 		return
 	end
-	uci:set("openclash", "config", "default_dashboard", string.lower(default_dashboard))
-	uci:commit("openclash")
+	uci:set(OCI.pkg(), "config", "default_dashboard", string.lower(default_dashboard))
+	uci:commit(OCI.pkg())
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({
 		default_dashboard = default_dashboard;
@@ -1565,19 +1592,19 @@ function action_switch_dashboard()
 	local state = SYS.call(string.format('/usr/share/openclash/openclash_download_dashboard.sh "%s" "%s" >/dev/null 2>&1', switch_name, switch_type))
 	if switch_name == "Dashboard" and tonumber(state) == 0 then
 		if switch_type == "Official" then
-			uci:set("openclash", "config", "dashboard_type", "Official")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "dashboard_type", "Official")
+			uci:commit(OCI.pkg())
 		else
-			uci:set("openclash", "config", "dashboard_type", "Meta")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "dashboard_type", "Meta")
+			uci:commit(OCI.pkg())
 		end
 	elseif switch_name == "Yacd" and tonumber(state) == 0 then
 		if switch_type == "Official" then
-			uci:set("openclash", "config", "yacd_type", "Official")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "yacd_type", "Official")
+			uci:commit(OCI.pkg())
 		else
-			uci:set("openclash", "config", "yacd_type", "Meta")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "yacd_type", "Meta")
+			uci:commit(OCI.pkg())
 		end
 	end
 	HTTP.prepare_content("application/json")
@@ -1615,15 +1642,15 @@ function action_delete_dashboard()
 	local state = SYS.call(string.format("rm -rf '%s' >/dev/null 2>&1", delete_path)) == 0 and 1 or 0
 	if tonumber(state) == 1 then
 		if delete_name == "Dashboard" then
-			uci:set("openclash", "config", "dashboard_type", "Official")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "dashboard_type", "Official")
+			uci:commit(OCI.pkg())
 		elseif delete_name == "Yacd" then
-			uci:set("openclash", "config", "yacd_type", "Official")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "yacd_type", "Official")
+			uci:commit(OCI.pkg())
 		end
 		if fs.uci_get_config("config", "default_dashboard") == string.lower(delete_name) then
-			uci:set("openclash", "config", "default_dashboard", "")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "default_dashboard", "")
+			uci:commit(OCI.pkg())
 		end
 	end
 	HTTP.prepare_content("application/json")
@@ -1643,11 +1670,11 @@ end
 function action_switch_mode()
 	local switch_mode = fs.uci_get_config("config", "operation_mode")
 	if switch_mode == "redir-host" then
-		uci:set("openclash", "config", "operation_mode", "fake-ip")
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), "config", "operation_mode", "fake-ip")
+		uci:commit(OCI.pkg())
 	else
-		uci:set("openclash", "config", "operation_mode", "redir-host")
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), "config", "operation_mode", "redir-host")
+		uci:commit(OCI.pkg())
 	end
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({
@@ -1657,7 +1684,7 @@ end
 
 function action_conn_status(internal)
 	local data = {
-		clash = uci:get("openclash", "config", "enable") == "1",
+		clash = uci:get(OCI.pkg(), "config", "enable") == "1",
 		daip = daip(),
 		dase = dase(),
 		-- Keep the misspelled JSON keys for compatibility with existing views.
@@ -1887,10 +1914,19 @@ end
 
 function action_start()
 	HTTP.prepare_content("text/plain; charset=utf-8")
-	local logfile = "/tmp/openclash_start.log"
+	local logfile = (OCI.tmp() .. "_start.log")
 	local patterns = START_SCRIPT_PATTERNS[HTTP.formvalue("script")]
 	if type(patterns) == "string" then
 		patterns = { patterns }
+	end
+	if patterns then
+		-- the init script of the selected instance only: "/etc/init.d/openclash " is not
+		-- "/etc/init.d/openclash_2 " (TXE-12019)
+		local own, sfx = {}, OCI.sfx()
+		for i, p in ipairs(patterns) do
+			own[i] = (p == "/etc/init.d/[o]penclash" or p == "/etc/init\\.d/[o]penclash") and (p .. sfx .. " ") or p
+		end
+		patterns = own
 	end
 
 	local cmd
@@ -2001,8 +2037,8 @@ end
 
 function action_save_github_address_mod()
 	local value = HTTP.formvalue("value") or ""
-	uci:set("openclash", "config", "github_address_mod", value)
-	uci:commit("openclash")
+	uci:set(OCI.pkg(), "config", "github_address_mod", value)
+	uci:commit(OCI.pkg())
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({
 		success = true;
@@ -2016,7 +2052,7 @@ function action_save_custom_addr()
 	if addr ~= "" and #addr <= 256 and addr:match("^https?://%S+$") then
 		local list = {}
 		local seen = {}
-		local custom = uci:get("openclash", "config", "github_addr_custom")
+		local custom = uci:get(OCI.pkg(), "config", "github_addr_custom")
 		if type(custom) == "table" then
 			for _, v in ipairs(custom) do
 				if v ~= "" and not seen[v] then
@@ -2034,8 +2070,8 @@ function action_save_custom_addr()
 		end
 		if not seen[addr] then
 			list[#list + 1] = addr
-			uci:set_list("openclash", "config", "github_addr_custom", list)
-			uci:commit("openclash")
+			uci:set_list(OCI.pkg(), "config", "github_addr_custom", list)
+			uci:commit(OCI.pkg())
 		end
 		success = true
 	end
@@ -2079,7 +2115,7 @@ function action_close_all_connection()
 end
 
 function action_reload_firewall()
-	return SYS.call("/etc/init.d/openclash reload 'manual' >/dev/null 2>&1 &")
+	return SYS.call((OCI.init() .. " reload 'manual' >/dev/null 2>&1 &"))
 end
 
 function action_download_rule()
@@ -2091,7 +2127,7 @@ end
 
 function action_refresh_log()
 	HTTP.prepare_content("application/json")
-	local logfile = "/tmp/openclash.log"
+	local logfile = (OCI.tmp() .. ".log")
 	local log_len = tonumber(HTTP.formvalue("log_len")) or 0
 	local core_refresh = HTTP.formvalue("core_refresh") == "true"
 
@@ -2200,15 +2236,15 @@ end
 function action_del_log()
 	local log_type = HTTP.formvalue("type")
 	if log_type == "debug" then
-		SYS.exec(": > /tmp/openclash_debug.log")
+		SYS.exec((": > " .. OCI.tmp() .. "_debug.log"))
 	else
-		SYS.exec(": > /tmp/openclash.log")
+		SYS.exec((": > " .. OCI.tmp() .. ".log"))
 	end
 	return
 end
 
 function action_del_start_log()
-	fs.writefile("/tmp/openclash_start.log", "")
+	fs.writefile((OCI.tmp() .. "_start.log"), "")
 end
 
 function action_diag_connection()
@@ -2265,7 +2301,7 @@ end
 
 function action_gen_debug_logs()
 	HTTP.prepare_content("text/plain; charset=utf-8")
-	local logfile = "/tmp/openclash_debug.log"
+	local logfile = (OCI.tmp() .. "_debug.log")
 
 	local cmd = string.format(
 		"logfile='%s'; : > \"$logfile\"; " ..
@@ -2305,7 +2341,7 @@ function action_gen_debug_logs()
 end
 
 function action_get_debug_logs()
-	local logfile = "/tmp/openclash_debug.log"
+	local logfile = (OCI.tmp() .. "_debug.log")
 	if not fs.access(logfile) then
 		return
 	end
@@ -2316,8 +2352,8 @@ function action_get_debug_logs()
 end
 
 function action_backup()
-	local config = SYS.call("cp /etc/config/openclash /etc/openclash/openclash >/dev/null 2>&1")
-	local reader = ltn12_popen("exec tar -C '/etc/openclash/' -cz . 2>/dev/null")
+	local config = SYS.call(("cp /etc/config/" .. OCI.pkg() .. " " .. OCI.etc() .. "/openclash >/dev/null 2>&1"))
+	local reader = ltn12_popen(("exec tar -C '" .. OCI.etc() .. "/' -cz . 2>/dev/null"))
 
 	HTTP.header(
 		'Content-Disposition', 'attachment; filename="Backup-OpenClash-%s-%s-%s.tar.gz"' %{
@@ -2327,12 +2363,12 @@ function action_backup()
 	HTTP.prepare_content("application/x-targz")
 	luci.ltn12.pump.all(reader, HTTP.write)
 	reader.kill()
-	SYS.call("rm -rf /etc/openclash/openclash >/dev/null 2>&1")
+	SYS.call(("rm -rf " .. OCI.etc() .. "/openclash >/dev/null 2>&1"))
 end
 
 function action_backup_ex_core()
-	local config = SYS.call("cp /etc/config/openclash /etc/openclash/openclash >/dev/null 2>&1")
-	local reader = ltn12_popen("echo 'core' > /tmp/oc_exclude.txt && exec tar -C '/etc/openclash/' -X '/tmp/oc_exclude.txt' -cz . 2>/dev/null")
+	local config = SYS.call(("cp /etc/config/" .. OCI.pkg() .. " " .. OCI.etc() .. "/openclash >/dev/null 2>&1"))
+	local reader = ltn12_popen(("echo 'core' > /tmp/oc_exclude.txt && exec tar -C '" .. OCI.etc() .. "/' -X '/tmp/oc_exclude.txt' -cz . 2>/dev/null"))
 
 	HTTP.header(
 		'Content-Disposition', 'attachment; filename="Backup-OpenClash-Exclude-Cores-%s-%s-%s.tar.gz"' %{
@@ -2342,11 +2378,11 @@ function action_backup_ex_core()
 	HTTP.prepare_content("application/x-targz")
 	luci.ltn12.pump.all(reader, HTTP.write)
 	reader.kill()
-	SYS.call("rm -rf /etc/openclash/openclash >/dev/null 2>&1")
+	SYS.call(("rm -rf " .. OCI.etc() .. "/openclash >/dev/null 2>&1"))
 end
 
 function action_backup_only_config()
-	local reader = ltn12_popen("exec tar -C '/etc/openclash' -cz './config' 2>/dev/null")
+	local reader = ltn12_popen(("exec tar -C '" .. OCI.etc() .. "' -cz './config' 2>/dev/null"))
 
 	HTTP.header(
 		'Content-Disposition', 'attachment; filename="Backup-OpenClash-Config-%s-%s-%s.tar.gz"' %{
@@ -2359,7 +2395,8 @@ function action_backup_only_config()
 end
 
 function action_backup_only_core()
-	local reader = ltn12_popen("exec tar -C '/etc/openclash' -cz './core' 2>/dev/null")
+	-- the shared core of every instance, never the link in /etc/openclash_N (TXE-12019)
+	local reader = ltn12_popen(("exec tar -C '" .. OCI.etc(1) .. "' -cz './core' 2>/dev/null"))
 
 	HTTP.header(
 		'Content-Disposition', 'attachment; filename="Backup-OpenClash-Cores-%s-%s-%s.tar.gz"' %{
@@ -2372,7 +2409,7 @@ function action_backup_only_core()
 end
 
 function action_backup_only_rule()
-	local reader = ltn12_popen("exec tar -C '/etc/openclash' -cz './rule_provider' 2>/dev/null")
+	local reader = ltn12_popen(("exec tar -C '" .. OCI.etc() .. "' -cz './rule_provider' 2>/dev/null"))
 
 	HTTP.header(
 		'Content-Disposition', 'attachment; filename="Backup-OpenClash-Only-Rule-Provider-%s-%s-%s.tar.gz"' %{
@@ -2385,7 +2422,7 @@ function action_backup_only_rule()
 end
 
 function action_backup_only_proxy()
-	local reader = ltn12_popen("exec tar -C '/etc/openclash' -cz './proxy_provider' 2>/dev/null")
+	local reader = ltn12_popen(("exec tar -C '" .. OCI.etc() .. "' -cz './proxy_provider' 2>/dev/null"))
 
 	HTTP.header(
 		'Content-Disposition', 'attachment; filename="Backup-OpenClash-Proxy-Provider-%s-%s-%s.tar.gz"' %{
@@ -2478,12 +2515,12 @@ function rename_file()
 	local old_file_name = HTTP.formvalue("file_name")
 	local old_file_path = file_path .. old_file_name
 	local new_file_path = file_path .. new_file_name
-	local old_run_file_path = "/etc/openclash/" .. old_file_name
-	local new_run_file_path = "/etc/openclash/" .. new_file_name
+	local old_run_file_path = (OCI.etc() .. "/") .. old_file_name
+	local new_run_file_path = (OCI.etc() .. "/") .. new_file_name
 	if fs.rename(old_file_path, new_file_path) then
-		if file_path == "/etc/openclash/config/" then
+		if file_path == (OCI.etc() .. "/config/") then
 			if fs.uci_get_config("config", "config_path") == old_file_path then
-				uci:set("openclash", "config", "config_path", new_file_path)
+				uci:set(OCI.pkg(), "config", "config_path", new_file_path)
 			end
 
 			if fs.isfile(old_run_file_path) then
@@ -2554,13 +2591,13 @@ function all_proxies_stream_test()
 end
 
 function action_announcement()
-	if not fs.access("/tmp/openclash_announcement") or fs.readfile("/tmp/openclash_announcement") == "" or fs.mtime("/tmp/openclash_announcement") < (os.time() - 86400) then
-		local HTTP_CODE = SYS.exec("curl -SsL -m 5 -w '%{http_code}' -o /tmp/openclash_announcement https://raw.githubusercontent.com/vernesong/OpenClash/dev/announcement 2>/dev/null")
+	if not fs.access((OCI.tmp() .. "_announcement")) or fs.readfile((OCI.tmp() .. "_announcement")) == "" or fs.mtime((OCI.tmp() .. "_announcement")) < (os.time() - 86400) then
+		local HTTP_CODE = SYS.exec(("curl -SsL -m 5 -w '%{http_code}' -o " .. OCI.tmp() .. "_announcement https://raw.githubusercontent.com/vernesong/OpenClash/dev/announcement 2>/dev/null"))
 		if HTTP_CODE ~= "200" then
-			fs.unlink("/tmp/openclash_announcement")
+			fs.unlink((OCI.tmp() .. "_announcement"))
 		end
 	end
-	local info = SYS.exec("cat /tmp/openclash_announcement 2>/dev/null") or ""
+	local info = SYS.exec(("cat " .. OCI.tmp() .. "_announcement 2>/dev/null")) or ""
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({
 		content = info;
@@ -3115,7 +3152,7 @@ function action_unlock_check()
 			end
 		end
 	else
-		local selected = uci:get("openclash", "config", "unlock_check_services") or ""
+		local selected = uci:get(OCI.pkg(), "config", "unlock_check_services") or ""
 		local seen = {}
 		for name in selected:gmatch("[^,]+") do
 			name = name:match("^%s*(.-)%s*$")
@@ -3260,7 +3297,7 @@ function action_unlock_services()
 	end
 	local input = HTTP.formvalue("services")
 	local saved = false
-	local raw = uci:get("openclash", "config", "unlock_check_services") or ""
+	local raw = uci:get(OCI.pkg(), "config", "unlock_check_services") or ""
 	if input and input ~= "" then
 		raw = input
 		saved = true
@@ -3277,8 +3314,8 @@ function action_unlock_services()
 	if #list == 0 then
 		list = unlock_service_default
 	elseif saved then
-		uci:set("openclash", "config", "unlock_check_services", table.concat(list, ","))
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), "config", "unlock_check_services", table.concat(list, ","))
+		uci:commit(OCI.pkg())
 	end
 	local enable = fs.uci_get_config("config", "enable") == "1"
 	local self_proxy = fs.uci_get_config("config", "router_self_proxy")
@@ -3615,7 +3652,7 @@ function action_cdn_info()
 		ver_key = "latest"
 	end
 	local cache_key = branch .. "_" .. ver_key
-	local cache_file = "/tmp/openclash_cdn_info.json"
+	local cache_file = (OCI.tmp() .. "_cdn_info.json")
 	local parsed_cache = nil
 	if fs.access(cache_file) then
 		local cached = fs.readfile(cache_file)
@@ -4022,7 +4059,7 @@ function action_proxy_info(internal)
 		result.mixed_port = "7893"
 	end
 
-	uci:foreach("openclash", "authentication", function(section)
+	uci:foreach(OCI.pkg(), "authentication", function(section)
 		if section.enabled == "1" and result.auth_user == "" then
 			if section.username and section.username ~= "" then
 				result.auth_user = section.username
@@ -4091,7 +4128,7 @@ function action_switch_oc_setting()
 			return nil
 		end
 		local config_filename = fs.basename(config_path)
-		return "/etc/openclash/" .. config_filename
+		return (OCI.etc() .. "/") .. config_filename
 	end
 
 	local function update_runtime_config(ruby_cmd)
@@ -4151,7 +4188,7 @@ function action_switch_oc_setting()
 							'override-destination' => false
 						}
 
-						custom_sniffer_path = '/etc/openclash/custom/openclash_custom_sniffer.yaml'
+						custom_sniffer_path = ']] .. OCI.etc() .. [[/custom/openclash_custom_sniffer.yaml'
 						if File.exist?(custom_sniffer_path)
 							begin
 								custom_sniffer = YAML.load_file(custom_sniffer_path)
@@ -4216,11 +4253,11 @@ function action_switch_oc_setting()
 				return
 			end
 		end
-		uci:set("openclash", "config", "enable_meta_sniffer", tonumber(value))
-		uci:set("openclash", "config", "enable_meta_sniffer_pure_ip", tonumber(value))
-		uci:set("openclash", "@overwrite[0]", "enable_meta_sniffer", tonumber(value))
-		uci:set("openclash", "@overwrite[0]", "enable_meta_sniffer_pure_ip", tonumber(value))
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), "config", "enable_meta_sniffer", tonumber(value))
+		uci:set(OCI.pkg(), "config", "enable_meta_sniffer_pure_ip", tonumber(value))
+		uci:set(OCI.pkg(), "@overwrite[0]", "enable_meta_sniffer", tonumber(value))
+		uci:set(OCI.pkg(), "@overwrite[0]", "enable_meta_sniffer_pure_ip", tonumber(value))
+		uci:commit(OCI.pkg())
 	elseif setting == "respect_rules" then
 		if is_running() then
 			local runtime_config_path = get_runtime_config_path()
@@ -4266,51 +4303,51 @@ function action_switch_oc_setting()
 				return
 			end
 		end
-		uci:set("openclash", "config", "enable_respect_rules", tonumber(value))
-		uci:set("openclash", "@overwrite[0]", "enable_respect_rules", tonumber(value))
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), "config", "enable_respect_rules", tonumber(value))
+		uci:set(OCI.pkg(), "@overwrite[0]", "enable_respect_rules", tonumber(value))
+		uci:commit(OCI.pkg())
 	elseif setting == "oversea" then
 		oversea_v6_setting = fs.uci_get_config("config", "ipv6_enable") or "0"
 		if oversea_v6_setting ~= "0" then
-			uci:set("openclash", "config", "china_ip6_route", value)
+			uci:set(OCI.pkg(), "config", "china_ip6_route", value)
 		end
-		uci:set("openclash", "config", "china_ip_route", value)
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), "config", "china_ip_route", value)
+		uci:commit(OCI.pkg())
 		if is_running() then
 			if oversea_v6_setting ~= "0" then
-				uci:set("openclash", "@overwrite[0]", "china_ip6_route", value)
+				uci:set(OCI.pkg(), "@overwrite[0]", "china_ip6_route", value)
 			end
-			uci:set("openclash", "@overwrite[0]", "china_ip_route", value)
-			uci:commit("openclash")
-			SYS.exec("/etc/init.d/openclash restart >/dev/null 2>&1")
+			uci:set(OCI.pkg(), "@overwrite[0]", "china_ip_route", value)
+			uci:commit(OCI.pkg())
+			SYS.exec((OCI.init() .. " restart >/dev/null 2>&1"))
 		end
 	elseif setting == "stream_unlock" then
-		uci:set("openclash", "config", "stream_auto_select", value)
+		uci:set(OCI.pkg(), "config", "stream_auto_select", value)
 		if not fs.uci_get_config("config", "stream_auto_select_interval") then
-			uci:set("openclash", "config", "stream_auto_select_interval", "10")
+			uci:set(OCI.pkg(), "config", "stream_auto_select_interval", "10")
 		end
 		if not fs.uci_get_config("config", "stream_auto_select_logic") then
-			uci:set("openclash", "config", "stream_auto_select_logic", "Urltest")
+			uci:set(OCI.pkg(), "config", "stream_auto_select_logic", "Urltest")
 		end
 		if not fs.uci_get_config("config", "stream_auto_select_expand_group") then
-			uci:set("openclash", "config", "stream_auto_select_expand_group", "0")
+			uci:set(OCI.pkg(), "config", "stream_auto_select_expand_group", "0")
 		end
 
-		uci:set("openclash", "config", "stream_auto_select_netflix", "1")
+		uci:set(OCI.pkg(), "config", "stream_auto_select_netflix", "1")
 		if not fs.uci_get_config("config", "stream_auto_select_group_key_netflix") then
-			uci:set("openclash", "config", "stream_auto_select_group_key_netflix", "Netflix|奈飞")
+			uci:set(OCI.pkg(), "config", "stream_auto_select_group_key_netflix", "Netflix|奈飞")
 		end
 
-		uci:set("openclash", "config", "stream_auto_select_disney", "1")
+		uci:set(OCI.pkg(), "config", "stream_auto_select_disney", "1")
 		if not fs.uci_get_config("config", "stream_auto_select_group_key_disney") then
-			uci:set("openclash", "config", "stream_auto_select_group_key_disney", "Disney|迪士尼")
+			uci:set(OCI.pkg(), "config", "stream_auto_select_group_key_disney", "Disney|迪士尼")
 		end
 
-		uci:set("openclash", "config", "stream_auto_select_hbo_max", "1")
+		uci:set(OCI.pkg(), "config", "stream_auto_select_hbo_max", "1")
 		if not fs.uci_get_config("config", "stream_auto_select_group_key_hbo_max") then
-			uci:set("openclash", "config", "stream_auto_select_group_key_hbo_max", "HBO|HBO Max")
+			uci:set(OCI.pkg(), "config", "stream_auto_select_group_key_hbo_max", "HBO|HBO Max")
 		end
-		uci:commit("openclash")
+		uci:commit(OCI.pkg())
 	else
 		HTTP.status(500, "Invalid setting")
 		return
@@ -4333,7 +4370,7 @@ function action_generate_pac()
 	local auth_user = ""
 	local auth_pass = ""
 
-	uci:foreach("openclash", "authentication", function(section)
+	uci:foreach(OCI.pkg(), "authentication", function(section)
 		if section.enabled == "1" and section.username and section.username ~= ""
 			and section.password and section.password ~= "" then
 			auth_user = section.username
@@ -4562,7 +4599,7 @@ function generate_pac_content(proxy_ip, proxy_port, auth_user, auth_pass)
 	local proxy_string = string.format("PROXY %s:%s; DIRECT", proxy_ip, proxy_port)
 
 	local ipv4_networks = {}
-	local ipv4_file = "/etc/openclash/custom/openclash_custom_localnetwork_ipv4.list"
+	local ipv4_file = (OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv4.list")
 	if fs.access(ipv4_file) then
 		local content = fs.readfile(ipv4_file)
 		if content then
@@ -4601,7 +4638,7 @@ function generate_pac_content(proxy_ip, proxy_port, auth_user, auth_pass)
 	end
 
 	local ipv6_networks = {}
-	local ipv6_file = "/etc/openclash/custom/openclash_custom_localnetwork_ipv6.list"
+	local ipv6_file = (OCI.etc() .. "/custom/openclash_custom_localnetwork_ipv6.list")
 	if fs.access(ipv6_file) then
 		local content = fs.readfile(ipv6_file)
 		if content then
@@ -4727,9 +4764,20 @@ local function is_safe_filename(filename)
 	return filename and filename:match("^[%w%._%-]+$") and not filename:match("^%.")
 end
 
+-- stray processes of the selected instance only: its core, init runs and helper scripts;
+-- the other instances keep running (TXE-12019)
+-- upstream's match (every process whose ps line has openclash, clash or mihomo), narrowed
+-- to the processes of the selected instance (OCI.pid_instance): on a single-instance
+-- install instance 1 kills what upstream killed, instance N only its own (TXE-12019)
 local function kill_process()
-	local cmd = string.format("%s |grep -E 'openclash|clash|mihomo' |grep -v grep |awk '{print $1}' |xargs -r kill -9 >/dev/null 2>&1", fs.ps_cmd())
-	SYS.call(cmd)
+	local n, self = OCI.current(), nixio.getpid()
+	local out = SYS.exec(string.format("%s |grep -E 'openclash|clash|mihomo' |grep -v grep |awk '{print $1}'", fs.ps_cmd())) or ""
+	for pid in out:gmatch("%d+") do
+		pid = tonumber(pid)
+		if pid ~= self and OCI.pid_instance(pid) == n then
+			pcall(nixio.kill, pid, 9)
+		end
+	end
 end
 
 function action_oc_action()
@@ -4742,42 +4790,42 @@ function action_oc_action()
 	end
 
 	if config_file and config_file ~= "" then
-		local config_path = "/etc/openclash/config/" .. config_file
+		local config_path = (OCI.etc() .. "/config/") .. config_file
 		if not fs.access(config_path) then
 			HTTP.status(500, "Config file not found")
 			return
 		end
 
-		if uci:get("openclash", "config", "config_path") ~= config_path then
-			uci:set("openclash", "config", "config_path", config_path)
+		if uci:get(OCI.pkg(), "config", "config_path") ~= config_path then
+			uci:set(OCI.pkg(), "config", "config_path", config_path)
 		end
 	end
 
 	if action == "start" then
-		if uci:get("openclash", "config", "enable") ~= "1" then
-			uci:set("openclash", "config", "enable", "1")
-			uci:commit("openclash")
+		if uci:get(OCI.pkg(), "config", "enable") ~= "1" then
+			uci:set(OCI.pkg(), "config", "enable", "1")
+			uci:commit(OCI.pkg())
 		end
 		if not is_running() then
 			kill_process()
-			SYS.call("/etc/init.d/openclash start >/dev/null 2>&1")
+			SYS.call((OCI.init() .. " start >/dev/null 2>&1"))
 		else
-			SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1")
+			SYS.call((OCI.init() .. " restart >/dev/null 2>&1"))
 		end
 	elseif action == "stop" then
-		if uci:get("openclash", "config", "enable") ~= "0" then
-			uci:set("openclash", "config", "enable", "0")
-			uci:commit("openclash")
+		if uci:get(OCI.pkg(), "config", "enable") ~= "0" then
+			uci:set(OCI.pkg(), "config", "enable", "0")
+			uci:commit(OCI.pkg())
 		end
 		kill_process()
-		SYS.call("/etc/init.d/openclash stop >/dev/null 2>&1")
+		SYS.call((OCI.init() .. " stop >/dev/null 2>&1"))
 	elseif action == "restart" then
-		if uci:get("openclash", "config", "enable") ~= "1" then
-			uci:set("openclash", "config", "enable", "1")
-			uci:commit("openclash")
+		if uci:get(OCI.pkg(), "config", "enable") ~= "1" then
+			uci:set(OCI.pkg(), "config", "enable", "1")
+			uci:commit(OCI.pkg())
 		end
 		kill_process()
-		SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1")
+		SYS.call((OCI.init() .. " restart >/dev/null 2>&1"))
 	else
 		HTTP.status(500, "Invalid action parameter")
 		return
@@ -4797,7 +4845,7 @@ function action_config_file_list()
 		current_config = config_path
 	end
 
-	uci:foreach("openclash", "config_age_secret", function(a)
+	uci:foreach(OCI.pkg(), "config_age_secret", function(a)
 		if a.name and (a.secret or a.public) then
 			table.insert(age_files, {
 				name = a.name,
@@ -4805,12 +4853,12 @@ function action_config_file_list()
 				public = a.public or ""
 			})
 		else
-			uci:delete("openclash", "config_age_secret", a[".name"])
-			uci:commit("openclash")
+			uci:delete(OCI.pkg(), "config_age_secret", a[".name"])
+			uci:commit(OCI.pkg())
 		end
 	end)
 
-	local config_dir = "/etc/openclash/config/"
+	local config_dir = (OCI.etc() .. "/config/")
 	local fingerprint_parts = {}
 	local cache_valid = false
 	local client_fp = HTTP.formvalue("fingerprint")
@@ -4888,7 +4936,7 @@ function action_config_file_list()
 end
 
 function action_upload_config()
-	local config_dir = "/etc/openclash/config/"
+	local config_dir = (OCI.etc() .. "/config/")
 	local started, fp, filename, target_path, file_size, stream_err = false, nil, nil, nil, 0, nil
 
 	HTTP.setfilehandler(function(meta, chunk, eof)
@@ -5098,13 +5146,13 @@ function action_config_file_read()
 	end
 
 	local allow = false
-	if config_file == "/etc/openclash/custom/openclash_custom_overwrite.sh" then
+	if config_file == (OCI.etc() .. "/custom/openclash_custom_overwrite.sh") then
 		allow = true
-	elseif config_file:match("^/etc/openclash/overwrite/[^/]+$") and not string.find(config_file, "%.%.") then
+	elseif config_file:match(("^" .. OCI.etc() .. "/overwrite/[^/]+$")) and not string.find(config_file, "%.%.") then
 		allow = true
-	elseif config_file:match("^/etc/openclash/[^/]+%.ya?ml$") then
+	elseif config_file:match(("^" .. OCI.etc() .. "/[^/]+%.ya?ml$")) then
 		allow = true
-	elseif config_file:match("^/etc/openclash/config/[^/]+%.ya?ml$") and not string.find(config_file, "%.%.") then
+	elseif config_file:match(("^" .. OCI.etc() .. "/config/[^/]+%.ya?ml$")) and not string.find(config_file, "%.%.") then
 		allow = true
 	end
 
@@ -5156,14 +5204,14 @@ function action_config_file_save()
 				return
 			end
 
-			local is_overwrite = (config_file == "/etc/openclash/custom/openclash_custom_overwrite.sh" or config_file:match("^/etc/openclash/overwrite/[^/]+$"))
+			local is_overwrite = (config_file == (OCI.etc() .. "/custom/openclash_custom_overwrite.sh") or config_file:match(("^" .. OCI.etc() .. "/overwrite/[^/]+$")))
 			if not is_overwrite then
-				if not string.match(config_file, "^/etc/openclash/config/[^/]+%.ya?ml$") or string.find(config_file, "%.%.") then
+				if not string.match(config_file, ("^" .. OCI.etc() .. "/config/[^/]+%.ya?ml$")) or string.find(config_file, "%.%.") then
 					stream_err = "Invalid config file path"
 					return
 				end
 			else
-				if not (config_file == "/etc/openclash/custom/openclash_custom_overwrite.sh" or (config_file:match("^/etc/openclash/overwrite/[^/]+$") and not string.find(config_file, "%.%."))) then
+				if not (config_file == (OCI.etc() .. "/custom/openclash_custom_overwrite.sh") or (config_file:match(("^" .. OCI.etc() .. "/overwrite/[^/]+$")) and not string.find(config_file, "%.%."))) then
 					stream_err = "Invalid overwrite file path"
 					return
 				end
@@ -5238,7 +5286,7 @@ function action_config_file_save()
 		return
 	end
 
-	local is_overwrite = (config_file == "/etc/openclash/custom/openclash_custom_overwrite.sh" or config_file:match("^/etc/openclash/overwrite/[^/]+$"))
+	local is_overwrite = (config_file == (OCI.etc() .. "/custom/openclash_custom_overwrite.sh") or config_file:match(("^" .. OCI.etc() .. "/overwrite/[^/]+$")))
 
 	if not is_overwrite then
 		SYS.call(string.format("chmod 644 '%s'", config_file))
@@ -5369,7 +5417,7 @@ function action_add_subscription()
 	end
 
 	local existing_section_id = nil
-	uci:foreach("openclash", "config_subscribe", function(s)
+	uci:foreach(OCI.pkg(), "config_subscribe", function(s)
 		if s.name == name then
 			existing_section_id = s['.name']
 			return false
@@ -5403,19 +5451,19 @@ function action_add_subscription()
 	if existing_section_id then
 		section_id = existing_section_id
 	else
-		section_id = uci:add("openclash", "config_subscribe")
+		section_id = uci:add(OCI.pkg(), "config_subscribe")
 	end
 
 	if section_id then
-		uci:set("openclash", section_id, "name", name)
+		uci:set(OCI.pkg(), section_id, "name", name)
 		if normalized_address and normalized_address ~= "" then
-			uci:set("openclash", section_id, "address", normalized_address)
+			uci:set(OCI.pkg(), section_id, "address", normalized_address)
 		else
-			uci:delete("openclash", section_id, "address")
+			uci:delete(OCI.pkg(), section_id, "address")
 		end
-		uci:set("openclash", section_id, "sub_ua", sub_ua)
+		uci:set(OCI.pkg(), section_id, "sub_ua", sub_ua)
 
-		uci:delete("openclash", section_id, "sub_headers")
+		uci:delete(OCI.pkg(), section_id, "sub_headers")
 		if sub_headers and sub_headers ~= "" then
 			local headers = {}
 			for line in sub_headers:gmatch("[^\n]+") do
@@ -5425,34 +5473,34 @@ function action_add_subscription()
 				end
 			end
 			if #headers > 0 then
-				uci:set_list("openclash", section_id, "sub_headers", headers)
+				uci:set_list(OCI.pkg(), section_id, "sub_headers", headers)
 			end
 		end
 
-		uci:set("openclash", section_id, "sub_convert", sub_convert)
+		uci:set(OCI.pkg(), section_id, "sub_convert", sub_convert)
 		if sub_convert == "1" then
-			uci:set("openclash", section_id, "convert_address", convert_address)
-			uci:set("openclash", section_id, "template", template)
+			uci:set(OCI.pkg(), section_id, "convert_address", convert_address)
+			uci:set(OCI.pkg(), section_id, "template", template)
 			if template == "0" then
-				uci:set("openclash", section_id, "custom_template_url", custom_template_url)
+				uci:set(OCI.pkg(), section_id, "custom_template_url", custom_template_url)
 			else
-				uci:delete("openclash", section_id, "custom_template_url")
+				uci:delete(OCI.pkg(), section_id, "custom_template_url")
 			end
 		else
-			uci:delete("openclash", section_id, "convert_address")
-			uci:delete("openclash", section_id, "template")
-			uci:delete("openclash", section_id, "custom_template_url")
+			uci:delete(OCI.pkg(), section_id, "convert_address")
+			uci:delete(OCI.pkg(), section_id, "template")
+			uci:delete(OCI.pkg(), section_id, "custom_template_url")
 		end
-		uci:set("openclash", section_id, "emoji", emoji)
-		uci:set("openclash", section_id, "udp", udp)
-		uci:set("openclash", section_id, "skip_cert_verify", skip_cert_verify)
-		uci:set("openclash", section_id, "sort", sort)
-		uci:set("openclash", section_id, "node_type", node_type)
-		uci:set("openclash", section_id, "rule_provider", rule_provider)
-		uci:set("openclash", section_id, "tfo", tfo)
-		uci:set("openclash", section_id, "tls13", tls13)
+		uci:set(OCI.pkg(), section_id, "emoji", emoji)
+		uci:set(OCI.pkg(), section_id, "udp", udp)
+		uci:set(OCI.pkg(), section_id, "skip_cert_verify", skip_cert_verify)
+		uci:set(OCI.pkg(), section_id, "sort", sort)
+		uci:set(OCI.pkg(), section_id, "node_type", node_type)
+		uci:set(OCI.pkg(), section_id, "rule_provider", rule_provider)
+		uci:set(OCI.pkg(), section_id, "tfo", tfo)
+		uci:set(OCI.pkg(), section_id, "tls13", tls13)
 
-		uci:delete("openclash", section_id, "custom_params")
+		uci:delete(OCI.pkg(), section_id, "custom_params")
 		if custom_params and custom_params ~= "" and sub_convert == "1" then
 			local params = {}
 			for line in custom_params:gmatch("[^\n]+") do
@@ -5462,13 +5510,13 @@ function action_add_subscription()
 				end
 			end
 			if #params > 0 then
-				uci:set_list("openclash", section_id, "custom_params", params)
+				uci:set_list(OCI.pkg(), section_id, "custom_params", params)
 			end
 		end
 
-		uci:set("openclash", section_id, "keyword_option", keyword_option)
+		uci:set(OCI.pkg(), section_id, "keyword_option", keyword_option)
 
-		uci:delete("openclash", section_id, "keyword")
+		uci:delete(OCI.pkg(), section_id, "keyword")
 		if keyword and keyword ~= "" then
 			local keywords = {}
 			for line in keyword:gmatch("[^\n]+") do
@@ -5478,11 +5526,11 @@ function action_add_subscription()
 				end
 			end
 			if #keywords > 0 then
-				uci:set_list("openclash", section_id, "keyword", keywords)
+				uci:set_list(OCI.pkg(), section_id, "keyword", keywords)
 			end
 		end
 
-		uci:delete("openclash", section_id, "ex_keyword")
+		uci:delete(OCI.pkg(), section_id, "ex_keyword")
 		if ex_keyword and ex_keyword ~= "" then
 			local ex_keywords = {}
 			for line in ex_keyword:gmatch("[^\n]+") do
@@ -5492,13 +5540,13 @@ function action_add_subscription()
 				end
 			end
 			if #ex_keywords > 0 then
-				uci:set_list("openclash", section_id, "ex_keyword", ex_keywords)
+				uci:set_list(OCI.pkg(), section_id, "ex_keyword", ex_keywords)
 			end
 		end
 
-		uci:set("openclash", section_id, "de_ex_keyword", de_ex_keyword)
+		uci:set(OCI.pkg(), section_id, "de_ex_keyword", de_ex_keyword)
 
-		uci:commit("openclash")
+		uci:commit(OCI.pkg())
 
 		local action_msg = existing_section_id and "Subscription updated successfully" or "Subscription added successfully"
 		HTTP.write_json({
@@ -5533,7 +5581,7 @@ function action_config_stats()
 		return
 	end
 
-	local path = "/etc/openclash/config/" .. base
+	local path = (OCI.etc() .. "/config/") .. base
 	if not fs.access(path) and not base:match("%.ya?ml$") then
 		path = path .. ".yaml"
 	end
@@ -5777,7 +5825,7 @@ function action_runtime_stats()
 	HTTP.write_json(result)
 end
 
-local TPL_CACHE_DIR = "/tmp/openclash_tpl_cache"
+local TPL_CACHE_DIR = "/tmp/openclash_tpl_cache" -- shared by every instance
 local TPL_CACHE_TTL = 1800
 
 local function tpl_cache_path(id)
@@ -6008,7 +6056,7 @@ function action_template_preview()
 end
 
 function action_upload_overwrite()
-	local overwrite_dir = "/etc/openclash/overwrite/"
+	local overwrite_dir = (OCI.etc() .. "/overwrite/")
 	local started, fp, filename, target_path, file_size, stream_err = false, nil, nil, nil, 0, nil
 
 	HTTP.setfilehandler(function(meta, chunk, eof)
@@ -6096,54 +6144,54 @@ function action_upload_overwrite()
 		local section_name = filename
 		local found = false
 
-		uci:foreach("openclash", "config_overwrite", function(s)
+		uci:foreach(OCI.pkg(), "config_overwrite", function(s)
 			if s.name == section_name then
 				found = true
-				uci:delete("openclash", s[".name"], "config")
+				uci:delete(OCI.pkg(), s[".name"], "config")
 				if #config_values > 0 then
-					uci:set_list("openclash", s[".name"], "config", config_values)
+					uci:set_list(OCI.pkg(), s[".name"], "config", config_values)
 				end
 				if s.enable == nil or (s.enable ~= nil and enable ~= nil) then
 					if enable == nil then
 						enable = 0
 					end
-					uci:set("openclash", s[".name"], "enable", tostring(enable))
+					uci:set(OCI.pkg(), s[".name"], "enable", tostring(enable))
 				end
 				-- an uploaded local file replaces the remote source of this module
-				uci:set("openclash", s[".name"], "type", "file")
-				uci:set("openclash", s[".name"], "url", "")
+				uci:set(OCI.pkg(), s[".name"], "type", "file")
+				uci:set(OCI.pkg(), s[".name"], "url", "")
 				if order ~= nil then
-					uci:set("openclash", s[".name"], "order", tostring(tonumber(order) or 0))
+					uci:set(OCI.pkg(), s[".name"], "order", tostring(tonumber(order) or 0))
 				end
 				return false
 			end
 		end)
 		if not found then
-			local sid = uci:add("openclash", "config_overwrite")
-			uci:set("openclash", sid, "name", section_name)
-			uci:set("openclash", sid, "type", "file")
-			uci:delete("openclash", sid, "config")
+			local sid = uci:add(OCI.pkg(), "config_overwrite")
+			uci:set(OCI.pkg(), sid, "name", section_name)
+			uci:set(OCI.pkg(), sid, "type", "file")
+			uci:delete(OCI.pkg(), sid, "config")
 			if #config_values > 0 then
-				uci:set_list("openclash", sid, "config", config_values)
+				uci:set_list(OCI.pkg(), sid, "config", config_values)
 			end
 			if enable ~= nil then
-				uci:set("openclash", sid, "enable", tostring(enable))
+				uci:set(OCI.pkg(), sid, "enable", tostring(enable))
 			else
-				uci:set("openclash", sid, "enable", 0)
+				uci:set(OCI.pkg(), sid, "enable", 0)
 			end
 			if order ~= nil then
-				uci:set("openclash", sid, "order", tostring(order))
+				uci:set(OCI.pkg(), sid, "order", tostring(order))
 			else
 				local max_order = -1
-				uci:foreach("openclash", "config_overwrite", function(s)
+				uci:foreach(OCI.pkg(), "config_overwrite", function(s)
 					local o = tonumber(s.order)
 					if o and o > max_order then max_order = o end
 				end)
-				uci:set("openclash", sid, "order", tostring(max_order + 1))
+				uci:set(OCI.pkg(), sid, "order", tostring(max_order + 1))
 			end
 		end
 
-		uci:commit("openclash")
+		uci:commit(OCI.pkg())
 
 		HTTP.write_json({
 			status = "success",
@@ -6179,7 +6227,7 @@ function action_overwrite_subscribe_info()
 
 	if method == "GET" then
 		local result = {}
-		uci:foreach("openclash", "config_overwrite", function(s)
+		uci:foreach(OCI.pkg(), "config_overwrite", function(s)
 			if s.name then
 				local config_value = ""
 				if s.config then
@@ -6260,7 +6308,7 @@ function action_overwrite_subscribe_info()
 		-- locate the section to update (rename source or the section with the target name)
 		local target_section = nil
 		local rename_source = nil
-		uci:foreach("openclash", "config_overwrite", function(s)
+		uci:foreach(OCI.pkg(), "config_overwrite", function(s)
 			if s.name == section_name then
 				target_section = s
 			end
@@ -6269,7 +6317,7 @@ function action_overwrite_subscribe_info()
 			end
 		end)
 
-		local file_path = "/etc/openclash/overwrite/" .. section_name
+		local file_path = (OCI.etc() .. "/overwrite/") .. section_name
 		-- only refresh the module body when it is really needed (new url / explicit refresh / missing file)
 		local need_download = false
 		if typ == "http" and url ~= "" then
@@ -6285,7 +6333,7 @@ function action_overwrite_subscribe_info()
 		end
 
 		if need_download then
-			local tmp_file = "/tmp/openclash_overwrite_download"
+			local tmp_file = (OCI.tmp() .. "_overwrite_download")
 			SYS.call("rm -f " .. tmp_file)
 			local ret = SYS.call(string.format('curl -fsSL --connect-timeout 5 -m 30 --retry 2 "%s" -o "%s"', url, tmp_file))
 			local stat = fs.stat(tmp_file)
@@ -6295,7 +6343,7 @@ function action_overwrite_subscribe_info()
 				HTTP.write_json({status="error", message="Download failed"})
 				return
 			end
-			SYS.call(string.format("mkdir -p /etc/openclash/overwrite && mv -f '%s' '%s' && chmod 644 '%s'", tmp_file, file_path, file_path))
+			SYS.call(string.format(("mkdir -p " .. OCI.etc() .. "/overwrite && mv -f '%s' '%s' && chmod 644 '%s'"), tmp_file, file_path, file_path))
 			if not fs.access(file_path) then
 				HTTP.prepare_content("application/json")
 				HTTP.write_json({status="error", message="Failed to save downloaded file"})
@@ -6304,7 +6352,7 @@ function action_overwrite_subscribe_info()
 		end
 
 		if old_section_name and old_section_name ~= "" and old_section_name ~= section_name then
-			local old_file = "/etc/openclash/overwrite/" .. old_section_name
+			local old_file = (OCI.etc() .. "/overwrite/") .. old_section_name
 			if fs.access(old_file) then
 				if need_download or fs.access(file_path) then
 					fs.unlink(old_file)
@@ -6322,7 +6370,7 @@ function action_overwrite_subscribe_info()
 		if section then
 			sid = section[".name"]
 			if section_name ~= old_section_name and rename_source and rename_source[".name"] == sid then
-				uci:set("openclash", sid, "name", section_name)
+				uci:set(OCI.pkg(), sid, "name", section_name)
 			end
 		else
 			-- never register a module without a config match: it would stay inactive forever
@@ -6331,17 +6379,17 @@ function action_overwrite_subscribe_info()
 				HTTP.write_json({status="error", message="Config file match cannot be empty"})
 				return
 			end
-			sid = uci:add("openclash", "config_overwrite")
-			uci:set("openclash", sid, "name", section_name)
+			sid = uci:add(OCI.pkg(), "config_overwrite")
+			uci:set(OCI.pkg(), sid, "name", section_name)
 		end
-		uci:set("openclash", sid, "type", typ)
-		uci:set("openclash", sid, "url", url)
-		uci:set("openclash", sid, "update_days", update_days)
-		uci:set("openclash", sid, "update_hour", update_hour)
-		uci:set("openclash", sid, "param", param)
+		uci:set(OCI.pkg(), sid, "type", typ)
+		uci:set(OCI.pkg(), sid, "url", url)
+		uci:set(OCI.pkg(), sid, "update_days", update_days)
+		uci:set(OCI.pkg(), sid, "update_hour", update_hour)
+		uci:set(OCI.pkg(), sid, "param", param)
 		if #config_values > 0 then
-			uci:delete("openclash", sid, "config")
-			uci:set_list("openclash", sid, "config", config_values)
+			uci:delete(OCI.pkg(), sid, "config")
+			uci:set_list(OCI.pkg(), sid, "config", config_values)
 		end
 		local order_num = tonumber(order)
 		if order_num == nil then
@@ -6349,19 +6397,19 @@ function action_overwrite_subscribe_info()
 		end
 		if order_num == nil then
 			local max_order = -1
-			uci:foreach("openclash", "config_overwrite", function(s)
+			uci:foreach(OCI.pkg(), "config_overwrite", function(s)
 				local o = tonumber(s.order)
 				if o and o > max_order then max_order = o end
 			end)
 			order_num = max_order + 1
 		end
-		uci:set("openclash", sid, "order", tostring(order_num))
+		uci:set(OCI.pkg(), sid, "order", tostring(order_num))
 		local enable_num = tonumber(enable)
 		if enable_num == nil then
 			enable_num = section and tonumber(section.enable) or 0
 		end
-		uci:set("openclash", sid, "enable", tostring(enable_num == 1 and 1 or 0))
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), sid, "enable", tostring(enable_num == 1 and 1 or 0))
+		uci:commit(OCI.pkg())
 
 		HTTP.prepare_content("application/json")
 		HTTP.write_json({status="success"})
@@ -6373,7 +6421,7 @@ end
 
 function action_overwrite_file_list()
 	local overwrite_files = {}
-	local custom_file = "/etc/openclash/custom/openclash_custom_overwrite.sh"
+	local custom_file = (OCI.etc() .. "/custom/openclash_custom_overwrite.sh")
 
 	if fs.access(custom_file) then
 		local stat = fs.stat(custom_file)
@@ -6387,7 +6435,7 @@ function action_overwrite_file_list()
 		end
 	end
 
-	local overwrite_dir = "/etc/openclash/overwrite/"
+	local overwrite_dir = (OCI.etc() .. "/overwrite/")
 	if fs.access(overwrite_dir) then
 		local files = fs.dir(overwrite_dir)
 		if files then
@@ -6429,30 +6477,30 @@ function delete_overwrite_file()
 		HTTP.write_json({status="error", message="Invalid filename"})
 		return
 	end
-	local overwrite_dir = "/etc/openclash/overwrite/"
+	local overwrite_dir = (OCI.etc() .. "/overwrite/")
 	local file_path = overwrite_dir .. filename
 
 	if fs.access(file_path) then
 		fs.unlink(file_path)
 	end
 
-	uci:foreach("openclash", "config_overwrite", function(s)
+	uci:foreach(OCI.pkg(), "config_overwrite", function(s)
 		if s.name == filename then
-			uci:delete("openclash", s[".name"])
+			uci:delete(OCI.pkg(), s[".name"])
 			return false
 		end
 	end)
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 
 	local order_list = {}
-	uci:foreach("openclash", "config_overwrite", function(s)
+	uci:foreach(OCI.pkg(), "config_overwrite", function(s)
 		table.insert(order_list, { section = s[".name"], order = tonumber(s.order) or 0 })
 	end)
 	table.sort(order_list, function(a, b) return a.order < b.order end)
 	for idx, item in ipairs(order_list) do
-		uci:set("openclash", item.section, "order", tostring(idx))
+		uci:set(OCI.pkg(), item.section, "order", tostring(idx))
 	end
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({status="success"})
@@ -6468,13 +6516,13 @@ function action_get_subscribe_data()
 	local data = {}
 	-- the config list passes the file name; subscription entries are keyed by the bare config name
 	local base = filename:gsub("%.ya?ml$", "")
-	uci:foreach("openclash", "config_subscribe", function(s)
+	uci:foreach(OCI.pkg(), "config_subscribe", function(s)
 		if s.name == filename or s.name == base then
 			data = s
 			-- UCI list fields: convert to newline-separated strings for frontend
 			local sid = s['.name']
 			for _, field in ipairs({"sub_headers", "keyword", "ex_keyword", "custom_params"}) do
-				local raw = uci:get_list("openclash", sid, field)
+				local raw = uci:get_list(OCI.pkg(), sid, field)
 				if raw then
 					data[field] = table.concat(raw, "\n")
 				end
@@ -6483,7 +6531,7 @@ function action_get_subscribe_data()
 		end
 	end)
 
-	uci:foreach("openclash", "config_age_secret", function(a)
+	uci:foreach(OCI.pkg(), "config_age_secret", function(a)
 		if (a.name == filename or a.name == base) and (not a.hidden or a.hidden ~= "true") then
 			if a.secret then data.config_age_secret = a.secret end
 			if a.public then data.config_age_public = a.public end
@@ -6584,7 +6632,7 @@ function action_add_age_config()
 		return
 	end
 
-	uci:foreach("openclash", "config_age_secret", function(s)
+	uci:foreach(OCI.pkg(), "config_age_secret", function(s)
 		if s.name == name then
 			age_section_id = s['.name']
 			age_section_hidden = s.hidden and s.hidden == "true"
@@ -6599,9 +6647,9 @@ function action_add_age_config()
 	end
 
 	if not age_section_id and age_secret ~= "" then
-		age_section_id = uci:add("openclash", "config_age_secret")
+		age_section_id = uci:add(OCI.pkg(), "config_age_secret")
 		if age_section_id then
-			uci:set("openclash", age_section_id, "name", name)
+			uci:set(OCI.pkg(), age_section_id, "name", name)
 		end
 	end
 
@@ -6611,8 +6659,8 @@ function action_add_age_config()
 			-- age-encrypted so it stays readable after the keys are gone.
 			if age_section_secret and age_section_secret ~= "" then
 				local config_paths = {
-					"/etc/openclash/config/" .. name .. ".yaml",
-					"/etc/openclash/" .. name .. ".yaml",
+					(OCI.etc() .. "/config/") .. name .. ".yaml",
+					(OCI.etc() .. "/") .. name .. ".yaml",
 				}
 				for _, config_path in ipairs(config_paths) do
 					if fs.access(config_path) then
@@ -6637,25 +6685,25 @@ function action_add_age_config()
 					end
 				end
 			end
-			uci:delete("openclash", age_section_id)
+			uci:delete(OCI.pkg(), age_section_id)
 		else
 			if age_secret and age_secret ~= "" then
-				uci:set("openclash", age_section_id, "secret", age_secret)
+				uci:set(OCI.pkg(), age_section_id, "secret", age_secret)
 			else
-				uci:delete("openclash", age_section_id, "secret")
+				uci:delete(OCI.pkg(), age_section_id, "secret")
 			end
 			if age_public and age_public ~= "" then
-				uci:set("openclash", age_section_id, "public", age_public)
+				uci:set(OCI.pkg(), age_section_id, "public", age_public)
 			else
-				uci:delete("openclash", age_section_id, "public")
+				uci:delete(OCI.pkg(), age_section_id, "public")
 			end
 			if age_algo and age_algo ~= "" then
-				uci:set("openclash", age_section_id, "algo", age_algo)
+				uci:set(OCI.pkg(), age_section_id, "algo", age_algo)
 			else
-				uci:delete("openclash", age_section_id, "algo")
+				uci:delete(OCI.pkg(), age_section_id, "algo")
 			end
 		end
-		uci:commit("openclash")
+		uci:commit(OCI.pkg())
 	end
 
 	HTTP.write_json({status = "success"})
@@ -6664,32 +6712,32 @@ end
 function oix_login_info_save()
 	local token = HTTP.formvalue("token")
 	if token and token ~= "" then
-		uci:set("openclash", "config", "oix_token", token)
+		uci:set(OCI.pkg(), "config", "oix_token", token)
 	else
 		local email = HTTP.formvalue("email")
 		local passwd = HTTP.formvalue("passwd")
-		if email then uci:set("openclash", "config", "oix_email", email) end
-		if passwd then uci:set("openclash", "config", "oix_passwd", passwd) end
+		if email then uci:set(OCI.pkg(), "config", "oix_email", email) end
+		if passwd then uci:set(OCI.pkg(), "config", "oix_passwd", passwd) end
 	end
 	local checkin = HTTP.formvalue("checkin")
-	if checkin then uci:set("openclash", "config", "oix_checkin", checkin) end
+	if checkin then uci:set(OCI.pkg(), "config", "oix_checkin", checkin) end
 	local interval = tonumber(HTTP.formvalue("interval"))
 	if interval then
 		if interval < 1 then interval = 1 end
 		if interval > 720 then interval = 720 end
-		uci:set("openclash", "config", "oix_checkin_interval", tostring(interval))
+		uci:set(OCI.pkg(), "config", "oix_checkin_interval", tostring(interval))
 	end
 	local multiple = tonumber(HTTP.formvalue("multiple"))
 	if multiple then
 		if multiple < 1 then multiple = 1 end
 		if multiple > 100 then multiple = 100 end
-		uci:set("openclash", "config", "oix_checkin_multiple", tostring(multiple))
+		uci:set(OCI.pkg(), "config", "oix_checkin_multiple", tostring(multiple))
 	end
 	local show_info_page = HTTP.formvalue("show_info_page")
-	if show_info_page then uci:set("openclash", "config", "oix_show_info_page", show_info_page) end
+	if show_info_page then uci:set(OCI.pkg(), "config", "oix_show_info_page", show_info_page) end
 	local default_params = HTTP.formvalue("default_params")
-	if default_params then uci:set("openclash", "config", "oix_default_params", default_params) end
-	uci:commit("openclash")
+	if default_params then uci:set(OCI.pkg(), "config", "oix_default_params", default_params) end
+	uci:commit(OCI.pkg())
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({status = "success"})
 end
@@ -6702,8 +6750,8 @@ function oix_params_sync()
 		return
 	end
 
-	uci:set("openclash", "config", "oix_params", params)
-	uci:commit("openclash")
+	uci:set(OCI.pkg(), "config", "oix_params", params)
+	uci:commit(OCI.pkg())
 
 	if is_running() then
 		local dase_val = dase() or ""
@@ -6728,7 +6776,7 @@ end
 
 function oix_params_get()
 	local result = {params = "", default_params = ""}
-	local home_dir = "/etc/openclash"
+	local home_dir = OCI.etc()
 	local params_file = home_dir .. "/.oix_params"
 	local default_params_file = home_dir .. "/.oix_default_params"
 
@@ -6758,9 +6806,9 @@ end
 
 function action_theme_get()
 	local result = {
-		mode = uci:get("openclash", "config", "theme_mode") or "",
-		name = uci:get("openclash", "config", "theme_name") or "",
-		custom = uci:get("openclash", "config", "theme_custom") or ""
+		mode = uci:get(OCI.pkg(), "config", "theme_mode") or "",
+		name = uci:get(OCI.pkg(), "config", "theme_name") or "",
+		custom = uci:get(OCI.pkg(), "config", "theme_custom") or ""
 	}
 	HTTP.prepare_content("application/json")
 	HTTP.write_json(result)
@@ -6776,7 +6824,7 @@ function action_theme_save()
 			HTTP.write_json({status = "error", msg = "invalid mode"})
 			return
 		end
-		uci:set("openclash", "config", "theme_mode", mode)
+		uci:set(OCI.pkg(), "config", "theme_mode", mode)
 	end
 	if name ~= "" then
 		local valid = {classic = true, cyan = true, indigo = true, graphite = true, amber = true, imperial = true, rose = true, smoky = true, custom = true}
@@ -6785,21 +6833,21 @@ function action_theme_save()
 			HTTP.write_json({status = "error", msg = "invalid theme"})
 			return
 		end
-		uci:set("openclash", "config", "theme_name", name)
+		uci:set(OCI.pkg(), "config", "theme_name", name)
 	end
 	if custom ~= nil then
 		custom = custom:lower()
 		if custom == "" then
-			uci:delete("openclash", "config", "theme_custom")
+			uci:delete(OCI.pkg(), "config", "theme_custom")
 		elseif custom:match("^#%x%x%x%x%x%x$") then
-			uci:set("openclash", "config", "theme_custom", custom)
+			uci:set(OCI.pkg(), "config", "theme_custom", custom)
 		else
 			HTTP.status(400, "Invalid color")
 			HTTP.write_json({status = "error", msg = "invalid color"})
 			return
 		end
 	end
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({status = "success"})
 end
@@ -6810,13 +6858,13 @@ local function fetch_oix_sub(token)
 	local sub_info = SYS.exec(get_sub)
 	if sub_info then sub_info = json.parse(sub_info) end
 	if sub_info and sub_info.ret == 200 then
-		uci:set("openclash", "config", "oix_token", token)
-		uci:commit("openclash")
+		uci:set(OCI.pkg(), "config", "oix_token", token)
+		uci:commit(OCI.pkg())
 		local sub_key = {"openclash"}
 		for _,v in ipairs(sub_key) do
 			while true do
 				local sub_match, sub_convert, sid = false, false, nil
-				uci:foreach("openclash", "config_subscribe",
+				uci:foreach(OCI.pkg(), "config_subscribe",
 				function(s)
 					if s.name == "oixCloud - smart" and s.address == sub_info[v] then
 						sub_match = true; return false
@@ -6826,25 +6874,25 @@ local function fetch_oix_sub(token)
 					end
 				end)
 				if sub_match then break end
-				if sub_convert then uci:set("openclash", sid, "address", sub_info[v])
+				if sub_convert then uci:set(OCI.pkg(), sid, "address", sub_info[v])
 				elseif sub_info[v] then
-					sid = uci:add("openclash", "config_subscribe")
-					uci:set("openclash", sid, "name", "oixCloud - smart")
-					uci:set("openclash", sid, "address", sub_info[v])
+					sid = uci:add(OCI.pkg(), "config_subscribe")
+					uci:set(OCI.pkg(), sid, "name", "oixCloud - smart")
+					uci:set(OCI.pkg(), sid, "address", sub_info[v])
 				end
-				uci:commit("openclash")
+				uci:commit(OCI.pkg())
 				break
 			end
 			if sub_info[v] then
 				write_padded('{"stage":"downloading_config","text":"' .. luci.i18n.translate("Downloading config...") .. '"}')
-				SYS.exec(string.format('curl -sL -m 10 --retry 2 --user-agent "clash" "%s" -o "/etc/openclash/config/oixCloud - smart.yaml" >/dev/null 2>&1', sub_info[v]))
+				SYS.exec(string.format(('curl -sL -m 10 --retry 2 --user-agent "clash" "%s" -o "' .. OCI.etc() .. '/config/oixCloud - smart.yaml" >/dev/null 2>&1'), sub_info[v]))
 				local core = coremetacv()
 				if core ~= "0" and not string.match(core, "oix") then
 					write_padded('{"stage":"downloading_core","text":"' .. luci.i18n.translate("Downloading core...") .. '"}')
 					SYS.exec("/usr/share/openclash/openclash_core.sh Oix")
 				else
 					write_padded('{"stage":"restarting","text":"' .. luci.i18n.translate("Restarting...") .. '"}')
-					SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
+					SYS.call((OCI.init() .. " restart >/dev/null 2>&1 &"))
 				end
 			end
 		end
@@ -6885,16 +6933,16 @@ function oix_login()
 				if fetch_oix_sub(token) then
 					write_padded('{"stage":"done","result":200}')
 				else
-					uci:delete("openclash", "config", "oix_token")
-					uci:commit("openclash")
+					uci:delete(OCI.pkg(), "config", "oix_token")
+					uci:commit(OCI.pkg())
 					fs.unlink("/tmp/oix_checkin")
 					fs.unlink("/tmp/oix_info")
 					result = luci.i18n.translate("login failed")
 					write_padded('{"stage":"error","result":' .. json.stringify(result) .. '}')
 				end
 			else
-				uci:delete("openclash", "config", "oix_token")
-				uci:commit("openclash")
+				uci:delete(OCI.pkg(), "config", "oix_token")
+				uci:commit(OCI.pkg())
 				fs.unlink("/tmp/oix_checkin")
 				fs.unlink("/tmp/oix_info")
 				if info and info.msg then
@@ -6905,8 +6953,8 @@ function oix_login()
 				write_padded('{"stage":"error","result":' .. json.stringify(result) .. '}')
 			end
 		else
-			uci:delete("openclash", "config", "oix_token")
-			uci:commit("openclash")
+			uci:delete(OCI.pkg(), "config", "oix_token")
+			uci:commit(OCI.pkg())
 			fs.unlink("/tmp/oix_checkin")
 			fs.unlink("/tmp/oix_info")
 			result = luci.i18n.translate("email or passwd is wrong")
@@ -6926,14 +6974,14 @@ function oix_logout(oldtoken)
 	end
 	if token then
 		if is_token_login then
-			uci:delete("openclash", "config", "oix_token")
-			uci:delete("openclash", "config", "oix_checkin")
-			uci:delete("openclash", "config", "oix_checkin_interval")
-			uci:delete("openclash", "config", "oix_checkin_multiple")
-			uci:delete("openclash", "config", "oix_params")
-			uci:delete("openclash", "config", "oix_default_params")
-			uci:delete("openclash", "config", "oix_show_info_page")
-			uci:commit("openclash")
+			uci:delete(OCI.pkg(), "config", "oix_token")
+			uci:delete(OCI.pkg(), "config", "oix_checkin")
+			uci:delete(OCI.pkg(), "config", "oix_checkin_interval")
+			uci:delete(OCI.pkg(), "config", "oix_checkin_multiple")
+			uci:delete(OCI.pkg(), "config", "oix_params")
+			uci:delete(OCI.pkg(), "config", "oix_default_params")
+			uci:delete(OCI.pkg(), "config", "oix_show_info_page")
+			uci:commit(OCI.pkg())
 			fs.unlink("/tmp/oix_checkin")
 			fs.unlink("/tmp/oix_info")
 			result = 200
@@ -6943,18 +6991,18 @@ function oix_logout(oldtoken)
 				info = json.parse(info)
 			end
 			if info and info.ret == 200 then
-				uci:delete("openclash", "config", "oix_token")
+				uci:delete(OCI.pkg(), "config", "oix_token")
 				if not oldtoken then
-					uci:delete("openclash", "config", "oix_email")
-					uci:delete("openclash", "config", "oix_passwd")
-					uci:delete("openclash", "config", "oix_checkin")
-					uci:delete("openclash", "config", "oix_checkin_interval")
-					uci:delete("openclash", "config", "oix_checkin_multiple")
-					uci:delete("openclash", "config", "oix_params")
-					uci:delete("openclash", "config", "oix_default_params")
-					uci:delete("openclash", "config", "oix_show_info_page")
+					uci:delete(OCI.pkg(), "config", "oix_email")
+					uci:delete(OCI.pkg(), "config", "oix_passwd")
+					uci:delete(OCI.pkg(), "config", "oix_checkin")
+					uci:delete(OCI.pkg(), "config", "oix_checkin_interval")
+					uci:delete(OCI.pkg(), "config", "oix_checkin_multiple")
+					uci:delete(OCI.pkg(), "config", "oix_params")
+					uci:delete(OCI.pkg(), "config", "oix_default_params")
+					uci:delete(OCI.pkg(), "config", "oix_show_info_page")
 				end
-				uci:commit("openclash")
+				uci:commit(OCI.pkg())
 				fs.unlink("/tmp/oix_checkin")
 				fs.unlink("/tmp/oix_info")
 				result = info.ret
@@ -7022,13 +7070,13 @@ function oix_checkin()
 		if info and info.ret == 200 then
 			fs.unlink("/tmp/oix_info")
 			fs.writefile(path, info)
-			SYS.exec(string.format("echo -e %s [Info] oixCloud Checkin Successful, Result:【%s】 >> /tmp/openclash.log", os.date("%Y-%m-%d %H:%M:%S"), info.data.checkin))
+			SYS.exec(string.format(("echo -e %s [Info] oixCloud Checkin Successful, Result:【%s】 >> " .. OCI.tmp() .. ".log"), os.date("%Y-%m-%d %H:%M:%S"), info.data.checkin))
 			result = info
 		else
 			if info and info.msg then
-				SYS.exec(string.format("echo -e %s [Info] oixCloud Checkin Failed, Result:【%s】 >> /tmp/openclash.log", os.date("%Y-%m-%d %H:%M:%S"), info.msg))
+				SYS.exec(string.format(("echo -e %s [Info] oixCloud Checkin Failed, Result:【%s】 >> " .. OCI.tmp() .. ".log"), os.date("%Y-%m-%d %H:%M:%S"), info.msg))
 			else
-				SYS.exec(string.format("echo -e %s [Info] oixCloud Checkin Failed! Please Check And Try Again... >> /tmp/openclash.log",os.date("%Y-%m-%d %H:%M:%S")))
+				SYS.exec(string.format(("echo -e %s [Info] oixCloud Checkin Failed! Please Check And Try Again... >> " .. OCI.tmp() .. ".log"),os.date("%Y-%m-%d %H:%M:%S")))
 			end
 			result = info
 		end
@@ -7037,4 +7085,106 @@ function oix_checkin()
 	end
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({result = result})
+end
+
+---------------------------------------------------------------------------------------
+-- Multi-instance (TXE-12019, docs/multi-instance.md)
+
+local function instance_running(n)
+	local svc = OCI.service(n)
+	local out = SYS.exec("ubus call service list '{\"name\":\"" .. svc .. "\"}' 2>/dev/null")
+	local ok, data = pcall(json.parse, out or "")
+	if not ok or type(data) ~= "table" or type(data[svc]) ~= "table" or type(data[svc].instances) ~= "table" then
+		return false
+	end
+	local inst = data[svc].instances.openclash
+	return type(inst) == "table" and inst.running == true
+end
+
+local function instance_info(n)
+	local p = OCI.pkg(n)
+	local function g(k)
+		return uci:get(p, "@overwrite[0]", k) or uci:get(p, "config", k)
+	end
+	local src = uci:get(p, "config", "instance_src_cidr")
+	if type(src) == "string" then src = { src } end
+	local cfg = g("config_path")
+	return {
+		id = n,
+		running = instance_running(n),
+		enable = g("enable") == "1",
+		src_cidr = src or {},
+		dns_port = g("dns_port"),
+		cn_port = g("cn_port"),
+		proxy_port = g("proxy_port"),
+		tproxy_port = g("tproxy_port"),
+		mixed_port = g("mixed_port"),
+		fakeip_range = g("fakeip_range"),
+		mode = g("en_mode"),
+		config = cfg and fs.basename(cfg) or "",
+		errors = OCI.check(n, { cursor = uci }),
+	}
+end
+
+local function instance_token_ok()
+	local ctx = DISP.context
+	local token = HTTP.formvalue("token")
+	return ctx and ctx.authsession and token and token == ctx.authtoken
+end
+
+function action_instances()
+	uci:unload(OCI.pkg(1))
+	local list = {}
+	for _, n in ipairs(OCI.list()) do
+		uci:unload(OCI.pkg(n))
+		list[#list + 1] = instance_info(n)
+	end
+	HTTP.prepare_content("application/json")
+	HTTP.write_json({ current = OCI.current(), next_free = OCI.next_free(), instances = list })
+end
+
+function action_instance_add()
+	if not instance_token_ok() then
+		HTTP.status(403, "Forbidden")
+		return
+	end
+	local out = SYS.exec("/usr/share/openclash/openclash_instance.sh add 2>&1")
+	local n = tonumber((out or ""):match("^(%d)%s*$"))
+	HTTP.prepare_content("application/json")
+	HTTP.write_json({ result = n and "success" or "error", id = n, message = n and "" or out })
+end
+
+function action_instance_remove()
+	if not instance_token_ok() then
+		HTTP.status(403, "Forbidden")
+		return
+	end
+	local n = tonumber(HTTP.formvalue("id"))
+	local out = ""
+	if n and n >= 2 and OCI.exists(n) then
+		out = SYS.exec("/usr/share/openclash/openclash_instance.sh remove " .. n .. " 2>&1")
+	end
+	local ok = n and not OCI.exists(n)
+	HTTP.prepare_content("application/json")
+	HTTP.write_json({ result = ok and "success" or "error", message = ok and "" or out })
+end
+
+-- Every action of this controller runs for the instance the browser selected: OCI.bind()
+-- exports it as OC_INSTANCE before the action starts any command. The uhttpd Lua state is
+-- shared by requests for different instances, so it is bound again on each call.
+do
+	local M = getfenv(1)
+	local names = {}
+	for k, v in pairs(M) do
+		if type(v) == "function" and k ~= "index" then
+			names[#names + 1] = k
+		end
+	end
+	for _, k in ipairs(names) do
+		local f = M[k]
+		M[k] = function(...)
+			OCI.bind()
+			return f(...)
+		end
+	end
 end

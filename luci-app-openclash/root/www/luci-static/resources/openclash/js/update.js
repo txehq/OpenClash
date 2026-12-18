@@ -1224,6 +1224,11 @@
     }
 
     function remove_all_core(btn) {
+        // the core is shared by every instance (TXE-12019): only instance 1 removes it
+        if (/(?:^|;\s*)oc_instance=[2-9](?:;|$)/.test(document.cookie)) {
+            showHint('<%:The core is shared by every instance, select instance 1 to remove it%>');
+            return false;
+        }
         ocConfirm({
             title: '<%:Remove all core files%>',
             body: '<%:Are you sure want to remove all core files?%>',

@@ -1,3 +1,4 @@
+local OCI = require "luci.openclash_instance"
 --[[
 LuCI - Filesystem tools
 
@@ -32,8 +33,8 @@ local nutil = require "nixio.util"
 -- The section types used to be written with a hyphen, convert the stored package once.
 do
 	local sys = require "luci.sys"
-	if sys.call("grep -q '^config proxy-groups\\|^config proxy-providers' /etc/config/openclash /tmp/.uci/openclash 2>/dev/null") == 0 then
-		sys.call("sed -i 's/^config proxy-groups/config proxy_groups/;s/^config proxy-providers/config proxy_providers/' /etc/config/openclash /tmp/.uci/openclash 2>/dev/null")
+	if sys.call(("grep -q '^config proxy-groups\\|^config proxy-providers' /etc/config/" .. OCI.pkg() .. " /tmp/.uci/" .. OCI.pkg() .. " 2>/dev/null")) == 0 then
+		sys.call(("sed -i 's/^config proxy-groups/config proxy_groups/;s/^config proxy-providers/config proxy_providers/' /etc/config/" .. OCI.pkg() .. " /tmp/.uci/" .. OCI.pkg() .. " 2>/dev/null"))
 	end
 end
 
@@ -319,7 +320,7 @@ function lanip(loopback)
 	if loopback then
 		return "127.0.0.1"
 	end
-	local lan_int_name = uci:get("openclash", "@overwrite[0]", "lan_interface_name") or uci:get("openclash", "config", "lan_interface_name") or "0"
+	local lan_int_name = uci:get(OCI.pkg(), "@overwrite[0]", "lan_interface_name") or uci:get(OCI.pkg(), "config", "lan_interface_name") or "0"
 	local lan_ip
 	if lan_int_name == "0" then
 		lan_ip = SYS.exec("uci -q get network.lan.ipaddr 2>/dev/null |awk -F '/' '{print $1}' 2>/dev/null |tr -d '\n'")
@@ -358,7 +359,7 @@ function get_resourse_mtime(path)
 		if found then
 			real_path = found
 		elseif uci_get_config("config", "small_flash_memory") == "1" then
-			local fallback_path = path:gsub("^/etc/openclash/", "/tmp/etc/openclash/")
+			local fallback_path = path:gsub(("^" .. OCI.etc() .. "/"), ("/tmp" .. OCI.etc() .. "/"))
 			local fallback_found = find_case_insensitive_path(fallback_path)
 			if fallback_found then
 				real_path = fallback_found
@@ -384,10 +385,10 @@ end
 function uci_get_config(section, key)
 	local val
 	if section == "config" then
-		val = uci:get("openclash", "@overwrite[0]", key)
+		val = uci:get(OCI.pkg(), "@overwrite[0]", key)
 	end
 	if val == nil then
-		val = uci:get("openclash", section, key)
+		val = uci:get(OCI.pkg(), section, key)
 	end
 	return val
 end
@@ -424,8 +425,8 @@ function restore_backup(archive)
 	local unsafe = SYS.call("grep -qE '(^|/)\\.\\./|^/' " .. listfile) == 0
 	local restored = false
 	if tarok and has_members and has_config and not unsafe then
-		if SYS.call("tar -C '/etc/openclash/' -xzf " .. quoted .. " >/dev/null 2>&1") == 0 then
-			restored = SYS.call("mv -f /etc/openclash/openclash /etc/config/openclash >/dev/null 2>&1") == 0
+		if SYS.call(("tar -C '" .. OCI.etc() .. "/' -xzf ") .. quoted .. " >/dev/null 2>&1") == 0 then
+			restored = SYS.call(("mv -f " .. OCI.etc() .. "/openclash /etc/config/" .. OCI.pkg() .. " >/dev/null 2>&1")) == 0
 		end
 	end
 	SYS.call("rm -f " .. listfile)
@@ -435,7 +436,7 @@ end
 function get_age_keys(file)
 	local name = filename(basename(file))
 	local pub, sec
-	uci:foreach("openclash", "config_age_secret", function(s)
+	uci:foreach(OCI.pkg(), "config_age_secret", function(s)
 		if s and s.name then
 			if s.name == name and (not s.hidden or (s.hidden ~= "true")) then
 				if not pub and s.public then pub = s.public end
@@ -458,7 +459,7 @@ function age_encrypt(public, content)
 	f:close()
 
 	local cmd = string.format(
-		"/etc/openclash/core/clash_meta age encrypt %s %s %s 2>/dev/null",
+		(OCI.etc() .. "/core/clash_meta age encrypt %s %s %s 2>/dev/null"),
 		public, tmp_in, tmp_out
 	)
 	os.execute(cmd)
@@ -487,7 +488,7 @@ function age_decrypt(secret, content)
 	f:close()
 
 	local cmd = string.format(
-		"/etc/openclash/core/clash_meta age decrypt %s %s %s 2>/dev/null",
+		(OCI.etc() .. "/core/clash_meta age decrypt %s %s %s 2>/dev/null"),
 		secret, tmp_in, tmp_out
 	)
 	os.execute(cmd)
@@ -550,83 +551,83 @@ function config_refs(old_file_name, new_file_name)
 		new_file_full = basename(new_file_name)
 	end
 
-	uci:foreach("openclash", "config_subscribe",
+	uci:foreach(OCI.pkg(), "config_subscribe",
 		function(s)
 			if s.name == old_name_no_ext then
 				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
+					uci:set(OCI.pkg(), s[".name"], "name", new_name_no_ext)
 				else
-					uci:delete("openclash", s[".name"])
+					uci:delete(OCI.pkg(), s[".name"])
 				end
 				return false
 			end
 		end
 	)
 
-	uci:foreach("openclash", "subscribe_info",
+	uci:foreach(OCI.pkg(), "subscribe_info",
 		function(s)
 			if s.name == old_name_no_ext then
 				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
+					uci:set(OCI.pkg(), s[".name"], "name", new_name_no_ext)
 				else
-					uci:delete("openclash", s[".name"])
+					uci:delete(OCI.pkg(), s[".name"])
 				end
 				return false
 			end
 		end
 	)
 
-	dynamic_uci:foreach("openclash", "proxy_groups",
+	dynamic_uci:foreach(OCI.pkg(), "proxy_groups",
 		function(s)
 			if s.config == old_file_full then
 				if is_rename and new_name_no_ext ~= new_file_name then
-					dynamic_uci:set("openclash", s[".name"], "config", new_file_full)
+					dynamic_uci:set(OCI.pkg(), s[".name"], "config", new_file_full)
 				else
-					dynamic_uci:delete("openclash", s[".name"])
+					dynamic_uci:delete(OCI.pkg(), s[".name"])
 				end
 			end
 		end
 	)
 
-	dynamic_uci:foreach("openclash", "proxy_providers",
+	dynamic_uci:foreach(OCI.pkg(), "proxy_providers",
 		function(s)
 			if s.config == old_file_full then
 				if is_rename and new_name_no_ext ~= new_file_name then
-					dynamic_uci:set("openclash", s[".name"], "config", new_file_full)
+					dynamic_uci:set(OCI.pkg(), s[".name"], "config", new_file_full)
 				else
-					dynamic_uci:delete("openclash", s[".name"])
+					dynamic_uci:delete(OCI.pkg(), s[".name"])
 				end
 			end
 		end
 	)
 
-	dynamic_uci:foreach("openclash", "proxies",
+	dynamic_uci:foreach(OCI.pkg(), "proxies",
 		function(s)
 			if s.config == old_file_full then
 				if is_rename and new_name_no_ext ~= new_file_name then
-					dynamic_uci:set("openclash", s[".name"], "config", new_file_full)
+					dynamic_uci:set(OCI.pkg(), s[".name"], "config", new_file_full)
 				else
-					dynamic_uci:delete("openclash", s[".name"])
+					dynamic_uci:delete(OCI.pkg(), s[".name"])
 				end
 			end
 		end
 	)
 
-	uci:foreach("openclash", "config_age_secret",
+	uci:foreach(OCI.pkg(), "config_age_secret",
 		function(s)
 			if s.name == old_name_no_ext then
 				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
+					uci:set(OCI.pkg(), s[".name"], "name", new_name_no_ext)
 				else
-					uci:delete("openclash", s[".name"])
+					uci:delete(OCI.pkg(), s[".name"])
 				end
 				return false
 			end
 		end
 	)
 
-	uci:commit("openclash")
-	dynamic_uci:commit("openclash")
+	uci:commit(OCI.pkg())
+	dynamic_uci:commit(OCI.pkg())
 end
 
 --- Returns the appropriate ps command string for the system's ps implementation.
@@ -669,7 +670,7 @@ function cdn_list()
 			end
 		end
 	end
-	local custom = uci:get("openclash", "config", "github_addr_custom")
+	local custom = uci:get(OCI.pkg(), "config", "github_addr_custom")
 	if type(custom) == "table" then
 		custom = table.concat(custom, " ")
 	end
@@ -713,11 +714,11 @@ function read_pkg_field(pkg, field)
 end
 
 --- Path of the shared version cache (also used by openclash_version.lua)
-local VERSION_CACHE_FILE = "/tmp/openclash_version_history.json"
+local function VERSION_CACHE_FILE() return OCI.tmp() .. "_version_history.json" end
 
 --- Read the shared version cache, or nil when missing/invalid
 function read_version_cache()
-	local raw = fs.readfile(VERSION_CACHE_FILE)
+	local raw = fs.readfile(VERSION_CACHE_FILE())
 	if not raw or raw == "" then return nil end
 	local ok, parsed = pcall(json.parse, raw)
 	if ok and parsed and type(parsed) == "table" then
@@ -730,9 +731,9 @@ end
 function update_version_cache(updater)
 	local parsed = read_version_cache() or {}
 	updater(parsed)
-	local tmp = VERSION_CACHE_FILE .. ".tmp"
+	local tmp = VERSION_CACHE_FILE() .. ".tmp"
 	fs.writefile(tmp, json.stringify(parsed))
-	os.rename(tmp, VERSION_CACHE_FILE)
+	os.rename(tmp, VERSION_CACHE_FILE())
 end
 
 --- Read a keyed value from the shared version cache, computing it on miss

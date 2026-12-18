@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local m, s, o
 local openclash = "openclash"
@@ -358,8 +360,8 @@ o.write = function()
 		local can_delete = true
 		if old_secret ~= "" and d.name and d.name ~= "" then
 			local config_paths = {
-				"/etc/openclash/config/" .. d.name .. ".yaml",
-				"/etc/openclash/" .. d.name .. ".yaml",
+				(OCI.etc() .. "/config/") .. d.name .. ".yaml",
+				(OCI.etc() .. "/") .. d.name .. ".yaml",
 			}
 			for _, config_path in ipairs(config_paths) do
 				if fs.access(config_path) then
