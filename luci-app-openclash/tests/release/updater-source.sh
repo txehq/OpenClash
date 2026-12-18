@@ -76,6 +76,14 @@ fresh; bash /usr/share/openclash/openclash_update.sh plugin_update "" "${REL}dow
 check_urls "u07 updater, version picked from the history list"
 grep -q "${REL}download/v${VER}/SHA256SUMS" "$STUB_LOG" && pass "u07b sums of the picked release" || fail "u07b sums of the picked release not fetched"
 
+# 8: an address of this fork's releases that has no v<tag>/<file> form (latest/download) is refused
+fresh; bash /usr/share/openclash/openclash_update.sh plugin_update "" "${REL}latest/download/${IPK}" >/dev/null 2>&1
+if grep -q 'No SHA256SUMS to check' /tmp/openclash.log 2>/dev/null && ! grep -q 'Download successful' /tmp/openclash.log; then
+	pass "u08 a release address without a tag is refused, not installed unchecked"
+else
+	fail "u08 a release address without a tag was not refused"
+fi
+
 opkg status luci-app-openclash 2>/dev/null | grep '^Version'
 rm -rf "$S" /tmp/openclash*_version_history.json /tmp/openclash.ipk
 echo "DONE fails=$fails"

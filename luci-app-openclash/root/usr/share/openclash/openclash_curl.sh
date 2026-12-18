@@ -252,10 +252,18 @@ resolve_checksum_from_url() {
             # both); a release without an entry is refused
             path="${base#*github.com/${PLUGIN_RELEASE_REPO}/releases/download/}"
             local tag="${path%%/*}"
+            CHECKSUM_REQUIRED=1
+            CHECKSUM_FILENAME="$name"
             [ "$path" = "$tag/$name" ] || return 1
             echo "$tag" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || return 1
             CHECKSUM_URL="https://github.com/${PLUGIN_RELEASE_REPO}/releases/download/${tag}/SHA256SUMS"
+            ;;
+        *"github.com/${PLUGIN_RELEASE_REPO}/releases/"*)
+            # any other address of this fork's releases (latest/download, a proxy prefix
+            # without its trailing slash): no sums to check it against, so it is refused
             CHECKSUM_REQUIRED=1
+            CHECKSUM_FILENAME="$name"
+            return 1
             ;;
         *"jsdelivr.net/gh/vernesong/OpenClash@"*)
             path="${base#*OpenClash@}"
@@ -285,6 +293,10 @@ verify_sha256_checksum() {
     local checksum_url="$3"
     local ua="${4:-$DEFAULT_UA}"
 
+    if [ "$CHECKSUM_REQUIRED" = "1" ] && { [ -z "$checksum_url" ] || [ ! -s "$file" ]; }; then
+        LOG_ERROR "No SHA256SUMS to check【$expected_name】against (not a v<tag>/<file> release address), refusing the download"
+        return 1
+    fi
     [ -z "$file" ] || [ -z "$checksum_url" ] && return 0
     [ -s "$file" ] || return 0
 
