@@ -82,18 +82,35 @@ oc_claimed() {
 
 # elements of a live set, one per line, sorted; /32 and /128 written as plain addresses
 oc_set_elems() {
-   oc_rnft list set inet fw4 "$1" 2>/dev/null | awk '
+   oc_rnft list set inet "${2:-fw4}" "$1" 2>/dev/null | awk '
       /elements = \{/ { on = 1; sub(/.*elements = \{/, "") }
       on { line = $0; sub(/\}.*/, "", line); n = split(line, a, /[ ,\t]+/)
            for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
            if ($0 ~ /\}/) on = 0 }' | sort
 }
 
-# the live set covers exactly the given CIDRs
+# IPv6 CIDRs as nft lists them in an auto-merge set (lower case, compressed, merged): put
+# into a set of a scratch table, listed, the table deleted
+oc_canon6() {
+   local t="oc_ranges_canon_$$" f="/tmp/openclash_ranges_canon.$$" list
+   list=$(echo "$@" | tr ' ' '\n' | awk 'NF { printf "%s%s", (n++ ? ", " : ""), $0 }')
+   [ -n "$list" ] || return 0
+   printf 'add table inet %s\nadd set inet %s s { type ipv6_addr; flags interval; auto-merge; }\nadd element inet %s s { %s }\n' \
+      "$t" "$t" "$t" "$list" > "$f"
+   oc_rnft -f "$f" 2>/dev/null && oc_set_elems s "$t"
+   oc_rnft delete table inet "$t" 2>/dev/null
+   rm -f "$f"
+}
+
+# the live set covers exactly the given CIDRs: IPv4 compared as address intervals, IPv6 in
+# the form nft gives it
 oc_same() { # <set> <cidr...>
    local set="$1"
    shift
-   [ "$(echo "$@" | tr ' ' '\n' | oc_norm | oc_join)" = "$(oc_set_elems "$set" | oc_norm | oc_join)" ]
+   case "$set" in
+      *6) [ "$(oc_canon6 "$@" | oc_join)" = "$(oc_set_elems "$set" | oc_join)" ] ;;
+      *) [ "$(echo "$@" | tr ' ' '\n' | oc_norm | oc_join)" = "$(oc_set_elems "$set" | oc_norm | oc_join)" ] ;;
+   esac
 }
 oc_raw() { oc_set_elems "$1" | oc_join; }
 
