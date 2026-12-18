@@ -161,7 +161,8 @@ restore_instances() {
    for n in 2 3 4 5 6 7 8 9; do
       [ -f "$BACKUP/$n/uci" ] || continue
       [ -f "/etc/config/openclash_$n" ] || cp -f "$BACKUP/$n/uci" "/etc/config/openclash_$n"
-      if [ -d "$BACKUP/$n/home" ]; then
+      # a hot install deleted nothing: the running instance keeps its home as it is now
+      if [ -d "$BACKUP/$n/home" ] && [ "$OC_HOT_INSTALL" != "1" ]; then
          mkdir -p "/etc/openclash_$n"
          cp -a "$BACKUP/$n/home/." "/etc/openclash_$n/"
       fi

@@ -51,11 +51,24 @@ for n in 1 2 3 4 5 6 7 8 9; do
    [ -n "$pids" ] && running="$running $n:$(echo $pids | tr ' ' ',')"
 done
 
+# the files the running cores hold open (cache.db, the fake-ip and selection store): the
+# install must not rewrite them, so inode and mtime stay
+stamps() {
+   local n home
+   for n in 1 2 3 4 5 6 7 8 9; do
+      [ "$n" = 1 ] && home=/etc/openclash || home="/etc/openclash_$n"
+      # busybox has no stat applet: inode from ls -i, mtime from date -r
+      [ -f "$home/cache.db" ] && echo " $home/cache.db:$(ls -id "$home/cache.db" | awk '{ print $1 }')/$(date -r "$home/cache.db" +%s)"
+   done | tr -d '\n'
+}
+
 if [ -z "$running" ]; then
    echo "hot install: no core running, plain install"
    exec opkg install --force-reinstall "$IPK"
 fi
 echo "hot install: running cores (instance:pid):$running"
+stamps_before=$(stamps)
+echo "hot install: open files (path:inode/mtime):$stamps_before"
 
 rm -rf "$SAVE"
 mkdir -p "$SAVE"
@@ -108,7 +121,11 @@ for n in 1 2 3 4 5 6 7 8 9; do
    [ -n "$pids" ] && after="$after $n:$(echo $pids | tr ' ' ',')"
 done
 echo "hot install: running cores after (instance:pid):$after"
+stamps_after=$(stamps)
+echo "hot install: open files after (path:inode/mtime):$stamps_after"
 [ "$rc" -eq 0 ] || die "opkg failed ($rc), see $SAVE/opkg.log; the original maintainer scripts are in $SAVE"
 [ "$running" = "$after" ] || die "the running cores changed:$running ->$after"
-echo "hot install: done, every core kept its pid"
+# a core writing its cache.db during the install also changes the mtime: check it again then
+[ "$stamps_before" = "$stamps_after" ] || die "files the cores hold open changed:$stamps_before ->$stamps_after"
+echo "hot install: done, every core kept its pid and its open files"
 exit 0

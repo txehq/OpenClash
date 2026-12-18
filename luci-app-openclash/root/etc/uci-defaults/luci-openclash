@@ -190,7 +190,17 @@ if [ -f "/tmp/openclash.bak" ]; then
 		fi
 	fi
 	mv -f "/tmp/openclash.bak" "/etc/config/openclash" >/dev/null 2>&1
-	cp -rf "/tmp/openclash/." "/etc/openclash/" >/dev/null 2>&1
+	if [ "$OC_HOT_INSTALL" = "1" ]; then
+		#hot install (TXE-12019): nothing was deleted and the cores keep running on their files
+		#(cache.db and the rest), so only the files opkg wrote anew, the package's own, get the
+		#user's copy back, each by rename so that no open file is rewritten
+		awk '{ print $1 }' /usr/lib/opkg/info/luci-app-openclash.list 2>/dev/null | sed -n 's#^/etc/openclash/##p' | while read -r f; do
+			[ -f "/tmp/openclash/$f" ] && [ -f "/etc/openclash/$f" ] || continue
+			cp -pf "/tmp/openclash/$f" "/etc/openclash/$f.oc_hot" && mv -f "/etc/openclash/$f.oc_hot" "/etc/openclash/$f"
+		done
+	else
+		cp -rf "/tmp/openclash/." "/etc/openclash/" >/dev/null 2>&1
+	fi
 	#ui
 	if [ -d "/tmp/openclash_ui/" ]; then
 		if [ -d "/tmp/openclash_ui/metacubexd/" ] || [ -d "/tmp/openclash_ui/zashboard/" ] || [ -d "/tmp/openclash_ui/yacd/" ] || [ -d "/tmp/openclash_ui/dashboard/" ]; then
