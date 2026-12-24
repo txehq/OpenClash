@@ -2,6 +2,7 @@
 # dashboards, GeoSite.dat, Country.mmdb and China route lists, same frontend bundling), and
 # publish it as a GitHub Release of this repository (TXE-12064, docs/releases.md).
 #   pull_request        build the ipk and the apk, upload them as workflow artifacts
+#   workflow_dispatch   the same, on any branch (the upstream sync's PR branch, TXE-12070)
 #   tag v<ver>_p<n>     a release: the tag must be v$(PKG_VERSION); publish ipk, apk, SHA256SUMS, version
 #   tag v0.0.0-<name>   a test pre-release of the same files, never "latest"; delete it after the test
 # The Compile steps are upstream's, copied unchanged except where marked "txe:".
@@ -9,6 +10,9 @@ name: TXE Package
 
 on:
   pull_request:
+  # txe: the upstream sync (TXE-12070) starts this on its branch: a branch it pushes with
+  # GITHUB_TOKEN starts no pull_request run. A branch build never releases.
+  workflow_dispatch:
   push:
     tags:
       - 'v*'

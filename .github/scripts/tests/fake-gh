@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# A stand-in for gh in test-upstream-sync.sh: keeps one PR and one issue as files in
+# $FAKE_GH, logs every call to $FAKE_GH/calls. FAKE_GH_FAIL names a call that fails:
+#   pr-list, pr-create-not-permitted, workflow-run
+set -euo pipefail
+S=${FAKE_GH:?}
+echo "$*" >>"$S/calls"
+# every call names the fork: gh in a fork defaults to upstream
+[[ " $* " == *" -R txehq/OpenClash "* ]] || { echo "fake-gh: call without -R txehq/OpenClash: $*" >&2; exit 9; }
+cmd="$1 $2"
+shift 2
+title="" body="" num=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case ${args[i]} in
+    --title) title=${args[i + 1]} ;;
+    --body-file) body=${args[i + 1]} ;;
+    -R) [ "${args[i + 1]}" = "txehq/OpenClash" ] || { echo "fake-gh: -R ${args[i + 1]}" >&2; exit 9; } ;;
+  esac
+done
+case ${args[0]:-} in [0-9]*) num=${args[0]} ;; esac
+case $cmd in
+  "pr list")
+    [ "${FAKE_GH_FAIL:-}" = pr-list ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+    if [ -f "$S/pr.state" ] && [ "$(cat "$S/pr.state")" = open ]; then cat "$S/pr.number"; fi ;;
+  "pr create")
+    if [ "${FAKE_GH_FAIL:-}" = pr-create-not-permitted ]; then
+      echo "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)" >&2
+      exit 1
+    fi
+    n=$(( $(cat "$S/pr.created" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$S/pr.created"
+    echo "$n" >"$S/pr.number"; echo open >"$S/pr.state"
+    printf '%s\n' "$title" >"$S/pr.title"; cp "$body" "$S/pr.body"
+    echo "https://github.com/txehq/OpenClash/pull/$n" ;;
+  "pr edit")
+    [ "$num" = "$(cat "$S/pr.number")" ] || { echo "no PR $num" >&2; exit 1; }
+    printf '%s\n' "$title" >"$S/pr.title"; cp "$body" "$S/pr.body"
+    echo $(( $(cat "$S/pr.edited" 2>/dev/null || echo 0) + 1 )) >"$S/pr.edited" ;;
+  "issue list")
+    if [ -f "$S/issue.state" ] && [ "$(cat "$S/issue.state")" = open ]; then echo 7; fi ;;
+  "issue create")
+    echo 7 >"$S/issue.number"; echo open >"$S/issue.state"
+    printf '%s\n' "$title" >"$S/issue.title"; cp "$body" "$S/issue.body"
+    echo "https://github.com/txehq/OpenClash/issues/7" ;;
+  "issue edit")
+    printf '%s\n' "$title" >"$S/issue.title"; cp "$body" "$S/issue.body" ;;
+  "issue close")
+    echo closed >"$S/issue.state" ;;
+  "workflow run")
+    [ "${FAKE_GH_FAIL:-}" = workflow-run ] && { echo "HTTP 403" >&2; exit 1; }
+    echo "${args[0]} $*" >>"$S/dispatches" ;;
+  *) echo "fake-gh: unexpected call: $cmd $*" >&2; exit 9 ;;
+esac
