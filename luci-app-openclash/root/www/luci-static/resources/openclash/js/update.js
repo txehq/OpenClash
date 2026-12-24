@@ -27,6 +27,8 @@
     var fetchedBranch = null;
     var isOix = false;
     var pkgType = 'opkg';
+    var pluginReleaseRepo = 'txehq/OpenClash';
+    var pluginReleaseTag = '';
     var forceRefresh = false;
     var infoCache = {};
     var currentProxyAddr = '';
@@ -110,13 +112,20 @@
         }
 
         if (type === 'plugin') {
+            // the plugin is a file of one of this fork's GitHub releases (TXE-12064): the tag of a
+            // history entry (its "sha"), the test tag the router is pointed at, or v<version>;
+            // jsDelivr does not serve release files, so its modes download directly
             var verNoV = version.replace(/^v/, '');
             if (pkgType === 'apk') {
                 filename = 'luci-app-openclash-' + verNoV + '.apk';
             } else {
                 filename = 'luci-app-openclash_' + verNoV + '_all.ipk';
             }
-            pathPrefix = 'package/' + branch;
+            var tag = sha || pluginReleaseTag || ('v' + verNoV);
+            var releaseURL = 'https://github.com/' + pluginReleaseRepo + '/releases/download/' + tag + '/' + filename;
+            var ptype = classifyAddr(addr);
+            if (ptype === 'proxy') return addr + releaseURL;
+            return releaseURL;
         } else {
             filename = 'clash-' + arch + '.tar.gz';
             var coreSubPath = (smart_enable.value === '1') ? 'smart' : 'meta';
@@ -380,6 +389,8 @@
                 if (st.smart_enable) smart_enable.value = st.smart_enable; else smart_enable.value = '0';
                 isOix = !!(st.oix_core);
                 pkgType = st.pkg_type || 'opkg';
+                if (st.plugin_release_repo) pluginReleaseRepo = st.plugin_release_repo;
+                pluginReleaseTag = st.plugin_release_tag || '';
                 document.getElementById('installed-plugin').textContent = (st.opcv && st.opcv != '0') ? st.opcv : '--';
                 document.getElementById('installed-core').textContent = (st.coremetacv && st.coremetacv != '0') ? st.coremetacv : '--';
                 var cpuArchEl = document.getElementById('CPU_ARCH_VALUE');

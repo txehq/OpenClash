@@ -218,6 +218,9 @@ EOF
 }
 
 CHECKSUM_RAW_PREFIX="https://raw.githubusercontent.com/vernesong/OpenClash"
+# this fork's own package releases (TXE-12064); res/plugin_release_repo is the one place that names the repository
+PLUGIN_RELEASE_REPO=$(sed -n '1s/[[:space:]]//gp' /usr/share/openclash/res/plugin_release_repo 2>/dev/null)
+[ -n "$PLUGIN_RELEASE_REPO" ] || PLUGIN_RELEASE_REPO="txehq/OpenClash"
 CHECKSUM_OIX_URL="https://github.com/vernesong/mihomo-oix/releases/download/Pre-Alpha/checksums.txt"
 
 resolve_checksum_from_url() {
@@ -226,6 +229,7 @@ resolve_checksum_from_url() {
 
     CHECKSUM_URL=""
     CHECKSUM_FILENAME=""
+    CHECKSUM_REQUIRED=0
 
     [ -z "$url" ] && return 1
 
@@ -242,6 +246,25 @@ resolve_checksum_from_url() {
     esac
 
     case "$base" in
+        "https://github.com/${PLUGIN_RELEASE_REPO}/releases/download/"*|*"/https://github.com/${PLUGIN_RELEASE_REPO}/releases/download/"*)
+            # this fork's package: the release's own SHA256SUMS, always fetched directly from
+            # github.com (never through the proxy that served the package, which could serve
+            # both); a release without an entry is refused
+            path="${base#*github.com/${PLUGIN_RELEASE_REPO}/releases/download/}"
+            local tag="${path%%/*}"
+            CHECKSUM_REQUIRED=1
+            CHECKSUM_FILENAME="$name"
+            [ "$path" = "$tag/$name" ] || return 1
+            echo "$tag" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || return 1
+            CHECKSUM_URL="https://github.com/${PLUGIN_RELEASE_REPO}/releases/download/${tag}/SHA256SUMS"
+            ;;
+        *"github.com/${PLUGIN_RELEASE_REPO}/releases/"*)
+            # any other address of this fork's releases (latest/download, a proxy prefix
+            # without its trailing slash): no sums to check it against, so it is refused
+            CHECKSUM_REQUIRED=1
+            CHECKSUM_FILENAME="$name"
+            return 1
+            ;;
         *"jsdelivr.net/gh/vernesong/OpenClash@"*)
             path="${base#*OpenClash@}"
             [ "${path%/*}" = "$path" ] && return 1
@@ -270,6 +293,10 @@ verify_sha256_checksum() {
     local checksum_url="$3"
     local ua="${4:-$DEFAULT_UA}"
 
+    if [ "$CHECKSUM_REQUIRED" = "1" ] && { [ -z "$checksum_url" ] || [ ! -s "$file" ]; }; then
+        LOG_ERROR "No SHA256SUMS to check【$expected_name】against (not a v<tag>/<file> release address), refusing the download"
+        return 1
+    fi
     [ -z "$file" ] || [ -z "$checksum_url" ] && return 0
     [ -s "$file" ] || return 0
 
@@ -277,6 +304,10 @@ verify_sha256_checksum() {
     expected_hash=$(curl -sL -m 15 --connect-timeout 5 -H "User-Agent: $ua" "$checksum_url" 2>/dev/null \
         | awk -v n="$expected_name" '$2 ~ n {print $1; exit} $0 ~ n {print $1; exit}')
 
+    if [ -z "$expected_hash" ] && [ "$CHECKSUM_REQUIRED" = "1" ]; then
+        LOG_ERROR "No SHA256SUMS entry for【$expected_name】at【$checksum_url】, refusing the download"
+        return 1
+    fi
     if [ -z "$expected_hash" ]; then
         LOG_WARN "Checksum file unavailable or entry not found, skip verification for【$expected_name】"
         return 0

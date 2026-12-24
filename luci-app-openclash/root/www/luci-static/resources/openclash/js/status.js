@@ -4061,8 +4061,10 @@ var ocLang = window.ocLang || '';
 
         function compareVersions(v1, v2) {
             if (!v1 || !v2) return 0;
-            var ver1 = v1.replace(/^v/, '').split('.');
-            var ver2 = v2.replace(/^v/, '').split('.');
+            // this fork's versions are <upstream version>_p<n> (TXE-12064): the _p number counts
+            // as one more part, so 0.48.002 < 0.48.002_p1 < 0.48.002_p10 < 0.48.003
+            var ver1 = v1.replace(/^v/, '').replace(/_p(\d+)$/, '.$1').split('.');
+            var ver2 = v2.replace(/^v/, '').replace(/_p(\d+)$/, '.$1').split('.');
 
             var maxLen = Math.max(ver1.length, ver2.length);
             while (ver1.length < maxLen) ver1.push('0');

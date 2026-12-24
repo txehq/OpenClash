@@ -456,6 +456,44 @@ local function parse_commit_feed(raw, max_count)
 	return commits
 end
 
+-- the plugin comes from this fork's GitHub releases (TXE-12064): each release carries the
+-- package files, SHA256SUMS and a "version" file in upstream's format (first line v<version>)
+local function fetch_plugin_latest(mod)
+	local tag = fs.plugin_release_tag()
+	local raw = try_fetch(fs.github_fetch_urls(mod, fs.plugin_release_url(tag, "version")), is_version_response)
+	if not raw or raw == "" then return "" end
+	return trim(raw:match("^[^\n\r]*") or "")
+end
+
+local function plugin_release_feed_url()
+	return "https://github.com/" .. fs.plugin_release_repo() .. "/releases.atom"
+end
+
+-- this fork's release tags: v<upstream version>_p<n> (docs/releases.md); a test tag such as
+-- v0.0.0-test is not one, so it never shows up as a version to install
+local function release_tag_version(tag)
+	return tag and tag:match("^v(%d+%.%d+%.%d+_p%d+)$")
+end
+
+local function parse_release_feed(raw, max_count)
+	local list = {}
+	if not raw or raw == "" then return list end
+	for entry in raw:gmatch("<entry>(.-)</entry>") do
+		local tag = entry:match('href="[^"]*/releases/tag/([^"/]+)"')
+		local ver = release_tag_version(tag)
+		if ver then
+			list[#list + 1] = {
+				version = "v" .. ver,
+				date = entry:match("<updated>(.-)</updated>") or "",
+				sha = tag,
+				message = html_unescape(trim(entry:match("<title>(.-)</title>") or ""))
+			}
+			if #list >= max_count then break end
+		end
+	end
+	return list
+end
+
 function M.fetch_version_history(branch, force, cdn, latest_only)
 	local result = { plugin = {}, core_meta = {}, core_smart = {}, latest = nil, error = nil, oix_ver = "" }
 	M.update_cdn_list()
@@ -492,10 +530,7 @@ function M.fetch_version_history(branch, force, cdn, latest_only)
 		local core_meta_latest = ""
 		local core_smart_latest = ""
 
-		local plugin_raw = try_fetch(build_fetch_urls(github_address_mod, "package/" .. branch .. "/version"))
-		if plugin_raw and plugin_raw ~= "" then
-			plugin_latest = trim(plugin_raw:match("^[^\n\r]*") or "")
-		end
+		plugin_latest = fetch_plugin_latest(github_address_mod)
 
 		if not cur_oix then
 			local core_raw = try_fetch(build_fetch_urls(github_address_mod, "core/" .. branch .. "/core_version"))
@@ -536,32 +571,12 @@ function M.fetch_version_history(branch, force, cdn, latest_only)
 		return result
 	end
 
-	local plugin_feed = fetch_commit_feed(github_address_mod, "package/" .. branch .. "/version")
-	local plugin_commits = parse_commit_feed(plugin_feed, 5)
-	if #plugin_commits > 0 then
-		local file_jobs = {}
-		for _, c in ipairs(plugin_commits) do
-			local job = fork_file_fetch(c.sha, branch .. "/version", github_address_mod)
-			if job then file_jobs[#file_jobs + 1] = job end
-		end
-
-		local file_results = collect_fork_results(file_jobs, 2)
-
-		for _, c in ipairs(plugin_commits) do
-			local raw = file_results[c.sha]
-			local ver
-			if raw and raw ~= "" then
-				ver = trim(raw:match("^[^\n\r]*") or "")
-				if not M.is_valid_version(ver) then ver = nil end
-			end
-			result.plugin[#result.plugin + 1] = {
-				version = ver,
-				date = c.date,
-				sha = c.sha,
-				message = c.message
-			}
-		end
-	end
+	-- the plugin's versions are this fork's GitHub releases (TXE-12064), for every branch
+	local plugin_feed = try_fetch(fs.github_fetch_urls(github_address_mod, plugin_release_feed_url()), function(buf)
+		return buf:match("<feed") ~= nil
+	end)
+	result.plugin = parse_release_feed(plugin_feed, 5)
+	local plugin_latest = fetch_plugin_latest(github_address_mod)
 
 	if not skip_core then
 		local core_feed = fetch_commit_feed(github_address_mod, "core/" .. branch .. "/core_version")
@@ -599,7 +614,7 @@ function M.fetch_version_history(branch, force, cdn, latest_only)
 	end
 
 	result.latest = {
-		plugin = (result.plugin[1] and result.plugin[1].version) or "",
+		plugin = plugin_latest,
 		core_meta = (result.core_meta[1] and result.core_meta[1].version) or "",
 		core_smart = (result.core_smart[1] and result.core_smart[1].version) or ""
 	}
@@ -612,7 +627,7 @@ function M.fetch_version_history(branch, force, cdn, latest_only)
 	end
 
 	local cache_ttl = 300
-	if #result.plugin == 0 then
+	if #result.plugin == 0 and plugin_latest == "" then
 		if not plugin_feed or plugin_feed == "" then
 			result.error = "network_error"
 			cache_ttl = 5

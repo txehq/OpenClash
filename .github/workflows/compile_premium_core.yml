@@ -9,6 +9,8 @@ on:
 jobs:
   Get-Commit-id:
     runs-on: ubuntu-latest
+    # txe fork: upstream's own automation (TXE-12064); it pushes to branches this fork does not have
+    if: github.repository == 'vernesong/OpenClash'
     outputs:
       current_id: ${{ steps.current_id.outputs.current_id }}
       upstream_id:  ${{ steps.upstream_id.outputs.upstream_id }}
