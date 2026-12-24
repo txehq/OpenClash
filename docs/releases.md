@@ -131,3 +131,8 @@ sh luci-app-openclash/tests/release/updater-source.sh     # curl is replaced by 
 only this repository's release files, directly, through a proxy and in jsDelivr mode, and
 that a download not matching `SHA256SUMS` is refused. On upstream's code every check of
 where it fetches from fails (it fetches `raw.githubusercontent.com/vernesong/OpenClash/package/...`).
+
+`luci-app-openclash/tests/vm/run.sh <package>` runs both on a fresh test VM, first on stock
+0.48.002 (`updater-source.sh` must fail there) and again after a hot install of the package, and
+`version-scheme.sh` in `alpine:edge` for apk-tools 3, next to the multi-instance tests
+(`luci-app-openclash/tests/vm/README.md`).

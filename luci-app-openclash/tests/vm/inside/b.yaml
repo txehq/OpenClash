@@ -1,0 +1,12 @@
+# test config for instance 2 (exit-B); no credentials
+proxies:
+  - name: exit-B
+    type: socks5
+    server: 10.0.2.2
+    port: 10802
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [exit-B]
+rules:
+  - MATCH,PROXY
