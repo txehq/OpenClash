@@ -303,6 +303,17 @@ sysupgrade keeps them through
 `/lib/upgrade/keep.d/luci-app-openclash_N`. Removing the package removes every
 instance.
 
+## Tests
+
+The checks run on the OpenWrt 24.10.3 test VM, never on a production router:
+`luci-app-openclash/tests/multi-instance/run.sh` (one check per review finding of PR #1),
+`run-catchall.sh` (a catch-all instance 1 next to instance 2) and `host/rollout.sh` (hot install
+over a running stock build with a TCP and a UDP flow through instance 1, then instance 2 added,
+widened, applied through LuCI and removed, and a full fw4 reload). `luci-app-openclash/tests/vm`
+builds the VM, its client networks and test exits from pinned downloads, and
+`tests/vm/run.sh <package>` runs all of them, with the release tests, on one package
+(`tests/vm/README.md`).
+
 ## Known limitations
 
 - Instances 2..9 need firewall4 (nftables) and the redirect/TPROXY modes; TUN

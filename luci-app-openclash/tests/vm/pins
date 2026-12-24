@@ -1,0 +1,58 @@
+# Every download of the test VM, checked by sha256 (TXE-12963). Format: <sha256> <file> <url>
+# OpenWrt 24.10.3 x86/64 image (downloads.openwrt.org sha256sums)
+cc621a8a8a2b780d3c8f47ce3ecb2ba59e4a0cff1ebeb8d096d7c7e0202799c7 openwrt-24.10.3-x86-64-generic-ext4-combined.img.gz https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/openwrt-24.10.3-x86-64-generic-ext4-combined.img.gz
+# stock OpenClash 0.48.002 (upstream release, its GitHub asset digest)
+f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e luci-app-openclash_0.48.002_all.ipk https://github.com/vernesong/OpenClash/releases/download/v0.48.002/luci-app-openclash_0.48.002_all.ipk
+# the core (mihomo v1.19.35, its GitHub asset digest)
+798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f mihomo-linux-amd64-compatible-v1.19.35.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-compatible-v1.19.35.gz
+# OpenWrt packages OpenClash needs (bash dnsmasq-full curl ca-bundle ip-full ruby ruby-yaml kmod-tun
+# kmod-inet-diag unzip kmod-nft-tproxy luci-compat luci luci-base tcpdump and their dependencies,
+# 46 not in the image), with the SHA256sum of the 24.10.3 feed indexes on 2026-12-24. The
+# packages feeds of a release are rebuilt in place, so a file can disappear: up.sh then fails
+# on it, and "up.sh --pkgs" prints these lines anew.
+88a7a9992fbdd5987f0c348043a9e719fde316d4ac0ce125296a0f2efbb94b2a bash_5.2.37-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/bash_5.2.37-r1_x86_64.ipk
+9611fd087e63d4d64bbdd128e5e6a27837c58f9436330d3c16bacc558fcf0707 curl_8.23.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/curl_8.23.0-r1_x86_64.ipk
+08c00e4326a565feba7be5fa6e7ed612f14485d96fd5a52c2a07cdcfbf7e3364 dnsmasq-full_2.93-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/dnsmasq-full_2.93-r1_x86_64.ipk
+b07c45215a6e75523df8e5c0ab3e3d8f94ad01356b93a7bc33609e7882f2faec ip-full_6.11.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/ip-full_6.11.0-r1_x86_64.ipk
+6a29d77f6d3e8fd391d296f980df2c73ab246e267e72284590c4b78c97429493 kmod-inet-diag_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-inet-diag_6.6.104-r1_x86_64.ipk
+859ef94e14c78515e8645d0cf22564805e987bbcf0013ac12c5dea0f227a784d kmod-nf-conntrack-netlink_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nf-conntrack-netlink_6.6.104-r1_x86_64.ipk
+cea74bba2d3c349843301fc94ecc2952ff1112c6329b56cc24fa7efb1a159c64 kmod-nf-tproxy_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nf-tproxy_6.6.104-r1_x86_64.ipk
+78d6411795d6ff53f64fc1804f9e95c5ef5a95e257a17f11c3df773d0facd2e2 kmod-nft-tproxy_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nft-tproxy_6.6.104-r1_x86_64.ipk
+587f3c1006132027f7d58102f46a17288264e03bff49e9208d945b84a1605556 kmod-tun_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-tun_6.6.104-r1_x86_64.ipk
+179eabc6d5471f201b44ee8b3543ecf88027745124ccd63b85688023d94a87bc libbpf1_1.5.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libbpf1_1.5.0-r1_x86_64.ipk
+a80c91d57f3d1ab39d30e8daf5cb03041371d69601fee6d6d541ad5c7ed0b67c libcurl4_8.23.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/libcurl4_8.23.0-r1_x86_64.ipk
+0912553efa61b11c136c0fb88253f08e70510c9d5515e41269ba1fb5c73d0bf4 libelf1_0.192-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libelf1_0.192-r1_x86_64.ipk
+8fdb46259972526e56908dceaaefcee25740db9d0fdefbe25a2a19dd7f993f3e libgmp10_6.3.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libgmp10_6.3.0-r1_x86_64.ipk
+53875655f43c24dc00fe3f94a1a9e15294be48b80ee32d9fd5d6cddc65b01a70 liblua5.1.5_5.1.5-r11_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/liblua5.1.5_5.1.5-r11_x86_64.ipk
+79a86d9ed781e3493d43f9716adcd756940050ad7d7ef1b8b591add6f54f9408 liblucihttp-lua_2023.03.15~9b5b683f-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/liblucihttp-lua_2023.03.15~9b5b683f-r1_x86_64.ipk
+55cd5c252579b0d96656efe840222f70a6fd92532067e470d9c060d642a4577e libncurses6_6.4-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libncurses6_6.4-r2_x86_64.ipk
+59f7a37009e39794af3996eea2bba6bd08b3931300bf7721fb266d5a5189d021 libnetfilter-conntrack3_1.0.9-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libnetfilter-conntrack3_1.0.9-r2_x86_64.ipk
+b40c89cc1cdd8d430e1e8395c5cde8730ddc608bc00d1ab77d48ce01e5c28b59 libnettle8_3.9.1-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libnettle8_3.9.1-r1_x86_64.ipk
+e3c78698569317490a01ff33fead9d38681de0a48ce4b9c380392cf2ae75a0e5 libnfnetlink0_1.0.2-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libnfnetlink0_1.0.2-r1_x86_64.ipk
+cb3e1c922c103dcc0ab7bbcfbcb8906ea751bcace9b162aa30f6a6bc6a7b56fe libnghttp2-14_1.70.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/libnghttp2-14_1.70.0-r1_x86_64.ipk
+51c6bc3cc46fa1cd964a3fe7c2cdb283aced09c888bd6e61cc8d0ff0070649a2 libpcap1_1.10.5-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libpcap1_1.10.5-r2_x86_64.ipk
+e14fd9f47d733b723947285eb9d6ab91d67e81bcad71d526940d02db0236960f libreadline8_8.2-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libreadline8_8.2-r2_x86_64.ipk
+97af0724f073319afeaa45b31a66e9a6b97287d1dae96652cafeb2214f1db60f libruby3.3_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/libruby3.3_3.3.14-r2_x86_64.ipk
+ed95348ae8fd9a6a057b6296d87ba6c8ac7ed64d55b7b753736f730df0910ce2 libubus-lua_2025.10.17~60e04048-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libubus-lua_2025.10.17~60e04048-r1_x86_64.ipk
+ee66ec77b062df74c3a685046a57c7acc5bdc8ec1df9ad72e4c7ad440629c677 libyaml_0.2.5-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/libyaml_0.2.5-r1_x86_64.ipk
+164795e16b225d71e776a5aa584f6b3af239a0012724da63de58dd808f6a3165 lua_5.1.5-r11_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/lua_5.1.5-r11_x86_64.ipk
+b857ccd357f091f576bad5fe03ebe1f3642fec952db13ab61a2e13602087d40a luci-compat_26.356.51056~b8921dd_all.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/luci-compat_26.356.51056~b8921dd_all.ipk
+0788ca522b6be5310dc0092a67c4200a195248a55713afac938e40f5fd261a5d luci-lib-base_26.356.51056~b8921dd_all.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/luci-lib-base_26.356.51056~b8921dd_all.ipk
+ba8a9a73d8095920557b55ab8a377c33a0a8ba6b5d2d241ab6305a6a457dd0c4 luci-lib-ip_26.356.51056~b8921dd_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/luci-lib-ip_26.356.51056~b8921dd_x86_64.ipk
+5feae05dba6e3a35db8a66bedc971c0be537499413bdfaf8accfbd7a6b3a4e9b luci-lib-jsonc_26.356.51056~b8921dd_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/luci-lib-jsonc_26.356.51056~b8921dd_x86_64.ipk
+0b21f0270ac8c1b82f01400443c9feed300132c487b33919562e4277efd221b3 luci-lib-nixio_26.356.51056~b8921dd_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/luci-lib-nixio_26.356.51056~b8921dd_x86_64.ipk
+023d342fb2f801b694839c2a5ca0b04decc2922027cf9185d8d92a1a14842638 luci-lua-runtime_26.356.51056~b8921dd_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/luci-lua-runtime_26.356.51056~b8921dd_x86_64.ipk
+a7f4261c0d9af0fbbe92f7fb68294a591c7a0bd36cdfd75cf38f7fa2a028ba69 ruby-bigdecimal_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-bigdecimal_3.3.14-r2_x86_64.ipk
+06b610b8e4dd3757d05ea1ad72e65e8de64b95a154366ccc247d06cf60104e79 ruby-date_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-date_3.3.14-r2_x86_64.ipk
+2b305b11053611b37d8977f46c0453bf65bc4f85873b1089e5f78da4c02d4fea ruby-digest_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-digest_3.3.14-r2_x86_64.ipk
+08da1547e64fd11ab2991e621ce967aac2d07ede5c69a91c70ba4fd23ec35102 ruby-enc_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-enc_3.3.14-r2_x86_64.ipk
+1fff66097e6b5c919e9d809ad3e2f924beb883fe133eb8eee8ff2b3220103dad ruby-pstore_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-pstore_3.3.14-r2_x86_64.ipk
+d39f803fc6aa2792851409f3274455c0f14404b09e5997692237192383865fdb ruby-psych_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-psych_3.3.14-r2_x86_64.ipk
+3aaeb4c684c66ad8090c5f01fa5e197f582e810764d0ac64ce28f927feb01ec2 ruby-stringio_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-stringio_3.3.14-r2_x86_64.ipk
+b571792fa29d82401e452f5f7fc6856189b5ae035135302237371b6f17f28100 ruby-yaml_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby-yaml_3.3.14-r2_x86_64.ipk
+d1ebdb3531e3a9a610a92e327c888ffd38225af79d9fe50cf3c83c1577e0c3ed ruby_3.3.14-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/ruby_3.3.14-r2_x86_64.ipk
+d25d51af6e00ee6b0b063430c51e554507abd8379b972fb03070eb0fcfc87aa5 tcpdump_4.99.5-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/tcpdump_4.99.5-r1_x86_64.ipk
+b66087925682e5810bdb6653107c9a987c5c6f024f85236eb8659bffa559d77e terminfo_6.4-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/terminfo_6.4-r2_x86_64.ipk
+4a4f0e727d0158cfa4d0021e3ebf8adfb071f9e5defb455c0b7f6ca8b299edad ucode-mod-lua_1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/ucode-mod-lua_1_x86_64.ipk
+533a607fbd861186b043bad5986d8ab40c346b9d3ed142ab3f92e603ece7b6c3 unzip_6.0-r9_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/unzip_6.0-r9_x86_64.ipk
+b6c6f0e68d6a1a8be999086c8d6a4d635e73317dc1456e5514667db170aef764 zlib_1.3.2-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/zlib_1.3.2-r2_x86_64.ipk

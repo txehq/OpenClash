@@ -1,0 +1,13 @@
+# test config for instance 1 (exit-A); no credentials
+proxies:
+  - name: exit-A
+    type: socks5
+    server: 10.0.2.2
+    port: 10801
+    udp: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [exit-A]
+rules:
+  - MATCH,PROXY
