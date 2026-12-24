@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# A stand-in for gh in test-upstream-sync.sh. It keeps one PR and one issue as files in
+# $FAKE_GH and logs every call to $FAKE_GH/calls. Each --jq filter is run by the real jq
+# over JSON shaped like GitHub's answer, so the script's filters are tested, not assumed.
+#   PR state: pr.number, pr.state (open|closed), pr.title, pr.body, pr.cross (the PR's head is
+#             a fork's branch of the same name), pr.created, pr.edited (counts)
+#   Issue:    issue.number, issue.state, issue.author, issue.title, issue.body
+#   FAKE_GH_ISSUES=disabled  Issues are off, as on txehq/OpenClash on 2026-12-24: the repo
+#             reads has_issues false, and every gh issue command fails with gh's real message
+#   FAKE_GH_FAIL names one call that fails: pr-list, pr-create-not-permitted, workflow-run,
+#             repo (the repository read)
+set -euo pipefail
+S=${FAKE_GH:?}
+R=txehq/OpenClash
+echo "$*" >>"$S/calls"
+fail_is() { [ "${FAKE_GH_FAIL:-}" = "$1" ]; }
+issues_off() { [ "${FAKE_GH_ISSUES:-}" = disabled ]; }
+
+# GitHub's REST shape of the one PR, as the pulls list returns it ([] when there is none)
+pr_json() {
+  if [ ! -f "$S/pr.number" ]; then echo '[]'; return; fi
+  local repo=$R
+  if [ -f "$S/pr.cross" ]; then repo=someone/OpenClash; fi
+  jq -n --argjson n "$(cat "$S/pr.number")" --arg state "$(cat "$S/pr.state")" \
+    --arg repo "$repo" --rawfile body <(cat "$S/pr.body" 2>/dev/null || true) \
+    '[{number: $n, state: $state, body: $body, head: {ref: "ci/upstream-sync", repo: {full_name: $repo}}}]'
+}
+
+if [ "$1" = api ]; then
+  shift
+  method=GET endpoint="" input="" jq="."
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -X) method=$2; shift 2 ;;
+      --input) input=$2; shift 2 ;;
+      --jq) jq=$2; shift 2 ;;
+      -*) echo "fake-gh: unexpected api flag $1" >&2; exit 9 ;;
+      *) endpoint=$1; shift ;;
+    esac
+  done
+  # every call names the fork: gh in a fork defaults to upstream
+  [[ $endpoint == "repos/$R" || $endpoint == "repos/$R/"* ]] \
+    || { echo "fake-gh: api call outside $R: $endpoint" >&2; exit 9; }
+  data=""
+  if [ -n "$input" ]; then data=$(if [ "$input" = - ]; then cat; else cat "$input"; fi); fi
+  case "$method $endpoint" in
+    "GET repos/$R")
+      fail_is repo && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
+      if issues_off; then v=false; else v=true; fi
+      jq -n --argjson v "$v" '{full_name: "txehq/OpenClash", has_issues: $v}' | jq -r "$jq" ;;
+    "GET repos/$R/pulls?"*)
+      fail_is pr-list && { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
+      [[ $endpoint == *"head=txehq:ci/upstream-sync"* ]] || { echo "fake-gh: pulls query without head=txehq:ci/upstream-sync" >&2; exit 9; }
+      pr_json | jq -r "$jq" ;;
+    "POST repos/$R/pulls")
+      if fail_is pr-create-not-permitted; then
+        echo "gh: GitHub Actions is not permitted to create or approve pull requests. (HTTP 422)" >&2
+        exit 1
+      fi
+      [ "$(jq -r '.head + " " + .base' <<<"$data")" = "ci/upstream-sync master" ] \
+        || { echo "fake-gh: unexpected head/base: $data" >&2; exit 9; }
+      n=$(( $(cat "$S/pr.created" 2>/dev/null || echo 0) + 1 ))
+      echo "$n" >"$S/pr.created"; echo "$n" >"$S/pr.number"; echo open >"$S/pr.state"
+      rm -f "$S/pr.cross"
+      jq -r .title <<<"$data" >"$S/pr.title"; jq -j .body <<<"$data" >"$S/pr.body"
+      jq -n --argjson n "$n" '{number: $n, html_url: "https://github.com/txehq/OpenClash/pull/\($n)"}' | jq -r "$jq" ;;
+    "PATCH repos/$R/pulls/"*)
+      [ "${endpoint##*/}" = "$(cat "$S/pr.number")" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      jq -r .title <<<"$data" >"$S/pr.title"; jq -j .body <<<"$data" >"$S/pr.body"
+      echo $(( $(cat "$S/pr.edited" 2>/dev/null || echo 0) + 1 )) >"$S/pr.edited"
+      jq -n '{}' | jq -r "$jq" ;;
+    *) echo "fake-gh: unexpected api call: $method $endpoint" >&2; exit 9 ;;
+  esac
+  exit 0
+fi
+
+# gh subcommands: every call names the fork with -R
+[[ " $* " == *" -R $R "* ]] || { echo "fake-gh: call without -R $R: $*" >&2; exit 9; }
+cmd="$1 $2"
+shift 2
+title="" body="" num="" jq="." author=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case ${args[i]} in
+    --title) title=${args[i + 1]} ;;
+    --body-file) body=${args[i + 1]} ;;
+    --jq) jq=${args[i + 1]} ;;
+    --author) author=${args[i + 1]} ;;
+  esac
+done
+case ${args[0]:-} in [0-9]*) num=${args[0]} ;; esac
+if [[ $cmd == "issue "* ]] && issues_off; then
+  # the real message, from `gh issue list -R txehq/OpenClash ...` on 2026-12-24 (exit 1)
+  echo "the 'txehq/OpenClash' repository has disabled issues" >&2
+  exit 1
+fi
+case $cmd in
+  "pr list")   # gh pr list (the d3e849ac..beb5a66e script): open PRs, gh's JSON fields
+    fail_is pr-list && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+    pr_json | jq '[.[] | select(.state == "open") | {number, isCrossRepository: (.head.repo.full_name != "txehq/OpenClash")}]' \
+      | jq -r "$jq" ;;
+  "pr create")
+    if fail_is pr-create-not-permitted; then
+      echo "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)" >&2
+      exit 1
+    fi
+    n=$(( $(cat "$S/pr.created" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" >"$S/pr.created"; echo "$n" >"$S/pr.number"; echo open >"$S/pr.state"; rm -f "$S/pr.cross"
+    printf '%s\n' "$title" >"$S/pr.title"; cp "$body" "$S/pr.body"
+    echo "https://github.com/txehq/OpenClash/pull/$n" ;;
+  "pr edit")
+    [ "$num" = "$(cat "$S/pr.number")" ] || { echo "no PR $num" >&2; exit 1; }
+    printf '%s\n' "$title" >"$S/pr.title"; cp "$body" "$S/pr.body"
+    echo $(( $(cat "$S/pr.edited" 2>/dev/null || echo 0) + 1 )) >"$S/pr.edited" ;;
+  "issue list")
+    if [ -f "$S/issue.state" ] && [ "$(cat "$S/issue.state")" = open ] \
+      && { [ -z "$author" ] || [ "$author" = "$(cat "$S/issue.author")" ]; }; then
+      jq -n --argjson n "$(cat "$S/issue.number")" --arg t "$(cat "$S/issue.title" 2>/dev/null || echo 'Upstream sync x')" \
+        '[{number: $n, title: $t}]'
+    else
+      echo '[]'
+    fi | jq -r "$jq" ;;
+  "issue create")
+    echo 7 >"$S/issue.number"; echo open >"$S/issue.state"; echo app/github-actions >"$S/issue.author"
+    printf '%s\n' "$title" >"$S/issue.title"; cp "$body" "$S/issue.body"
+    echo "https://github.com/txehq/OpenClash/issues/7" ;;
+  "issue edit")
+    printf '%s\n' "$title" >"$S/issue.title"; cp "$body" "$S/issue.body" ;;
+  "issue close")
+    echo closed >"$S/issue.state" ;;
+  "workflow run")
+    fail_is workflow-run && { echo "HTTP 403" >&2; exit 1; }
+    echo "${args[0]} $*" >>"$S/dispatches" ;;
+  *) echo "fake-gh: unexpected call: $cmd $*" >&2; exit 9 ;;
+esac

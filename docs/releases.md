@@ -68,10 +68,14 @@ A tag that is neither fails the build: a release tag must equal `v` and the Make
 
 To release: raise `PKG_VERSION`, merge, then push the tag `v<PKG_VERSION>` on that commit.
 
+Upstream changes reach this fork through the weekly sync PR, [upstream-sync.md](upstream-sync.md)
+(TXE-12070): a person merges it, then releases as above.
+
 Upstream's own workflows are kept, with every job guarded by
 `github.repository == 'vernesong/OpenClash'`: they push to upstream's `dev`, `core` and
 `package` branches, close issues and purge upstream's jsDelivr cache, and
-`master_release_sync.yml` would run on this fork's `v*` tags.
+`master_release_sync.yml` would run on this fork's `v*` tags. TXE Workflow Guard
+(`.github/scripts/check-workflow-guards.py`) fails a PR in which one is not.
 
 ## The in-app updater
 

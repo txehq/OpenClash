@@ -1,0 +1,35 @@
+# Fail when an upstream workflow could run in this fork: every job of every workflow that is
+# not ours must be guarded by github.repository == 'vernesong/OpenClash' (TXE-12070,
+# .github/scripts/check-workflow-guards.py). Also runs the upstream-sync tests.
+# workflow_dispatch: the upstream sync starts this on its PR branch, because a branch pushed
+# with GITHUB_TOKEN starts no pull_request run.
+name: TXE Workflow Guard
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Every upstream workflow is guarded
+        run: python3 .github/scripts/check-workflow-guards.py .github/workflows
+
+      - name: Shellcheck the sync scripts
+        run: shellcheck .github/scripts/upstream-sync.sh .github/scripts/tests/test-upstream-sync.sh .github/scripts/tests/fake-gh
+
+      - name: Upstream sync tests
+        run: bash .github/scripts/tests/test-upstream-sync.sh

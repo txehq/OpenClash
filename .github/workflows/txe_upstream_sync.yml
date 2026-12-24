@@ -1,0 +1,50 @@
+# Weekly, and by hand: merge vernesong/OpenClash master into this fork as ONE PR a person
+# reviews (TXE-12070, docs/upstream-sync.md). The logic is .github/scripts/upstream-sync.sh,
+# which also runs outside Actions. It never merges into master, tags or releases.
+#   upstream has not moved   the run says so and succeeds
+#   clean merge              pushes ci/upstream-sync, opens or updates the PR, and starts
+#                            TXE Package and TXE Workflow Guard on it (workflow_dispatch:
+#                            events made with GITHUB_TOKEN start no other workflow)
+#   conflict, an unguarded upstream workflow, upstream workflow changes (GITHUB_TOKEN may not
+#   push .github/workflows), commits on the branch the sync did not push, or Actions may not
+#   open PRs                 nothing unsafe is pushed; the reason says what a person must do:
+#                            in one issue when Issues are on (the run succeeds), or in the log
+#                            and job summary when they are off (the run fails, to be seen)
+#   any fetch or API failure the run fails
+name: TXE Upstream Sync
+
+on:
+  schedule:
+    - cron: '23 2 * * 1'   # Mondays 02:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: txe-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'txehq/OpenClash'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write        # push ci/upstream-sync (never master: the script pushes only that branch)
+      pull-requests: write   # open or update the sync PR
+      issues: write          # the one issue for a sync that needs a person
+      actions: write         # workflow_dispatch of TXE Package and TXE Workflow Guard
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Sync with upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SYNC_GIT_NAME: github-actions[bot]
+          SYNC_GIT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: bash .github/scripts/upstream-sync.sh
