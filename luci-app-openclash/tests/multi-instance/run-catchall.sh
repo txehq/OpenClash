@@ -101,7 +101,8 @@ c07_apply_mid_reload() {
    # TXE-13008: an apply-ranges while instance 2 rebuilds its rules (its source set deleted by
    # revert_firewall, not yet added by set_firewall; LuCI's Save & Apply, another instance's
    # start or a fw4 reload run one) keeps instance 2's sources excluded: its core still serves
-   # them. A real stop of instance 2 still gives them back.
+   # them. A real stop of instance 2 still gives them back, also with an apply-ranges in the
+   # middle of that stop.
    T=c07
    local i=0 pid st v6
    uci add_list openclash_2.config.instance_src_cidr=2001:db8:40::/48; uci commit openclash_2
@@ -121,7 +122,20 @@ c07_apply_mid_reload() {
    wait $pid
    i=0; while [ "$i" -lt 60 ] && ! nft list chain inet fw4 dstnat | grep -q 'jump oc2_openclash'; do sleep 1; i=$((i + 1)); done
    sleep 5
-   /etc/init.d/openclash_2 stop >/dev/null 2>&1
+   # a stop for good, with an apply-ranges after the stop's own one and before its core is gone
+   # (as another instance's start would run it then): the core is held (SIGSTOP) once the
+   # stop deleted the source set, so it lives on as it does until procd's kill takes effect
+   /etc/init.d/openclash_2 stop >/dev/null 2>&1 &
+   pid=$!; i=0; cp2=""
+   while nft list set inet fw4 oc2_openclash_src >/dev/null 2>&1 && [ "$i" -lt 2000 ]; do i=$((i + 1)); done
+   cp2=$(core_pid 2); [ -n "$cp2" ] && kill -STOP $cp2
+   i=0; while nft get element inet fw4 openclash_excl '{ 10.40.0.1 }' >/dev/null 2>&1 && [ "$i" -lt 20 ]; do sleep 1; i=$((i + 1)); done
+   if [ -n "$cp2" ] && [ -d "/proc/$cp2" ]; then
+      sh "$RS" apply-ranges >/dev/null 2>&1
+      echo "c07: apply-ranges mid-stop, core $cp2 of instance 2 held"
+   else fail "the core of instance 2 was gone before the stop deleted its rules: the mid-stop window was not reached"; fi
+   [ -n "$cp2" ] && kill -CONT $cp2 2>/dev/null
+   wait $pid
    wait_core 2 down 30
    if nft get element inet fw4 openclash_excl '{ 10.40.0.1 }' >/dev/null 2>&1 || nft get element inet fw4 openclash_excl6 '{ 2001:db8:40::1 }' >/dev/null 2>&1; then
       fail "after a stop of instance 2 its sources are still excluded from instance 1"

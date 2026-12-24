@@ -156,7 +156,10 @@ An instance N whose core runs but whose source set is gone (a firewall reload
 deletes the instance's rules and sets, then adds them again) still counts as up:
 an apply-ranges at that moment (another instance's start, a Save & Apply, a
 `fw4 reload`) keeps its UCI sources in instance 1's exclusions. Only the stop
-of that instance gives them back (TXE-13008).
+of that instance gives them back: it writes `/tmp/lock/openclash_N.stopped`
+before its rules go, so every apply-ranges from then on, its own or another's,
+leaves its sources to instance 1 although its core still runs a moment; its next
+start removes the file (TXE-13008).
 
 `check-ranges` compares the live firewall with what a full regeneration would
 produce: each running instance's `openclash_src` elements against its UCI list,

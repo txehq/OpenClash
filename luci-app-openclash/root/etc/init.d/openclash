@@ -3145,7 +3145,7 @@ revert_firewall()
       done
       # instance 1 serves the sources of this instance again once it stops for good (TXE-12019);
       # a firewall reload or a restart keeps them excluded, its core still serves them
-      [ -n "$OC_SFX" ] && [ "$OC_STOPPING" = "1" ] && OC_RANGES_DOWN="$OC_INSTANCE" sh /usr/share/openclash/openclash_instance.sh apply-ranges
+      [ -n "$OC_SFX" ] && [ "$OC_STOPPING" = "1" ] && sh /usr/share/openclash/openclash_instance.sh apply-ranges
    else
       for ipt in "iptables -nvL INPUT" "iptables -nvL FORWARD" "iptables -nvL OUTPUT" "iptables -nvL POSTROUTING -t nat" "iptables -nvL OUTPUT -t nat" "iptables -nvL OUTPUT -t mangle" "iptables -nvL PREROUTING -t nat" "iptables -nvL PREROUTING -t mangle" "ip6tables -nvL OUTPUT" "ip6tables -nvL INPUT" "ip6tables -nvL FORWARD" "ip6tables -nvL OUTPUT -t mangle" "ip6tables -nvL PREROUTING -t nat" "ip6tables -nvL PREROUTING -t mangle" "ip6tables -nvL POSTROUTING -t nat" "ip6tables -nvL OUTPUT -t nat"; do
          for comment in "openclash" "OpenClash"; do
@@ -3916,6 +3916,8 @@ start_service()
    fi
 
    LOG_TIP "OpenClash Start Running..."
+   # serves its sources again from here: instance 1 keeps them excluded (TXE-13008)
+   rm -f "/tmp/lock/openclash${OC_SFX}.stopped"
 
    {
       LOG_OUT "Step 1: Get The Configuration..."
@@ -4032,7 +4034,13 @@ stop_service()
       /usr/share/openclash/openclash_history_get.sh
 
       LOG_OUT "Step 2: Delete OpenClash Firewall Rules..."
-      [ "$OC_RESTARTING" = "1" ] || OC_STOPPING=1
+      # a stop for good (not a restart) marks the instance stopped before its rules go: every
+      # apply-ranges from then on, its own and any other's, gives its sources back to
+      # instance 1 although its core still runs a moment (TXE-13008); its next start clears it
+      if [ "$OC_RESTARTING" != "1" ]; then
+         OC_STOPPING=1
+         [ -n "$OC_SFX" ] && mkdir -p /tmp/lock && : > "/tmp/lock/openclash${OC_SFX}.stopped"
+      fi
       revert_firewall
       OC_STOPPING=
 

@@ -86,11 +86,12 @@ oc_inst1_catch_all() {
 
 # what the live source sets of the up instances 2..9 hold, one element per line
 # instance n (2..9) rebuilds its rules: its core runs, but its source set is gone (revert_firewall
-# of a reload or of a fw4 reload, until set_firewall adds it again), and it is not the instance
-# that is stopping (OC_RANGES_DOWN, set by its stop). Its UCI sources stay excluded from
-# instance 1 meanwhile: its core still serves them (TXE-13008)
+# of a reload or of a fw4 reload, until set_firewall adds it again), and it is not stopping for
+# good (its stop writes /tmp/lock/openclash_n.stopped before its rules go, its next start
+# removes it). Its UCI sources stay excluded from instance 1 meanwhile: its core still serves
+# them (TXE-13008)
 oc_rebuilding() {
-   [ "$1" != 1 ] && [ "$1" != "${OC_RANGES_DOWN:-}" ] && [ -n "$(oc_core_pids "$1")" ]
+   [ "$1" != 1 ] && [ ! -e "/tmp/lock/openclash_$1.stopped" ] && [ -n "$(oc_core_pids "$1")" ]
 }
 
 oc_claimed_live() {
