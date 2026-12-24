@@ -67,9 +67,9 @@ It prints one line per check and `RUN PASS`, or `RUN FAIL` and exits 1: a FAIL, 
 did not report, or a part that exited non-zero. Logs: `$OCVM_DIR/runs/<time>/` (`summary.txt`,
 one log per part, `rollout.log`).
 
-Part a takes longest, about 45 minutes: on stock, `updater-source.sh`'s updater runs a real
-`opkg update` per case, which the test exits refuse, and retries it. Parts b and c take about
-15 minutes.
+A run takes about 25 minutes, set by part a: on stock, `updater-source.sh`'s updater runs a
+real `opkg update` per case, which fails behind the test exits, and retries it. `up.sh` on a
+clean host takes about 2 minutes.
 
 To look at the dashboards in a browser: `run.sh --keep <package>` prints container a's port
 (`127.0.0.1:<port>` on remote-dev); `ssh -N -L 19090:127.0.0.1:<port> remote-dev`, then open
