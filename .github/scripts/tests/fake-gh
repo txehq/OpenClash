@@ -9,12 +9,14 @@ echo "$*" >>"$S/calls"
 [[ " $* " == *" -R txehq/OpenClash "* ]] || { echo "fake-gh: call without -R txehq/OpenClash: $*" >&2; exit 9; }
 cmd="$1 $2"
 shift 2
-title="" body="" num=""
+title="" body="" num="" jq="" author=""
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   case ${args[i]} in
     --title) title=${args[i + 1]} ;;
     --body-file) body=${args[i + 1]} ;;
+    --jq) jq=${args[i + 1]} ;;
+    --author) author=${args[i + 1]} ;;
     -R) [ "${args[i + 1]}" = "txehq/OpenClash" ] || { echo "fake-gh: -R ${args[i + 1]}" >&2; exit 9; } ;;
   esac
 done
@@ -22,7 +24,10 @@ case ${args[0]:-} in [0-9]*) num=${args[0]} ;; esac
 case $cmd in
   "pr list")
     [ "${FAKE_GH_FAIL:-}" = pr-list ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
-    if [ -f "$S/pr.state" ] && [ "$(cat "$S/pr.state")" = open ]; then cat "$S/pr.number"; fi ;;
+    # pr.cross: the open PR comes from a fork; a query that filters those out does not see it
+    if [ -f "$S/pr.state" ] && [ "$(cat "$S/pr.state")" = open ]; then
+      if [ -f "$S/pr.cross" ] && [[ $jq == *"isCrossRepository | not"* ]]; then :; else cat "$S/pr.number"; fi
+    fi ;;
   "pr create")
     if [ "${FAKE_GH_FAIL:-}" = pr-create-not-permitted ]; then
       echo "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)" >&2
@@ -38,9 +43,13 @@ case $cmd in
     printf '%s\n' "$title" >"$S/pr.title"; cp "$body" "$S/pr.body"
     echo $(( $(cat "$S/pr.edited" 2>/dev/null || echo 0) + 1 )) >"$S/pr.edited" ;;
   "issue list")
-    if [ -f "$S/issue.state" ] && [ "$(cat "$S/issue.state")" = open ]; then echo 7; fi ;;
+    # issue.author: who opened it; --author filters as gh does
+    if [ -f "$S/issue.state" ] && [ "$(cat "$S/issue.state")" = open ]; then
+      if [ -z "$author" ] || [ "$author" = "$(cat "$S/issue.author")" ]; then cat "$S/issue.number"; fi
+    fi ;;
   "issue create")
-    echo 7 >"$S/issue.number"; echo open >"$S/issue.state"
+    echo 7 >"$S/issue.number"; echo open >"$S/issue.state"; echo app/github-actions >"$S/issue.author"
+    rm -f "$S/issue.closed-by-sync"
     printf '%s\n' "$title" >"$S/issue.title"; cp "$body" "$S/issue.body"
     echo "https://github.com/txehq/OpenClash/issues/7" ;;
   "issue edit")

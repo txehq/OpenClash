@@ -167,6 +167,18 @@ t_person_resolved_conflict() {
   expect_no_call "pr edit|workflow run"
 }
 
+t_foreign_pr_and_issue_are_left_alone() {
+  # a PR from a fork whose branch is also named ci/upstream-sync, and an issue someone else
+  # titled "Upstream sync ...": the sync opens its own PR and touches neither
+  echo 5 >"$T/gh/pr.number"; echo open >"$T/gh/pr.state"; touch "$T/gh/pr.cross"
+  echo 9 >"$T/gh/issue.number"; echo open >"$T/gh/issue.state"; echo someone >"$T/gh/issue.author"
+  upstream_commit "one" "echo one > a.txt"
+  run_sync
+  [ "$RC" = 0 ] || { cat "$T/out"; fail "exit $RC, expected 0"; }
+  expect_out "upstream-sync: pr-opened:"
+  expect_no_call "pr edit 5|issue (edit|close) 9"
+}
+
 t_unguarded_upstream_workflow() {
   upstream_commit "new workflow" "workflow .github/workflows/new.yml 0"
   for allow in 0 1; do
@@ -271,6 +283,32 @@ t_guard_always_needs_its_own_guard() {
   guard_check "$T/wf"
   [ "$RC" = 1 ] || { cat "$T/out"; fail "an always() job without its own guard passed"; }
   expect_out "job 'b'"
+}
+
+t_guard_status_functions_any_case() {
+  local fn
+  for fn in 'ALWAYS()' 'success()' '${{ !Cancelled() }}'; do
+    rm -rf "$T/wf"
+    wf a.yml "on: push
+jobs:
+  a:
+    if: github.repository == 'vernesong/OpenClash'
+    runs-on: x
+    steps: [{run: a}]
+  b:
+    needs: a
+    if: $fn
+    runs-on: x
+    steps: [{run: a}]"
+    guard_check "$T/wf"
+    [ "$RC" = 1 ] || { cat "$T/out"; fail "a job with if: $fn and no guard of its own passed"; }
+  done
+}
+
+t_guard_split_expressions_are_not_a_guard() {
+  wf a.yml $'on: push\njobs:\n  j:\n    if: ${{ always() }} && ${{ github.repository == \'vernesong/OpenClash\' }}\n    runs-on: x\n    steps: [{run: a}]'
+  guard_check "$T/wf"
+  [ "$RC" = 1 ] || { cat "$T/out"; fail "two \${{ }} expressions in one if: passed"; }
 }
 
 t_guard_new_file_and_bad_yaml() {

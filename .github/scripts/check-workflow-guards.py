@@ -7,7 +7,8 @@ only in upstream's repository. A job counts as guarded when:
   - its `if:` has `github.repository == 'vernesong/OpenClash'` as one of its top-level
     `&&` terms, with no top-level `||`; or
   - it has `needs:`, every job it needs is guarded, and its `if:` (if any) does not call
-    always(), failure() or cancelled(): a job whose needs were skipped is then skipped too.
+    always(), failure(), cancelled() or success(): a job whose needs were skipped is then
+    skipped too.
 
 This fork's own workflows are listed in OURS and are not checked. A new workflow of ours
 must be added there, so the check fails loudly until someone decides which kind it is.
@@ -29,7 +30,8 @@ OURS = {
     "txe_workflow_guard.yml",
 }
 GUARD = "github.repository=='vernesong/OpenClash'"
-STATUS_FUNCTIONS = re.compile(r"\b(always|failure|cancelled)\s*\(")
+# GitHub expressions ignore case. success() is listed too, to stay on the safe side.
+STATUS_FUNCTIONS = re.compile(r"\b(always|failure|cancelled|success)\s*\(", re.IGNORECASE)
 
 
 def strip_ws(expr):
@@ -103,6 +105,13 @@ def matching_paren(expr):
 
 
 def has_direct_guard(cond):
+    raw = cond.strip()
+    # one plain expression, or exactly one ${{ }} around all of it; anything else is not a guard
+    if raw.startswith("${{"):
+        if not raw.endswith("}}") or raw.count("${{") != 1 or raw.count("}}") != 1:
+            return False
+    elif "${{" in raw or "}}" in raw:
+        return False
     expr = unwrap(cond)
     if len(split_top(expr, "||")) != 1:
         return False

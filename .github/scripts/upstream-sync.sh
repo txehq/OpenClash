@@ -31,6 +31,8 @@
 #   ALLOW_WORKFLOW_CHANGES  1: push even when upstream changed .github/workflows. Only for a
 #                   person whose own credentials may push workflow files (default 0).
 #   SYNC_GIT_NAME, SYNC_GIT_EMAIL  author of the merge commit
+#   ISSUE_AUTHOR    who opens the sync issue, so only that one is updated or closed
+#                   (default app/github-actions; a person running it by hand: their login)
 #
 # Upstream-controlled text (file names, the Makefile's version) is validated or written only
 # to files that are passed to gh with --body-file; none of it is evaluated.
@@ -48,6 +50,7 @@ DISPATCH=${DISPATCH:-1}
 ALLOW_WORKFLOW_CHANGES=${ALLOW_WORKFLOW_CHANGES:-0}
 SYNC_GIT_NAME=${SYNC_GIT_NAME:-txe upstream sync}
 SYNC_GIT_EMAIL=${SYNC_GIT_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}
+ISSUE_AUTHOR=${ISSUE_AUTHOR:-app/github-actions}
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GUARD_CHECK="$SCRIPT_DIR/check-workflow-guards.py"
@@ -102,10 +105,13 @@ COMPARE="$UPSTREAM_WEB/compare/$LAST...$UP"
 log "upstream $UPSTREAM_BRANCH is $COUNT commit(s) past our last merge of it (${LAST:0:8}): $UP_LABEL"
 
 # --- 2. GitHub state: the open sync PR and the open sync issue. ----------------------------
+# Only a PR from this repository's own branch: a fork may name its branch the same.
 PR=$("$GH" pr list -R "$REPO" --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --state open \
-  --json number --jq '.[0].number // empty') || die "gh pr list failed"
+  --json number,isCrossRepository \
+  --jq '[.[] | select(.isCrossRepository | not)][0].number // empty') || die "gh pr list failed"
 [[ -z $PR || $PR =~ ^[0-9]+$ ]] || die "unexpected PR number"
-ISSUE=$("$GH" issue list -R "$REPO" --state open --limit 200 --json number,title \
+# Only an issue the sync opened (anyone may open an issue with the same title).
+ISSUE=$("$GH" issue list -R "$REPO" --state open --limit 200 --author "$ISSUE_AUTHOR" --json number,title \
   --jq "[.[] | select(.title | startswith(\"$ISSUE_PREFIX\"))][0].number // empty") \
   || die "gh issue list failed"
 [[ -z $ISSUE || $ISSUE =~ ^[0-9]+$ ]] || die "unexpected issue number"
