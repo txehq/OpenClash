@@ -72,22 +72,64 @@ c02_down_instance() {
 
 c03_reload_keeps() {
    # finding 3: a firewall reload of instance 2 keeps its sources excluded from instance 1
-   # (its core keeps serving them); only a stop gives them back
+   # (its core keeps serving them); only a stop gives them back. A lookup that nft itself
+   # fails (EINTR while a transaction commits, TXE-13008) is no answer: it is counted apart
+   # and the sample is taken again. Only "No such file or directory" (the element or the set
+   # is gone) is a miss.
    T=c03
-   local seen=0 miss=0 back=0 t0
+   local seen=0 miss=0 back=0 nfterr=0 t0 err firsterr="" missat=""
    /etc/init.d/openclash_2 reload manual >/dev/null 2>&1 &
    # until the reload ended and instance 2's rules are back (its source set), at most 90 s
    t0=$(date +%s)
    while [ $(($(date +%s) - t0)) -lt 90 ]; do
-      if nft get element inet fw4 openclash_excl '{ 10.40.0.1 }' >/dev/null 2>&1; then seen=$((seen + 1)); else miss=$((miss + 1)); fi
+      if err=$(nft get element inet fw4 openclash_excl '{ 10.40.0.1 }' 2>&1 >/dev/null); then seen=$((seen + 1))
+      elif echo "$err" | grep -q 'No such file or directory'; then
+         miss=$((miss + 1)); [ -n "$missat" ] || missat="$(cut -d' ' -f1 /proc/uptime)s: $(nft list set inet fw4 openclash_excl 2>&1 | tr -d '\n\t' | sed 's/.*elements = //' | cut -c1-60)"
+      else nfterr=$((nfterr + 1)); [ -n "$firsterr" ] || firsterr=$(echo "$err" | head -1); continue; fi
       if ! kill -0 $! 2>/dev/null && nft list set inet fw4 oc2_openclash_src >/dev/null 2>&1 && \
          nft list chain inet fw4 dstnat | grep -q 'jump oc2_openclash'; then
          back=$((back + 1)); [ "$back" -ge 20 ] && break
       fi
    done
+   [ "$nfterr" -gt 0 ] && echo "c03: $nfterr lookups failed in nft itself and were taken again: $firsterr"
    [ "$miss" = 0 ] && [ "$seen" -gt 0 ] && pass "10.40.0.1 excluded in all $seen samples during the reload" \
-      || fail "10.40.0.1 missing from openclash_excl in $miss of $((seen + miss)) samples during the reload"
+      || fail "10.40.0.1 missing from openclash_excl in $miss of $((seen + miss)) samples during the reload (first at $missat)"
    sh "$RS" check-ranges >/dev/null 2>&1 && pass "check-ranges matches after the reload" || fail "check-ranges after the reload: $(sh "$RS" check-ranges 2>&1 | head -2)"
+}
+
+c07_apply_mid_reload() {
+   # TXE-13008: an apply-ranges while instance 2 rebuilds its rules (its source set deleted by
+   # revert_firewall, not yet added by set_firewall; LuCI's Save & Apply, another instance's
+   # start or a fw4 reload run one) keeps instance 2's sources excluded: its core still serves
+   # them. A real stop of instance 2 still gives them back.
+   T=c07
+   local i=0 pid st v6
+   uci add_list openclash_2.config.instance_src_cidr=2001:db8:40::/48; uci commit openclash_2
+   sh "$RS" apply-ranges >/dev/null 2>&1
+   /etc/init.d/openclash_2 reload manual >/dev/null 2>&1 &
+   pid=$!
+   while nft list set inet fw4 oc2_openclash_src >/dev/null 2>&1 && [ "$i" -lt 2000 ]; do i=$((i + 1)); done
+   if nft list set inet fw4 oc2_openclash_src >/dev/null 2>&1; then
+      fail "oc2_openclash_src never absent during the reload: the window was not reached"
+   else
+      sh "$RS" apply-ranges >/dev/null 2>&1
+      nft get element inet fw4 openclash_excl '{ 10.40.0.1 }' >/dev/null 2>&1 && st=kept || st=missing
+      nft get element inet fw4 openclash_excl6 '{ 2001:db8:40::1 }' >/dev/null 2>&1 && v6=kept || v6=missing
+      [ "$st" = kept ] && [ "$v6" = kept ] && pass "apply-ranges mid-reload: 10.40.0.1 and 2001:db8:40::1 still excluded from instance 1" \
+         || fail "apply-ranges mid-reload: 10.40.0.1 $st, 2001:db8:40::1 $v6 in openclash_excl/openclash_excl6 [$(nft list set inet fw4 openclash_excl 2>&1 | tr -d '\n\t' | sed 's/.*elements = //' | cut -c1-60)]"
+   fi
+   wait $pid
+   i=0; while [ "$i" -lt 60 ] && ! nft list chain inet fw4 dstnat | grep -q 'jump oc2_openclash'; do sleep 1; i=$((i + 1)); done
+   sleep 5
+   /etc/init.d/openclash_2 stop >/dev/null 2>&1
+   wait_core 2 down 30
+   if nft get element inet fw4 openclash_excl '{ 10.40.0.1 }' >/dev/null 2>&1 || nft get element inet fw4 openclash_excl6 '{ 2001:db8:40::1 }' >/dev/null 2>&1; then
+      fail "after a stop of instance 2 its sources are still excluded from instance 1"
+   else pass "a stop of instance 2 gives 10.40.0.0/24 and 2001:db8:40::/48 back to instance 1"; fi
+   uci del_list openclash_2.config.instance_src_cidr=2001:db8:40::/48; uci commit openclash_2
+   restart_wait 2; sleep 3
+   nft get element inet fw4 openclash_excl '{ 10.40.0.1 }' >/dev/null 2>&1 && pass "instance 2 started again, 10.40.0.1 excluded" \
+      || fail "instance 2 started again, 10.40.0.1 not excluded"
 }
 
 c05_self_overlap() {
@@ -129,6 +171,6 @@ c06_v6_drift() {
 }
 
 [ "${CA_SETUP:-1}" = 1 ] && ca_setup
-TESTS="${*:-c01_base_guard c02_down_instance c03_reload_keeps c05_self_overlap c06_v6_drift}"
+TESTS="${*:-c01_base_guard c02_down_instance c03_reload_keeps c05_self_overlap c06_v6_drift c07_apply_mid_reload}"
 for t in $TESTS; do "$t"; done
 echo "DONE failures=$FAILS"

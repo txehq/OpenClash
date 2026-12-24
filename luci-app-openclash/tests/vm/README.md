@@ -60,7 +60,7 @@ Three containers, one VM each on a fresh copy of the stock image, in parallel
 |---|---|
 | a release | `version-scheme.sh` on stock (reported, not gated: stock's `version_compare` predates the scheme); `updater-source.sh` on stock must be red, u01-u07 FAIL; `multi-instance/host/rollout.sh`: hot install over stock, then steps b-e, with its verdict (instance 1's core pid and rules kept, 0 TCP resets and 0 UDP lost, clients of instance 2 through exit-B, LuCI Save & Apply, fw4 table identical after a reload); the installed version is the package's; both release tests green; `inside/dash_check.py`: metacubexd and zashboard at `:9090/ui/<name>/` as LuCI opens them, the index and every asset it references return 200 |
 | b suite | hot install over stock, `multi-instance/setup.sh`, `run.sh`: t01-t17 each reported, `DONE failures=0` |
-| c catchall | hot install over stock, `run-catchall.sh` c01, a client of instance 2 on port 53, then c02-c06: each reported, `DONE failures=0` |
+| c catchall | hot install over stock, `run-catchall.sh` c01, a client of instance 2 on port 53, then c02-c07: each reported, `DONE failures=0` |
 | apk | `version-scheme.sh` in `alpine:edge` (apk-tools 3) against the package's `openclash_update.sh` |
 
 It prints one line per check and `RUN PASS`, or `RUN FAIL` and exits 1: a FAIL, a check that
