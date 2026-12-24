@@ -15,15 +15,33 @@ The logic is `.github/scripts/upstream-sync.sh`. It runs the same way from a clo
 | `master` already contains upstream `master` | the run says "no-changes" and succeeds; nothing is written |
 | merges cleanly | the merge is pushed to the branch `ci/upstream-sync`; one PR, "Upstream sync: vernesong/OpenClash <version> (<commit>)", is opened, or the open one is updated. TXE Package and TXE Workflow Guard are started on the branch |
 | the open PR's branch already holds upstream and `master` | it is left as it is ("pr-current"), so a fix a person pushed there stays |
-| `master` moved since the open PR's branch was made | the branch is rebuilt from the current `master` and upstream (a force push with a lease), and the PR updated |
-| conflicts | nothing is pushed; one issue, "Upstream sync CONFLICTED: ...", lists the conflicting files |
-| an upstream workflow lacks the guard | nothing is pushed; the issue names the jobs |
-| upstream changed `.github/workflows` | nothing is pushed; the issue says to run the sync by hand (below) |
-| Actions may not open PRs in this repository | the branch is pushed; the issue links to "open the PR" |
+| `master` or upstream moved since the sync last pushed the branch | the branch is rebuilt from the current `master` and upstream (a force push with a lease), and the PR updated |
+| the branch holds commits the sync did not push (a person's fix), and upstream or `master` moved | nothing is pushed; the reason names those commits. A rebuild would lose them |
+| conflicts | nothing is pushed; the reason, "Upstream sync CONFLICTED: ...", lists the conflicting files |
+| an upstream workflow lacks the guard | nothing is pushed; the reason names the jobs |
+| upstream changed `.github/workflows` | nothing is pushed; the reason says to run the sync by hand (below) |
+| Actions may not open PRs in this repository | the branch is pushed; the reason links to "open the PR" |
 | a git fetch or push, or a GitHub API call, fails | the run fails; it is never reported as "no changes" |
 
-There is one sync issue at a time (its title starts with "Upstream sync"). Each run updates
-it, and the first run that reaches a PR by itself closes it.
+Where the reason for a person goes depends on whether the repository has Issues on. The
+script reads `has_issues` once per run; only a failed read fails the run.
+
+- **Issues on:** one sync issue, opened by the sync (its title starts with "Upstream sync").
+  Each run updates it, and the first run that reaches a PR by itself closes it. The run
+  succeeds with a warning.
+- **Issues off** (txehq/OpenClash on 2026-12-24): no issue call is made, since each one
+  fails with `the 'txehq/OpenClash' repository has disabled issues`. The run **fails**, with
+  the whole reason (the conflicting files, the commits, what to do) in the log and the job
+  summary, and says that Issues are off. A clean merge still reaches its PR.
+
+**A person's commits on the branch are kept.** The sync writes the head it pushed into its
+PR's body, as a hidden `<!-- upstream-sync-head: <sha> -->`. When the branch's head is anything
+else and is not already in `master`, someone else pushed to it. Then, if upstream or `master`
+moved, the sync pushes nothing and names those commits. The author name is not used, because a
+person may commit under the sync's name. When the branch already holds the new upstream and
+`master`, it is left as it is, whoever pushed it. Without a marker (a PR a person opened after
+the "Actions may not open PRs" case), every commit on the branch outside `master` and upstream
+counts as someone else's.
 
 The one conflict every upstream release makes is `PKG_VERSION`, which both sides change. The
 script resolves it as releases.md says, `<upstream version>_p1`, and only when that line is
@@ -46,6 +64,26 @@ version in a second commit.
   the branch is still pushed, and the issue links to the page that opens the PR.
 
 None of this needs a new secret or a settings change.
+
+## What each call needs, checked against txehq/OpenClash (2026-12-24, read-only)
+
+| call | needs | the fork today |
+|---|---|---|
+| `git fetch` of `master` and of upstream | read access to public repositories | works (dry runs from a copy, against upstream `master` and `dev`) |
+| `gh api repos/txehq/OpenClash --jq .has_issues` | metadata read, which every token has | `false` |
+| `gh api repos/txehq/OpenClash/pulls?state=all&head=txehq:ci/upstream-sync&...` | pull-requests read | works; the script's own jq filter, run against PR #3's branch, gives `3 open none` |
+| `gh issue list/create/edit/close -R txehq/OpenClash` | Issues on, `issues: write` | Issues off: `gh issue list` fails, `the 'txehq/OpenClash' repository has disabled issues` (exit 1); the REST list answers `[]`, so the script reads `has_issues` rather than trusting a list. Not called while Issues are off |
+| `git ls-remote --exit-code origin refs/heads/ci/upstream-sync` | read | exit 2 (no such branch), which the script takes as "absent"; any other failure fails the run |
+| `git push --force-with-lease origin <merge>:refs/heads/ci/upstream-sync` | `contents: write`, no rule refusing it | no repository rulesets, no branch protection, no rule for `ci/upstream-sync` (`rules/branches` is empty); the one organization ruleset is in `evaluate` mode, which enforces nothing. A push changing `.github/workflows` is refused to the Actions token, which is why the sync never makes one |
+| `gh workflow run txe_package.yml` / `txe_workflow_guard.yml --ref ci/upstream-sync` | `actions: write`; the workflow active, with `workflow_dispatch` on the default branch | Actions on, every action allowed, SHA pinning not required; both workflows active. `txe_package.yml` gets `workflow_dispatch` with this change, so the dispatch works only once this is merged |
+| `gh api -X POST repos/txehq/OpenClash/pulls` (open the PR) | `pull-requests: write`, and "Allow GitHub Actions to create and approve pull requests" | the setting is on (`can_approve_pull_request_reviews: true`) |
+| `gh api -X PATCH repos/txehq/OpenClash/pulls/<n>` (update it) | `pull-requests: write` | covered by the job's permissions |
+| `actions/checkout` pinned by SHA | allowed actions | all actions allowed |
+
+The repository's default workflow token is `write`; the sync's job lists its own
+permissions, so it gets only `contents`, `pull-requests`, `issues` and `actions: write`.
+The PR calls go through the REST API rather than `gh pr create/edit`, so they need nothing
+beyond `pull-requests: write`.
 
 ## Upstream workflows stay off
 
@@ -95,5 +133,8 @@ bash .github/scripts/tests/test-upstream-sync.sh
 
 These run against throwaway git repositories and a fake `gh`, with no network: nothing new, a
 clean merge, a conflict, a second and third run on the same PR, a conflict a person resolved,
-an unguarded and a guarded upstream workflow, a failed fetch, failed API calls, and Actions
-not allowed to open PRs; plus the guard check's rules. TXE Workflow Guard runs them on every PR.
+an unguarded and a guarded upstream workflow, a failed fetch, failed API calls, Actions
+not allowed to open PRs, nothing new, a clean merge and a conflict with Issues off, and a
+person's commit on the branch (under the sync's own name) that a rebuild would have lost;
+plus the guard check's rules. The fake `gh` runs each `--jq` filter with the real jq over
+JSON shaped like GitHub's answers, and with Issues off it fails as the real `gh` does. TXE Workflow Guard runs them on every PR.

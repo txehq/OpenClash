@@ -10,15 +10,19 @@
 #   pr-updated      the same, and the open PR's title and body are updated. Exit 0.
 #   pr-current      the open PR's branch already holds this upstream and master (a person
 #                   may have resolved a conflict there): left as it is. Exit 0.
-#   needs-person    nothing is pushed; one issue says why and what to do: the merge
-#                   conflicts (title says CONFLICTED), an upstream workflow lacks the guard,
+#   needs-person    nothing unsafe is pushed, and the reason says what a person must do: the
+#                   merge conflicts (CONFLICTED), an upstream workflow lacks the guard,
 #                   upstream changed .github/workflows (the Actions token may not push those),
-#                   or Actions may not open PRs in this repository. Exit 0.
+#                   the branch holds commits the sync did not push (a rebuild would lose
+#                   them), or Actions may not open PRs in this repository.
+#                   With Issues on: one issue holds the reason. Exit 0.
+#                   With Issues off: the reason is in the log and the job summary. Exit 1, so
+#                   that the run is red and seen.
 # Any git fetch, push or GitHub API failure exits non-zero: it is never reported as
 # "no changes".
 #
 # Settings (environment):
-#   REPO            the fork, passed to every gh call as -R (default txehq/OpenClash)
+#   REPO            the fork, named by every gh call (-R, or the API path) (default txehq/OpenClash)
 #   UPSTREAM_URL    upstream's git URL (default https://github.com/vernesong/OpenClash.git)
 #   UPSTREAM_WEB    upstream's web URL, for links (default https://github.com/vernesong/OpenClash)
 #   UPSTREAM_BRANCH (default master)   BASE_BRANCH (default master)
@@ -34,8 +38,9 @@
 #   ISSUE_AUTHOR    who opens the sync issue, so only that one is updated or closed
 #                   (default app/github-actions; a person running it by hand: their login)
 #
-# Upstream-controlled text (file names, the Makefile's version) is validated or written only
-# to files that are passed to gh with --body-file; none of it is evaluated.
+# Upstream-controlled text (file names, the Makefile's version) is validated, or written only
+# to files that gh sends as a body (--body-file, or JSON built by jq); none of it is evaluated.
+# Needs git, python3 with yq (the guard check), jq and gh.
 set -euo pipefail
 
 REPO=${REPO:-txehq/OpenClash}
@@ -77,6 +82,7 @@ trap cleanup EXIT
 
 git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
 [ -f "$GUARD_CHECK" ] || die "missing $GUARD_CHECK"
+command -v jq >/dev/null || die "jq is needed"
 
 # --- 1. Read both sides. A failure here fails the run. --------------------------------------
 git fetch --no-tags "$ORIGIN" "+refs/heads/$BASE_BRANCH:refs/remotes/$ORIGIN/$BASE_BRANCH" \
@@ -104,17 +110,37 @@ COUNT=$(git rev-list --count "$LAST..$UP")
 COMPARE="$UPSTREAM_WEB/compare/$LAST...$UP"
 log "upstream $UPSTREAM_BRANCH is $COUNT commit(s) past our last merge of it (${LAST:0:8}): $UP_LABEL"
 
-# --- 2. GitHub state: the open sync PR and the open sync issue. ----------------------------
-# Only a PR from this repository's own branch: a fork may name its branch the same.
-PR=$("$GH" pr list -R "$REPO" --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --state open \
-  --json number,isCrossRepository \
-  --jq '[.[] | select(.isCrossRepository | not)][0].number // empty') || die "gh pr list failed"
-[[ -z $PR || $PR =~ ^[0-9]+$ ]] || die "unexpected PR number"
+# --- 2. GitHub state: Issues on or off, the sync PR, the sync issue. -----------------------
+# Issues may be off (they are on txehq/OpenClash, 2026-12-24): then every gh issue command
+# fails, so the setting is read once and no issue call is made. Only a failed read is fatal.
+HAS_ISSUES=$("$GH" api "repos/$REPO" --jq .has_issues) || die "cannot read $REPO from the GitHub API"
+case $HAS_ISSUES in true | false) ;; *) die "unexpected has_issues: $HAS_ISSUES" ;; esac
+
+# The newest PR from this repository's own branch (a fork may name its branch the same), as
+# "<number> <open|closed> <the head the sync last pushed, from the marker in the PR body>".
+MARK=upstream-sync-head
+PRLINE=$("$GH" api \
+  "repos/$REPO/pulls?state=all&head=${REPO%%/*}:$SYNC_BRANCH&base=$BASE_BRANCH&sort=created&direction=desc&per_page=20" \
+  --jq "[.[] | select(.head.repo.full_name == \"$REPO\")][0] // empty
+    | \"\\(.number) \\(.state) \\(((.body // \"\") | capture(\"<!-- $MARK: (?<h>[0-9a-f]{40}) -->\") | .h) // \"none\")\"") \
+  || die "cannot list the PRs of $SYNC_BRANCH"
+PR="" RECORDED=none
+if [ -n "$PRLINE" ]; then
+  read -r pr_n pr_state pr_rec <<<"$PRLINE"
+  [[ $pr_n =~ ^[0-9]+$ && ($pr_state == open || $pr_state == closed) ]] \
+    && [[ $pr_rec == none || $pr_rec =~ ^[0-9a-f]{40}$ ]] || die "unexpected PR answer: $PRLINE"
+  if [ "$pr_state" = open ]; then PR=$pr_n; fi
+  RECORDED=$pr_rec
+fi
+
 # Only an issue the sync opened (anyone may open an issue with the same title).
-ISSUE=$("$GH" issue list -R "$REPO" --state open --limit 200 --author "$ISSUE_AUTHOR" --json number,title \
-  --jq "[.[] | select(.title | startswith(\"$ISSUE_PREFIX\"))][0].number // empty") \
-  || die "gh issue list failed"
-[[ -z $ISSUE || $ISSUE =~ ^[0-9]+$ ]] || die "unexpected issue number"
+ISSUE=""
+if [ "$HAS_ISSUES" = true ]; then
+  ISSUE=$("$GH" issue list -R "$REPO" --state open --limit 200 --author "$ISSUE_AUTHOR" --json number,title \
+    --jq "[.[] | select(.title | startswith(\"$ISSUE_PREFIX\"))][0].number // empty") \
+    || die "gh issue list failed"
+  [[ -z $ISSUE || $ISSUE =~ ^[0-9]+$ ]] || die "unexpected issue number"
+fi
 
 # Upstream text in a markdown list: printable characters only, each name in a code span.
 # shellcheck disable=SC2016  # the backticks are markdown, not an expansion
@@ -154,12 +180,31 @@ needs_person() {   # needs_person <title> <reason paragraph file>
     echo
     cat "$2"
     echo
-    echo "How to do the sync by hand: docs/upstream-sync.md. This issue is updated by each run"
-    echo "and closed by the first run that opens or updates the PR by itself."
+    echo "How to do the sync by hand: docs/upstream-sync.md."
+    if [ "$HAS_ISSUES" = true ]; then
+      echo "This issue is updated by each run and closed by the first run that opens or updates"
+      echo "the PR by itself."
+    fi
   } >"$body"
-  issue "$1" "$body"
-  if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::upstream sync needs a person: $1"; fi
-  finish needs-person "$1"
+  if [ "$HAS_ISSUES" = true ]; then
+    issue "$1" "$body"
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::upstream sync needs a person: $1"; fi
+    finish needs-person "$1"
+  fi
+  # Issues are off: this run is the report, so it fails, with the whole reason in the log and
+  # the job summary.
+  local off="Issues are off in $REPO, so no issue was opened: this failed run is the report."
+  echo "## $1"
+  echo
+  echo "$off"
+  echo
+  cat "$body"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    { echo "## $1"; echo; echo "$off"; echo; cat "$body"; } >>"$GITHUB_STEP_SUMMARY"
+  fi
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error::upstream sync needs a person: $1 ($off)"; fi
+  log "needs-person: $1 (Issues are off: the reason is above and in the job summary)"
+  exit 1
 }
 
 # --- 3. The open PR's branch may already hold this upstream (a person resolved a conflict
@@ -182,6 +227,29 @@ if [ -n "$PR" ] && [ -n "$OLD" ] && git merge-base --is-ancestor "$UP" "$OLD" \
     || die "the branch of PR #$PR has an unguarded upstream workflow (above); fix it on $SYNC_BRANCH"
   close_issue
   finish pr-current "#$PR (${OLD:0:8}) already holds $UP_LABEL and $BASE_BRANCH; left as it is"
+fi
+
+# Commits on the branch that the sync did not push are never overwritten. The sync records
+# the head it pushed in its PR's body (<!-- upstream-sync-head: <sha> -->), so a branch head
+# that is anything else, and not already in master, holds someone else's commits. The author
+# name is not used: a person may commit under the sync's name.
+if [ -n "$OLD" ] && [ "$OLD" != "$RECORDED" ] && ! git merge-base --is-ancestor "$OLD" "$BASE"; then
+  if [ "$RECORDED" != none ] && git merge-base --is-ancestor "$RECORDED" "$OLD"; then
+    git log --format='%H %an: %s' "$RECORDED..$OLD" >"$TMP/foreign"
+  else
+    git log --format='%H %an: %s' "$OLD" --not "$BASE" "$UP" >"$TMP/foreign"
+  fi
+  {
+    echo "**\`$SYNC_BRANCH\` holds commits this sync did not push**, and rebuilding the branch for"
+    echo "the new upstream or master would lose them:"
+    echo
+    md_list <"$TMP/foreign"
+    echo
+    echo "Nothing was pushed. Merge the new upstream and \`$BASE_BRANCH\` into the branch by hand"
+    echo "(docs/upstream-sync.md), or, if those commits are not needed, delete the branch; the"
+    echo "next run then rebuilds it."
+  } >"$TMP/reason.md"
+  needs_person "$ISSUE_PREFIX needs a person: commits on $SYNC_BRANCH would be lost ($UP_LABEL)" "$TMP/reason.md"
 fi
 
 # --- 4. Merge in a throwaway worktree. ------------------------------------------------------
@@ -305,6 +373,7 @@ BODY="$TMP/pr.md"
   echo "- Our last merge of upstream: \`$LAST\`"
   echo "- Upstream's changes ($COUNT commits): $COMPARE"
   echo "- Branch head: \`$MERGE\`"
+  echo "<!-- $MARK: $MERGE -->"
   if [ -n "$VERSION_NOTE" ]; then echo "- $VERSION_NOTE"; fi
   echo "- Workflow guard check on the merged tree: passed"
   echo "- Checks: $RUNS"
@@ -324,15 +393,18 @@ BODY="$TMP/pr.md"
   echo "\`workflow_dispatch\`. A push by a person starts the PR checks as usual."
 } >"$BODY"
 
+# PRs through the REST API, which the Actions token's pull-requests: write covers.
 if [ -n "$PR" ]; then
-  "$GH" pr edit "$PR" -R "$REPO" --title "$TITLE" --body-file "$BODY" >/dev/null \
-    || die "gh pr edit failed"
+  jq -n --arg title "$TITLE" --rawfile body "$BODY" '{title: $title, body: $body}' \
+    | "$GH" api -X PATCH "repos/$REPO/pulls/$PR" --input - --jq .number >/dev/null \
+    || die "updating PR #$PR failed"
   close_issue
   finish pr-updated "#$PR now merges $UP_LABEL"
 fi
 
-if ! "$GH" pr create -R "$REPO" --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$TITLE" \
-  --body-file "$BODY" >"$TMP/create.out" 2>"$TMP/create.err"; then
+if ! jq -n --arg title "$TITLE" --rawfile body "$BODY" --arg head "$SYNC_BRANCH" --arg base "$BASE_BRANCH" \
+  '{title: $title, body: $body, head: $head, base: $base}' \
+  | "$GH" api -X POST "repos/$REPO/pulls" --input - --jq .html_url >"$TMP/create.out" 2>"$TMP/create.err"; then
   cat "$TMP/create.err" >&2
   if grep -qi "not permitted to create or approve pull requests" "$TMP/create.err"; then
     {
@@ -345,7 +417,7 @@ if ! "$GH" pr create -R "$REPO" --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --ti
     } >"$TMP/reason.md"
     needs_person "$ISSUE_PREFIX needs a person: open the PR for $UP_LABEL" "$TMP/reason.md"
   fi
-  die "gh pr create failed"
+  die "opening the PR failed"
 fi
 close_issue
 finish pr-opened "$(tr -d '\n' <"$TMP/create.out") merges $UP_LABEL"

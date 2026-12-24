@@ -67,6 +67,7 @@ upstream_commit() {   # upstream_commit <message> <command...>: change upstream 
 
 run_sync() {
   (cd "$T/work" && env FAKE_GH="$T/gh" GH="$FAKE" UPSTREAM_URL="${UPSTREAM_URL:-$T/up}" \
+    GITHUB_STEP_SUMMARY="$T/summary" \
     "$@" bash "$SCRIPTS/upstream-sync.sh") >"$T/out" 2>&1
   RC=$?
 }
@@ -179,6 +180,60 @@ t_foreign_pr_and_issue_are_left_alone() {
   expect_no_call "pr edit 5|issue (edit|close) 9"
 }
 
+# --- Issues off (txehq/OpenClash has has_issues false, 2026-12-24) ---------------------------
+
+t_issues_off_nothing_new() {
+  run_sync FAKE_GH_ISSUES=disabled
+  [ "$RC" = 0 ] || { cat "$T/out"; fail "exit $RC, expected 0"; }
+  expect_out "upstream-sync: no-changes:"
+}
+
+t_issues_off_clean_merge() {
+  upstream_commit "one" "echo one > a.txt"
+  run_sync FAKE_GH_ISSUES=disabled
+  [ "$RC" = 0 ] || { cat "$T/out"; fail "with Issues off a clean merge exited $RC, expected 0 and a PR"; }
+  expect_out "upstream-sync: pr-opened:"
+  branch >/dev/null || fail "the branch was not pushed"
+  expect_no_call "^issue "
+}
+
+t_issues_off_conflict() {
+  upstream_commit "init change" "printf 'start() {\n  echo upstream changed this\n}\n' > $INIT"
+  run_sync FAKE_GH_ISSUES=disabled
+  [ "$RC" != 0 ] || { cat "$T/out"; fail "with Issues off a conflict exited 0: nobody would see it"; }
+  expect_out "upstream-sync: needs-person: Upstream sync CONFLICTED"
+  expect_out "\`$INIT\`"
+  expect_out "Issues are off"
+  grep -qF "\`$INIT\`" "$T/summary" 2>/dev/null || fail "the job summary does not list $INIT"
+  grep -qF "Issues are off" "$T/summary" || fail "the job summary does not say Issues are off"
+  expect_no_branch
+  expect_no_call "^issue "
+}
+
+# --- a person's commits on the sync branch --------------------------------------------------
+
+t_person_commit_is_not_overwritten() {
+  upstream_commit "one" "echo one > a.txt"
+  run_sync
+  grep -q "pr-opened" "$T/out" || { cat "$T/out"; fail "first run did not open a PR"; }
+  # a person fixes something on the PR's branch, under the same name the sync uses
+  g "$T/work" fetch -q origin ci/upstream-sync
+  g "$T/work" switch -q -c fix FETCH_HEAD
+  echo "a person's fix" >"$T/work/fix.txt"
+  GIT_AUTHOR_NAME="txe upstream sync" GIT_COMMITTER_NAME="txe upstream sync" \
+    GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+    commit_all "$T/work" "a person's fix"
+  local fixc; fixc=$(g "$T/work" rev-parse HEAD)
+  g "$T/work" push -q origin HEAD:refs/heads/ci/upstream-sync
+  g "$T/work" switch -q master
+  upstream_commit "two" "echo two > b.txt"
+  run_sync
+  [ "$RC" = 0 ] || { cat "$T/out"; fail "exit $RC, expected 0"; }
+  [ "$(branch)" = "$fixc" ] || fail "the person's commit was overwritten by a rebuild"
+  expect_out "upstream-sync: needs-person:"
+  grep -qF "$fixc" "$T/gh/issue.body" 2>/dev/null || fail "the issue does not name the person's commit"
+}
+
 t_unguarded_upstream_workflow() {
   upstream_commit "new workflow" "workflow .github/workflows/new.yml 0"
   for allow in 0 1; do
@@ -217,7 +272,12 @@ t_api_failure() {
   upstream_commit "one" "echo one > a.txt"
   run_sync FAKE_GH_FAIL=pr-list
   [ "$RC" != 0 ] || { cat "$T/out"; fail "a gh failure exited 0"; }
-  expect_out "upstream-sync: error: gh pr list failed"
+  expect_out "upstream-sync: error: cannot list the PRs of ci/upstream-sync"
+  expect_no_branch
+  # the repository read (Issues on or off) failing is a failure too, never "no issues"
+  run_sync FAKE_GH_FAIL=repo
+  [ "$RC" != 0 ] || { cat "$T/out"; fail "a failed repository read exited 0"; }
+  expect_out "upstream-sync: error: cannot read txehq/OpenClash from the GitHub API"
   expect_no_branch
 }
 

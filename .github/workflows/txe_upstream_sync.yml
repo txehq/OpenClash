@@ -6,8 +6,10 @@
 #                            TXE Package and TXE Workflow Guard on it (workflow_dispatch:
 #                            events made with GITHUB_TOKEN start no other workflow)
 #   conflict, an unguarded upstream workflow, upstream workflow changes (GITHUB_TOKEN may not
-#   push .github/workflows), or Actions may not open PRs
-#                            one issue says what a person must do; nothing unsafe is pushed
+#   push .github/workflows), commits on the branch the sync did not push, or Actions may not
+#   open PRs                 nothing unsafe is pushed; the reason says what a person must do:
+#                            in one issue when Issues are on (the run succeeds), or in the log
+#                            and job summary when they are off (the run fails, to be seen)
 #   any fetch or API failure the run fails
 name: TXE Upstream Sync
 
