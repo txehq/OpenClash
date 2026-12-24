@@ -1,10 +1,12 @@
 #!/bin/sh
+. $IPKG_INSTROOT/usr/share/openclash/instance.sh
 # Same-origin reverse proxy for the mihomo control API (https://<luci host>/oc-api/, see
 # ocGetDashboardApiOrigin in common.js), an https page cannot open ws://. -n skips the
 # reload for callers that reload nginx themselves.
 
 [ -d /etc/nginx/conf.d ] || exit 0
 
+# one shared /oc-api/ location: always the dashboard port of instance 1 (TXE-12019)
 PORT=$(uci -q get openclash.config.cn_port)
 [ -n "$PORT" ] || PORT=9090
 FILE=/etc/nginx/conf.d/openclash.locations

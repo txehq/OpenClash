@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local NXFS = require "nixio.fs"
 local SYS = require "luci.sys"
@@ -17,20 +19,20 @@ align_mid_off = [[</p>]]
 
 function default_config_set(f)
 	local cf = fs.uci_get_config("config", "config_path")
-	if cf == "/etc/openclash/config/"..f or not cf or cf == "" or not fs.isfile(cf) then
-		if CHIF == "1" and cf == "/etc/openclash/config/"..f then
+	if cf == (OCI.etc() .. "/config/")..f or not cf or cf == "" or not fs.isfile(cf) then
+		if CHIF == "1" and cf == (OCI.etc() .. "/config/")..f then
 			return
 		end
-		local fis = fs.glob("/etc/openclash/config/*")[1]
+		local fis = fs.glob((OCI.etc() .. "/config/*"))[1]
 		if fis ~= nil then
 			fcf = fs.basename(fis)
 			if fcf then
-				uci:set("openclash", "config", "config_path", "/etc/openclash/config/"..fcf)
-				uci:commit("openclash")
+				uci:set(OCI.pkg(), "config", "config_path", (OCI.etc() .. "/config/")..fcf)
+				uci:commit(OCI.pkg())
 			end
 		else
-			uci:set("openclash", "config", "config_path", "/etc/openclash/config/config.yaml")
-			uci:commit("openclash")
+			uci:set(OCI.pkg(), "config", "config_path", (OCI.etc() .. "/config/config.yaml"))
+			uci:commit(OCI.pkg())
 		end
 	end
 end
@@ -48,12 +50,12 @@ end
 
 local dir, fd, clash
 local conf = fs.uci_get_config("config", "config_path")
-if not conf then conf = "/etc/openclash/config/config.yaml" end
+if not conf then conf = (OCI.etc() .. "/config/config.yaml") end
 local edit_fd
-dir = "/etc/openclash/config/"
-proxy_pro_dir="/etc/openclash/proxy_provider/"
-rule_pro_dir="/etc/openclash/rule_provider/"
-core_dir="/etc/openclash/core/core/"
+dir = (OCI.etc() .. "/config/")
+proxy_pro_dir=(OCI.etc() .. "/proxy_provider/")
+rule_pro_dir=(OCI.etc() .. "/rule_provider/")
+core_dir=(OCI.etc() .. "/core/core/")
 backup_dir="/tmp/"
 
 HTTP.setfilehandler(
@@ -107,51 +109,51 @@ HTTP.setfilehandler(
 						default_config_set(meta.file)
 					else
 						local ymlname=string.lower(string.sub(meta.file,0,-5))
-						local c=fs.rename(dir .. meta.file,"/etc/openclash/config/".. ymlname .. ".yaml")
+						local c=fs.rename(dir .. meta.file,(OCI.etc() .. "/config/").. ymlname .. ".yaml")
 						default_config_set(ymlname .. ".yaml")
 					end
 				end
-				o.value = translate("File saved to") .. ' "/etc/openclash/config/"'
+				o.value = translate("File saved to") .. (' "' .. OCI.etc() .. '/config/"')
 			elseif fp == "proxy-provider" then
-				o.value = translate("File saved to") .. ' "/etc/openclash/proxy_provider/"'
+				o.value = translate("File saved to") .. (' "' .. OCI.etc() .. '/proxy_provider/"')
 			elseif fp == "rule-provider" then
-				o.value = translate("File saved to") .. ' "/etc/openclash/rule_provider/"'
+				o.value = translate("File saved to") .. (' "' .. OCI.etc() .. '/rule_provider/"')
 			elseif fp == "clash_meta" then
 				local archive_path = core_dir .. meta.file
 				if string.lower(string.sub(meta.file, -7, -1)) == ".tar.gz" then
 					-- tar.gz
-					os.execute(string.format("tar -C '/etc/openclash/core/core' -xzf '%s' >/dev/null 2>&1", archive_path))
+					os.execute(string.format(("tar -C '" .. OCI.etc() .. "/core/core' -xzf '%s' >/dev/null 2>&1"), archive_path))
 					os.execute(string.format("rm -f '%s' >/dev/null 2>&1", archive_path))
-					local first_file_cmd = "find /etc/openclash/core/core -type f ! -name '*.tar.gz' ! -name '*.tar' ! -name '*.gz' 2>/dev/null | head -1"
+					local first_file_cmd = ("find " .. OCI.etc() .. "/core/core -type f ! -name '*.tar.gz' ! -name '*.tar' ! -name '*.gz' 2>/dev/null | head -1")
 					local first_file = io.popen(first_file_cmd):read("*line")
 					if first_file and first_file ~= "" then
-						os.execute(string.format("mv '%s' '/etc/openclash/core/%s' >/dev/null 2>&1", first_file, fp))
+						os.execute(string.format(("mv '%s' '" .. OCI.etc() .. "/core/%s' >/dev/null 2>&1"), first_file, fp))
 					end
 				elseif string.lower(string.sub(meta.file, -4, -1)) == ".tar" then
 					-- tar
-					os.execute(string.format("tar -C '/etc/openclash/core/core' -xf '%s' >/dev/null 2>&1", archive_path))
+					os.execute(string.format(("tar -C '" .. OCI.etc() .. "/core/core' -xf '%s' >/dev/null 2>&1"), archive_path))
 					os.execute(string.format("rm -f '%s' >/dev/null 2>&1", archive_path))
-					local first_file_cmd = "find /etc/openclash/core/core -type f ! -name '*.tar' ! -name '*.gz' 2>/dev/null | head -1"
+					local first_file_cmd = ("find " .. OCI.etc() .. "/core/core -type f ! -name '*.tar' ! -name '*.gz' 2>/dev/null | head -1")
 					local first_file = io.popen(first_file_cmd):read("*line")
 					if first_file and first_file ~= "" then
-						os.execute(string.format("mv '%s' '/etc/openclash/core/%s' >/dev/null 2>&1", first_file, fp))
+						os.execute(string.format(("mv '%s' '" .. OCI.etc() .. "/core/%s' >/dev/null 2>&1"), first_file, fp))
 					end
 				elseif string.lower(string.sub(meta.file, -3, -1)) == ".gz" then
 					-- gz
 					os.execute(string.format("gzip -fd '%s' >/dev/null 2>&1", archive_path))
 					os.execute(string.format("rm -f '%s' >/dev/null 2>&1", archive_path))
-					local first_file_cmd = "find /etc/openclash/core/core -type f ! -name '*.gz' 2>/dev/null | head -1"
+					local first_file_cmd = ("find " .. OCI.etc() .. "/core/core -type f ! -name '*.gz' 2>/dev/null | head -1")
 					local first_file = io.popen(first_file_cmd):read("*line")
 					if first_file and first_file ~= "" then
-						os.execute(string.format("mv '%s' '/etc/openclash/core/%s' >/dev/null 2>&1", first_file, fp))
+						os.execute(string.format(("mv '%s' '" .. OCI.etc() .. "/core/%s' >/dev/null 2>&1"), first_file, fp))
 					end
 				else
-					os.execute(string.format("mv '%s' '/etc/openclash/core/%s' >/dev/null 2>&1", (core_dir .. meta.file), fp))
+					os.execute(string.format(("mv '%s' '" .. OCI.etc() .. "/core/%s' >/dev/null 2>&1"), (core_dir .. meta.file), fp))
 				end
 
-				os.execute(string.format("chmod 4755 '/etc/openclash/core/%s' >/dev/null 2>&1", fp))
+				os.execute(string.format(("chmod 4755 '" .. OCI.etc() .. "/core/%s' >/dev/null 2>&1"), fp))
 				os.execute(string.format("rm -rf %s >/dev/null 2>&1", core_dir))
-				o.value = translate("File saved to") .. ' "/etc/openclash/core/"'
+				o.value = translate("File saved to") .. (' "' .. OCI.etc() .. '/core/"')
 			elseif fp == "backup-file" then
 				local archive = backup_dir .. meta.file
 				if fs.restore_backup(archive) then
@@ -172,7 +174,7 @@ if HTTP.formvalue("upload") then
 end
 
 local e,a={}
-for t,o in ipairs(fs.glob("/etc/openclash/config/*"))do
+for t,o in ipairs(fs.glob((OCI.etc() .. "/config/*")))do
 a=fs.stat(o)
 if a then
 e[t]={}
@@ -212,19 +214,19 @@ btnis.render=function(o,t,a)
 	Button.render(o,t,a)
 end
 btnis.write=function(a,t)
-	uci:set("openclash", "config", "config_path", "/etc/openclash/config/"..e[t].name)
-	uci:commit("openclash")
+	uci:set(OCI.pkg(), "config", "config_path", (OCI.etc() .. "/config/")..e[t].name)
+	uci:commit(OCI.pkg())
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "config"))
 end
 
 btned=tb:option(Button,"edit",translate("Edit"))
 btned.inputstyle="apply"
 btned.write=function(a,t)
-	local file_path = "/etc/openclash/config/" .. fs.basename(e[t].name)
+	local file_path = (OCI.etc() .. "/config/") .. fs.basename(e[t].name)
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "other-file-edit", "config") .. "?file=" .. HTTP.urlencode(file_path))
 end
 
-btnrn=tb:option(DummyValue,"/etc/openclash/config/",translate("Rename"))
+btnrn=tb:option(DummyValue,(OCI.etc() .. "/config/"),translate("Rename"))
 btnrn.template="openclash/input_rename"
 btnrn.rawhtml = true
 btnrn.render=function(c,t,a)
@@ -253,7 +255,7 @@ actions.render = function(self, t, a)
 	table.insert(self.vallist, translate("Download Config"))
 
 	-- Download Running
-	if NXFS.access("/etc/openclash/"..e[t].name) then
+	if NXFS.access((OCI.etc() .. "/")..e[t].name) then
 		table.insert(self.keylist, "download_run")
 		table.insert(self.vallist, translate("Download Running Config"))
 	end
@@ -272,21 +274,21 @@ btnapply.write = function(self, t)
 	local action = self.map:formvalue("cbid." .. self.map.config .. "." .. t .. ".actions")
 
 	if action == "servers_manage" then
-		local file_path = "/etc/openclash/config/" .. fs.basename(e[t].name)
+		local file_path = (OCI.etc() .. "/config/") .. fs.basename(e[t].name)
 		HTTP.redirect(DISP.build_url("admin", "services", "openclash", "servers") .. "?file=" .. HTTP.urlencode(file_path))
 	elseif action == "copy" then
 		local num = 1
 		while true do
 			num = num + 1
-			if not fs.isfile("/etc/openclash/config/"..fs.filename(e[t].name).."("..num..")"..".yaml") then
-				fs.copy("/etc/openclash/config/"..e[t].name, "/etc/openclash/config/"..fs.filename(e[t].name).."("..num..")"..".yaml")
+			if not fs.isfile((OCI.etc() .. "/config/")..fs.filename(e[t].name).."("..num..")"..".yaml") then
+				fs.copy((OCI.etc() .. "/config/")..e[t].name, (OCI.etc() .. "/config/")..fs.filename(e[t].name).."("..num..")"..".yaml")
 				break
 			end
 		end
 		HTTP.redirect(DISP.build_url("admin", "services", "openclash", "config"))
 	elseif action == "download" then
 		local sPath, sFile, fd, block
-		sPath = "/etc/openclash/config/"..e[t].name
+		sPath = (OCI.etc() .. "/config/")..e[t].name
 		sFile = NXFS.basename(sPath)
 		if fs.isdirectory(sPath) then
 			fd = io.popen('tar -C "%s" -cz .' % {sPath}, "r")
@@ -306,7 +308,7 @@ btnapply.write = function(self, t)
 		HTTP.close()
 	elseif action == "download_run" then
 		local sPath, sFile, fd, block
-		sPath = "/etc/openclash/"..e[t].name
+		sPath = (OCI.etc() .. "/")..e[t].name
 		sFile = NXFS.basename(sPath)
 		if fs.isdirectory(sPath) then
 			fd = io.popen('tar -C "%s" -cz .' % {sPath}, "r")
@@ -327,9 +329,9 @@ btnapply.write = function(self, t)
 	elseif action == "remove" then
 		local file_name = fs.basename(e[t].name)
 		fs.config_refs(file_name)
-		fs.unlink("/etc/openclash/history/"..fs.filename(e[t].name)..".db")
-		fs.unlink("/etc/openclash/"..file_name)
-		local a=fs.unlink("/etc/openclash/config/"..file_name)
+		fs.unlink((OCI.etc() .. "/history/")..fs.filename(e[t].name)..".db")
+		fs.unlink((OCI.etc() .. "/")..file_name)
+		local a=fs.unlink((OCI.etc() .. "/config/")..file_name)
 		default_config_set(fs.basename(e[t].name))
 		if a then table.remove(e,t) end
 		HTTP.redirect(DISP.build_url("admin", "services", "openclash","config"))
@@ -375,7 +377,7 @@ s.addremove = false
 local dconf = "/usr/share/openclash/res/default.yaml"
 local conf_name = fs.basename(conf)
 if not conf_name then conf_name = "config.yaml"  end
-local sconf = "/etc/openclash/"..conf_name
+local sconf = (OCI.etc() .. "/")..conf_name
 
 s.description = align_mid..translate("Current Config")..": "..font_green..bold_on..conf_name..bold_off..font_off..align_mid_off
 
@@ -421,21 +423,21 @@ o = a:option(Button, "Commit", " ")
 o.inputtitle = translate("Commit Settings")
 o.inputstyle = "apply"
 o.write = function()
-	uci:commit("openclash")
+	uci:commit(OCI.pkg())
 end
 
 o = a:option(DummyValue, "Create", " ")
 o.rawhtml = true
 o.template = "openclash/input_file_name"
-o.value = "/etc/openclash/config/"
+o.value = (OCI.etc() .. "/config/")
 
 o = a:option(Button, "Apply", " ")
 o.inputtitle = translate("Apply Settings")
 o.inputstyle = "apply"
 o.write = function()
-	uci:set("openclash", "config", "enable", 1)
-	uci:commit("openclash")
-	SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
+	uci:set(OCI.pkg(), "config", "enable", 1)
+	uci:commit(OCI.pkg())
+	SYS.call((OCI.init() .. " restart >/dev/null 2>&1 &"))
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
 

@@ -29,7 +29,7 @@ DOWNLOAD_FILE_CURL() {
     SECRET_KEY=$5
     CUSTOM_HEADERS=$6
     [ -z "$DOWNLOAD_UA" ] && DOWNLOAD_UA="$DEFAULT_UA"
-    HEADER_TMP="/tmp/openclash_curl_header_$$"
+    HEADER_TMP="/tmp/openclash${OC_SFX}_curl_header_$$"
     DOWNLOAD_TMP="${DOWNLOAD_PATH}.download.$$"
     CACHED_ETAG=$(GET_ETAG_BY_PATH "$FILE_PATH")
     ETAG_HEADER=""

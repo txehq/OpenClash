@@ -63,7 +63,7 @@ begin
       candidates = []
       ppath = pconf["path"].to_s
       candidates << ppath if ppath.start_with?("/")
-      candidates << "/etc/openclash/proxy_provider/#{pname}.yaml"
+      candidates << "#{ENV["OC_ETC"] || "/etc/openclash"}/proxy_provider/#{pname}.yaml"
       candidates.each do |cand|
         next if cand.empty? || !File.exist?(cand)
         begin

@@ -1,4 +1,5 @@
 #!/usr/bin/lua
+local OCI = require "luci.openclash_instance"
 
 require "nixio"
 require "luci.util"
@@ -75,8 +76,8 @@ local function dump_connections(info)
 			tostring(c.chains and c.chains[1]))
 	end
 	if #conn_lines > 0 then
-		local existing = fs.readfile("/tmp/openclash_debug.log") or ""
-		fs.writefile("/tmp/openclash_debug.log", existing .. table.concat(conn_lines))
+		local existing = fs.readfile((OCI.tmp() .. "_debug.log")) or ""
+		fs.writefile((OCI.tmp() .. "_debug.log"), existing .. table.concat(conn_lines))
 	end
 end
 

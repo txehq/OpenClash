@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local proxy_form
 local openclash = "openclash"
@@ -10,7 +12,7 @@ local fs = require "luci.openclash"
 local uci = require "luci.model.uci".cursor()
 
 local p,r={}
-for x,y in ipairs(fs.glob("/etc/openclash/proxy_provider/*"))do
+for x,y in ipairs(fs.glob((OCI.etc() .. "/proxy_provider/*")))do
 r=fs.stat(y)
 if r then
 p[x]={}
@@ -38,7 +40,7 @@ p.inputstyle="apply"
 Button.render(p,x,r)
 end
 btned1.write=function(r,x)
-	local file_path = "/etc/openclash/proxy_provider/" .. fs.basename(p[x].name)
+	local file_path = (OCI.etc() .. "/proxy_provider/") .. fs.basename(p[x].name)
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "other-file-edit", "proxy-providers-file-manage") .. "?file=" .. HTTP.urlencode(file_path))
 end
 
@@ -49,7 +51,7 @@ Button.render(y,x,r)
 end
 btndl1.write = function (r,x)
 	local sPath, sFile, fd, block
-	sPath = "/etc/openclash/proxy_provider/"..p[x].name
+	sPath = (OCI.etc() .. "/proxy_provider/")..p[x].name
 	sFile = NXFS.basename(sPath)
 	if fs.isdirectory(sPath) then
 		fd = io.popen('tar -C "%s" -cz .' % {sPath}, "r")
@@ -80,7 +82,7 @@ p.inputstyle="reset"
 Button.render(p,x,r)
 end
 btnrm1.write=function(r,x)
-local r=fs.unlink("/etc/openclash/proxy_provider/"..luci.openclash.basename(p[x].name))
+local r=fs.unlink((OCI.etc() .. "/proxy_provider/")..luci.openclash.basename(p[x].name))
 if r then table.remove(p,x)end
 return r
 end
@@ -101,13 +103,13 @@ end
 o = a:option(DummyValue, "Create", " ")
 o.rawhtml = true
 o.template = "openclash/input_file_name"
-o.value = "/etc/openclash/proxy_provider/"
+o.value = (OCI.etc() .. "/proxy_provider/")
 
 o = a:option(Button, "Delete_all", " ")
 o.inputtitle = translate("Delete All File")
 o.inputstyle = "remove"
 o.write = function()
-	luci.sys.call("rm -rf /etc/openclash/proxy_provider/* >/dev/null 2>&1")
+	luci.sys.call(("rm -rf " .. OCI.etc() .. "/proxy_provider/* >/dev/null 2>&1"))
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "proxy-providers-file-manage"))
 end
 

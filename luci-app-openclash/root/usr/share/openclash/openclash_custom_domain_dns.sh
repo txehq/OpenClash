@@ -3,13 +3,13 @@
 . /usr/share/openclash/uci.sh
 
 set_lock() {
-   exec 883>"/tmp/lock/openclash_cus_domian.lock" 2>/dev/null
+   exec 883>"/tmp/lock/openclash${OC_SFX}_cus_domian.lock" 2>/dev/null
    flock -x 883 2>/dev/null
 }
 
 del_lock() {
    flock -u 883 2>/dev/null
-   rm -rf "/tmp/lock/openclash_cus_domian.lock"
+   rm -rf "/tmp/lock/openclash${OC_SFX}_cus_domian.lock"
 }
 
 set_lock
@@ -24,7 +24,7 @@ else
 fi
 # 设置 DNSMASQ_CONF_DIR，并去除路径末尾的斜杠
 DNSMASQ_CONF_DIR=${DNSMASQ_CONF_DIR%*/}
-rm -rf ${DNSMASQ_CONF_DIR}/dnsmasq_openclash_custom_domain.conf >/dev/null 2>&1
+rm -rf ${DNSMASQ_CONF_DIR}/dnsmasq_openclash${OC_SFX}_custom_domain.conf >/dev/null 2>&1
 if [ "$(uci_get_config "enable_custom_domain_dns_server")" = "1" ] && [ "$(uci_get_config "enable_redirect_dns")" = "1" ]; then
    LOG_OUT "Setting Secondary DNS Server List..."
 
@@ -33,9 +33,9 @@ if [ "$(uci_get_config "enable_custom_domain_dns_server")" = "1" ] && [ "$(uci_g
       custom_domain_dns_server="114.114.114.114"
    }
 
-   if [ -s "/etc/openclash/custom/openclash_custom_domain_dns.list" ]; then
+   if [ -s "${OC_ETC}/custom/openclash_custom_domain_dns.list" ]; then
       mkdir -p ${DNSMASQ_CONF_DIR}
-      awk -v tag="$custom_domain_dns_server" '!/^$/&&!/^#/{printf("server=/%s/"'tag'"\n",$0)}' /etc/openclash/custom/openclash_custom_domain_dns.list >>${DNSMASQ_CONF_DIR}/dnsmasq_openclash_custom_domain.conf 2>/dev/null
+      awk -v tag="$custom_domain_dns_server" '!/^$/&&!/^#/{printf("server=/%s/"'tag'"\n",$0)}' ${OC_ETC}/custom/openclash_custom_domain_dns.list >>${DNSMASQ_CONF_DIR}/dnsmasq_openclash${OC_SFX}_custom_domain.conf 2>/dev/null
    fi
 fi
 

@@ -58,6 +58,8 @@ define Build/Prepare
 	sed -i 's|@OPENCLASH_VERSION@|$(PKG_VERSION)|g' $(PKG_BUILD_DIR)/luasrc/openclash.lua $(PKG_BUILD_DIR)/luasrc/view/openclash/*.htm
 	$(foreach po,$(wildcard ${CURDIR}/po/zh-cn/*.po), \
 		po2lmo $(po) $(PKG_BUILD_DIR)/$(patsubst %.po,%.lmo,$(notdir $(po)));)
+	# pristine UCI file new instances start from (TXE-12019)
+	cp -f $(PKG_BUILD_DIR)/root/etc/config/openclash $(PKG_BUILD_DIR)/root/usr/share/openclash/res/default.uci
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/openclash
 	chmod -R 0755 $(PKG_BUILD_DIR)/root/usr/share/openclash/
 	exit 0
@@ -74,6 +76,16 @@ endef
 
 define Package/$(PKG_NAME)/preinst
 #!/bin/sh
+	# instances 2..9 (TXE-12019): postrm deletes them, uci-defaults restores this copy
+	if [ ! -d "/tmp/openclash_instances.bak" ]; then
+		for n in 2 3 4 5 6 7 8 9; do
+			[ -f "/etc/config/openclash_$$n" ] || continue
+			mkdir -p "/tmp/openclash_instances.bak/$$n"
+			cp -f "/etc/config/openclash_$$n" "/tmp/openclash_instances.bak/$$n/uci"
+			[ -d "/etc/openclash_$$n" ] && cp -a "/etc/openclash_$$n" "/tmp/openclash_instances.bak/$$n/home"
+			[ -e "/etc/init.d/openclash_$$n" ] && "/etc/init.d/openclash_$$n" enabled && touch "/tmp/openclash_instances.bak/$$n/enabled"
+		done
+	fi
 	if [ -f "/etc/config/openclash" ] && [ ! -f "/tmp/openclash.bak" ]; then
 		cp -f "/etc/config/openclash" "/tmp/openclash.bak" >/dev/null 2>&1
 		cp -rf "/etc/openclash" "/tmp/openclash" >/dev/null 2>&1
@@ -90,6 +102,19 @@ endef
 
 define Package/$(PKG_NAME)/prerm
 #!/bin/sh
+	# instances 2..9 (TXE-12019): postrm deletes them, uci-defaults restores this copy
+	if [ ! -d "/tmp/openclash_instances.bak" ]; then
+		for n in 2 3 4 5 6 7 8 9; do
+			[ -f "/etc/config/openclash_$$n" ] || continue
+			mkdir -p "/tmp/openclash_instances.bak/$$n"
+			cp -f "/etc/config/openclash_$$n" "/tmp/openclash_instances.bak/$$n/uci"
+			[ -d "/etc/openclash_$$n" ] && cp -a "/etc/openclash_$$n" "/tmp/openclash_instances.bak/$$n/home"
+			[ -e "/etc/init.d/openclash_$$n" ] && "/etc/init.d/openclash_$$n" enabled && touch "/tmp/openclash_instances.bak/$$n/enabled"
+		done
+	fi
+	for n in 2 3 4 5 6 7 8 9; do
+		[ -e "/etc/init.d/openclash_$$n" ] && /etc/init.d/openclash_$$n stop 2>/dev/null
+	done
 	[ -n "$(pidof clash)" ] && /etc/init.d/openclash stop 2>/dev/null
 	if [ -f "/etc/config/openclash" ] && [ ! -f "/tmp/openclash.bak" ]; then
 		cp -f "/etc/config/openclash" "/tmp/openclash.bak" >/dev/null 2>&1
@@ -110,6 +135,11 @@ define Package/$(PKG_NAME)/postrm
 	fi
 	DNSMASQ_CONF_DIR=$${DNSMASQ_CONF_DIR%*/}
 	rm -rf /etc/openclash >/dev/null 2>&1
+	for n in 2 3 4 5 6 7 8 9; do
+		[ -e "/etc/init.d/openclash_$$n" ] && /etc/init.d/openclash_$$n disable >/dev/null 2>&1
+		rm -rf "/etc/openclash_$$n" "/etc/config/openclash_$$n" "/etc/init.d/openclash_$$n" "/usr/share/ucitrack/luci-app-openclash_$$n.json" >/dev/null 2>&1
+		uci -q delete firewall.openclash_$$n
+	done
 	rm -rf /etc/config/openclash >/dev/null 2>&1
 	rm -rf /tmp/openclash.log >/dev/null 2>&1
 	rm -rf /tmp/openclash_start.log >/dev/null 2>&1

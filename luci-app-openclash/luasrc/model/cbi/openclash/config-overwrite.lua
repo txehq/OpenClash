@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local NXFS = require "nixio.fs"
 local SYS = require "luci.sys"
@@ -15,10 +17,10 @@ font_off = [[</b>]]
 bold_on = [[<strong>]]
 bold_off = [[</strong>]]
 
-local op_mode = string.sub(luci.sys.exec('uci get openclash.config.operation_mode 2>/dev/null'),0,-2)
+local op_mode = string.sub(luci.sys.exec('uci get ' .. OCI.pkg() .. '.config.operation_mode 2>/dev/null'),0,-2)
 if not op_mode then op_mode = "redir-host" end
 local lan_ip = fs.lanip()
-m = Map("openclash", translate("Overwrite Settings"))
+m = Map(OCI.pkg(), translate("Overwrite Settings"))
 m.pageaction = false
 m.description = translate("Note: To restore the default configuration, try accessing:").." <a href='javascript:void(0)' onclick='javascript:restore_config(this)'>http://"..lan_ip.."/cgi-bin/luci/admin/services/openclash/restore</a>"..
 "<br/>"..font_green..translate("For More Useful Meta Core Functions Go Wiki")..": "..font_off.."<a href='javascript:void(0)' onclick='javascript:return winOpen(\"https://wiki.metacubex.one/\")'>"..translate("https://wiki.metacubex.one/").."</a>"
@@ -95,6 +97,7 @@ o.default = "7874"
 o.datatype = "port"
 o.rmempty = false
 o.description = translate("Please Make Sure Ports Available")
+o.validate = OCI.port_validator(OCI.current(), o.validate)
 
 o = s:taboption("settings", Value, "proxy_port")
 o.title = translate("Redir Port")
@@ -102,6 +105,7 @@ o.default = "7892"
 o.datatype = "port"
 o.rmempty = false
 o.description = translate("Please Make Sure Ports Available")
+o.validate = OCI.port_validator(OCI.current(), o.validate)
 
 o = s:taboption("settings", Value, "tproxy_port")
 o.title = translate("TProxy Port")
@@ -109,6 +113,7 @@ o.default = "7895"
 o.datatype = "port"
 o.rmempty = false
 o.description = translate("Please Make Sure Ports Available")
+o.validate = OCI.port_validator(OCI.current(), o.validate)
 
 o = s:taboption("settings", Value, "http_port")
 o.title = translate("HTTP(S) Port")
@@ -116,6 +121,7 @@ o.default = "7890"
 o.datatype = "port"
 o.rmempty = false
 o.description = translate("Please Make Sure Ports Available")
+o.validate = OCI.port_validator(OCI.current(), o.validate)
 
 o = s:taboption("settings", Value, "socks_port")
 o.title = translate("SOCKS5 Port")
@@ -123,6 +129,7 @@ o.default = "7891"
 o.datatype = "port"
 o.rmempty = false
 o.description = translate("Please Make Sure Ports Available")
+o.validate = OCI.port_validator(OCI.current(), o.validate)
 
 o = s:taboption("settings", Value, "mixed_port")
 o.title = translate("Mixed Port")
@@ -130,6 +137,7 @@ o.default = "7893"
 o.datatype = "port"
 o.rmempty = false
 o.description = translate("Please Make Sure Ports Available")
+o.validate = OCI.port_validator(OCI.current(), o.validate)
 
 ---- DNS Settings
 
@@ -183,14 +191,14 @@ custom_fallback_filter.wrap = "off"
 custom_fallback_filter:depends("custom_fallback_filter", "1")
 
 function custom_fallback_filter.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_fallback_filter.yaml") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_fallback_filter.yaml")) or ""
 end
 function custom_fallback_filter.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_fallback_filter.yaml")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_fallback_filter.yaml"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_fallback_filter.yaml", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_fallback_filter.yaml"), value)
 		end
 	end
 	return true
@@ -216,14 +224,14 @@ custom_fake_black.wrap = "off"
 custom_fake_black:depends("custom_fakeip_filter", "1")
 
 function custom_fake_black.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_fake_filter.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_fake_filter.list")) or ""
 end
 function custom_fake_black.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_fake_filter.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_fake_filter.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_fake_filter.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_fake_filter.list"), value)
 		end
 	end
 	return true
@@ -241,14 +249,14 @@ custom_domain_dns_policy.wrap = "off"
 custom_domain_dns_policy:depends("custom_name_policy", "1")
 
 function custom_domain_dns_policy.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_domain_dns_policy.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_domain_dns_policy.list")) or ""
 end
 function custom_domain_dns_policy.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_domain_dns_policy.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_domain_dns_policy.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_domain_dns_policy.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_domain_dns_policy.list"), value)
 		end
 	end
 	return true
@@ -265,14 +273,14 @@ custom_proxy_server_dns_policy.wrap = "off"
 custom_proxy_server_dns_policy:depends("custom_proxy_server_policy", "1")
 
 function custom_proxy_server_dns_policy.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_proxy_server_dns_policy.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_proxy_server_dns_policy.list")) or ""
 end
 function custom_proxy_server_dns_policy.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_proxy_server_dns_policy.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_proxy_server_dns_policy.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_proxy_server_dns_policy.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_proxy_server_dns_policy.list"), value)
 		end
 	end
 	return true
@@ -289,14 +297,14 @@ custom_hosts.wrap = "off"
 custom_hosts:depends("custom_host", "1")
 
 function custom_hosts.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_hosts.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_hosts.list")) or ""
 end
 function custom_hosts.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_hosts.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_hosts.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_hosts.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_hosts.list"), value)
 		end
 	end
 	return true
@@ -357,14 +365,14 @@ sniffer_custom.rows = 20
 sniffer_custom.wrap = "off"
 
 function sniffer_custom.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_sniffer.yaml") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_sniffer.yaml")) or ""
 end
 function sniffer_custom.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_sniffer.yaml")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_sniffer.yaml"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_sniffer.yaml", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_sniffer.yaml"), value)
 		end
 	end
 	return true
@@ -427,13 +435,13 @@ o.default = "https://github.com/vernesong/mihomo/releases/download/LightGBM-Mode
 o:depends("lgbm_auto_update", "1")
 
 o = s:taboption("smart", Button, translate("Model Update"))
-o.description = translate("Current Version:").." "..font_green..bold_on..translate(fs.get_resourse_mtime("/etc/openclash/Model.bin"))..bold_off..font_off
+o.description = translate("Current Version:").." "..font_green..bold_on..translate(fs.get_resourse_mtime((OCI.etc() .. "/Model.bin")))..bold_off..font_off
 o.title = translate("Update Model")
 o.inputtitle = translate("Check And Update")
 o.inputstyle = "reload"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
 	SYS.call("/usr/share/openclash/openclash_lgbm.sh >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
@@ -458,14 +466,14 @@ custom_rules.rows = 20
 custom_rules.wrap = "off"
 
 function custom_rules.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_rules.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_rules.list")) or ""
 end
 function custom_rules.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_rules.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_rules.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_rules.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_rules.list"), value)
 		end
 	end
 	return true
@@ -479,14 +487,14 @@ custom_rules_2.rows = 20
 custom_rules_2.wrap = "off"
 
 function custom_rules_2.cfgvalue(self, section)
-	return fs.readfile("/etc/openclash/custom/openclash_custom_rules_2.list") or ""
+	return fs.readfile((OCI.etc() .. "/custom/openclash_custom_rules_2.list")) or ""
 end
 function custom_rules_2.write(self, section, value)
 	if value then
 		value = value:gsub("\r\n?", "\n")
-		local old_value = fs.readfile("/etc/openclash/custom/openclash_custom_rules_2.list")
+		local old_value = fs.readfile((OCI.etc() .. "/custom/openclash_custom_rules_2.list"))
 		if value ~= old_value then
-			fs.writefile("/etc/openclash/custom/openclash_custom_rules_2.list", value)
+			fs.writefile((OCI.etc() .. "/custom/openclash_custom_rules_2.list"), value)
 		end
 	end
 	return true
@@ -504,7 +512,7 @@ function ds.create(self, section)
 	if sid then
 		local name = HTTP.formvalue("cbi.cts.tagname.".. self.config .. "." .. self.sectiontype)
 		if name and #name > 0 then
-			self.map.uci:set("openclash", sid, "group", name)
+			self.map.uci:set(OCI.pkg(), sid, "group", name)
 		end
 		HTTP.redirect(ds.extedit % sid)
 		return
@@ -595,16 +603,16 @@ o = a:option(Button, "Commit", " ")
 o.inputtitle = translate("Commit Settings")
 o.inputstyle = "apply"
 o.write = function()
-	m.uci:commit("openclash")
+	m.uci:commit(OCI.pkg())
 end
 
 o = a:option(Button, "Apply", " ")
 o.inputtitle = translate("Apply Settings")
 o.inputstyle = "apply"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
-	SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
+	SYS.call((OCI.init() .. " restart >/dev/null 2>&1 &"))
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
 

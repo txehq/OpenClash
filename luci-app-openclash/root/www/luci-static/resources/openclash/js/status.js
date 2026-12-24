@@ -1,3 +1,8 @@
+// Home of the OpenClash instance this page edits: the oc_instance cookie (TXE-12019).
+var OC_ETC = (function () {
+    var m = document.cookie.match(/(?:^|;\s*)oc_instance=([2-9])(?:;|$)/);
+    return m ? '/etc/openclash_' + m[1] : '/etc/openclash';
+})();
 // Extracted from luasrc/view/openclash/status.htm - edit this file, not the template.
 // <%:Message%> markers and <%=...%> islands are compiled server-side by the "openclash/translate_js" controller action.
 
@@ -1787,7 +1792,7 @@ var ocLang = window.ocLang || '';
                     ocAlert('<%:Failed to load the interface, please refresh the page and try again%>');
                     return;
                 }
-                ConfigEditor.currentConfigFile = '/etc/openclash/overwrite/' + name;
+                ConfigEditor.currentConfigFile = OC_ETC + '/overwrite/' + name;
                 ConfigEditor.isOverwrite = true;
                 ConfigEditor.showOverwrite();
             };

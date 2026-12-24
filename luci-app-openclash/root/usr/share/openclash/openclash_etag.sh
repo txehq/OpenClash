@@ -1,7 +1,8 @@
 #!/bin/sh
+. $IPKG_INSTROOT/usr/share/openclash/instance.sh
 # ETag Cache Management Library
 
-ETAG_CACHE="/etc/openclash/history/etag"
+ETAG_CACHE="${OC_ETC}/history/etag"
 
 # 根据 path 读取时间戳
 GET_ETAG_TIMESTAMP_BY_PATH() {

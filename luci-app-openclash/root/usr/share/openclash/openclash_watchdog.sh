@@ -3,9 +3,11 @@
 . /lib/functions.sh
 . /usr/share/openclash/openclash_ps.sh
 . /usr/share/openclash/uci.sh
+# nft() maps localnetwork, openclash_upnp... to the ocN_ names of instance N (TXE-12019)
+. /usr/share/openclash/nft.sh
 
-LOG_FILE="/tmp/openclash.log"
-CLASH="/etc/openclash/clash"
+LOG_FILE="/tmp/openclash${OC_SFX}.log"
+CLASH="${OC_ETC}/clash"
 CFG_UPDATE_INT=0
 SKIP_PROXY_ADDRESS=1
 SKIP_PROXY_ADDRESS_INTERVAL=30
@@ -15,7 +17,9 @@ STREAM_AUTO_SELECT=0
 FIREWALL_RELOAD=0
 MAX_FIREWALL_RELOAD=3
 FW4=$(command -v fw4)
-PROXY_FWMARK="0x162"
+# fwmark and route table of this instance: 0x162 (354) + N - 1, as in the init (TXE-12019)
+PROXY_FWMARK=$(printf "0x%x" $((0x162 + OC_INSTANCE - 1)))
+PROXY_ROUTE_TABLE=$((0x162 + OC_INSTANCE - 1))
 
 ## Skip Proxies Address
 skip_proxies_address()
@@ -33,13 +37,13 @@ def write_ips_set(ips)
       next if ip.nil? or ip.empty?
       if ip.match(REG4) then
          if firewall_v == 'nft' then
-            set_commands << 'nft add element inet fw4 localnetwork { \"' + ip + '\" } 2>/dev/null'
+            set_commands << 'nft add element inet fw4 ${OC_NFT_PFX}localnetwork { \"' + ip + '\" } 2>/dev/null'
          else
             set_commands << 'ipset add localnetwork \"' + ip + '\" 2>/dev/null'
          end
       elsif ip.match(REG6) then
          if firewall_v == 'nft' then
-            set_commands << 'nft add element inet fw4 localnetwork6 { \"' + ip + '\" } 2>/dev/null'
+            set_commands << 'nft add element inet fw4 ${OC_NFT_PFX}localnetwork6 { \"' + ip + '\" } 2>/dev/null'
          else
             set_commands << 'ipset add localnetwork6 \"' + ip + '\" 2>/dev/null'
          end
@@ -73,7 +77,7 @@ begin
    if Value.key?('proxy-providers') and not Value['proxy-providers'].nil?
       Value['proxy-providers'].each do |name, provider|
          if provider.key?('path') and not provider['path'].empty?
-            path = provider['path'].start_with?('./') ? '/etc/openclash/' + provider['path'][2..-1] : provider['path']
+            path = provider['path'].start_with?('./') ? '${OC_ETC}/' + provider['path'][2..-1] : provider['path']
             if File.exist?(path)
                file_is_age_encrypted = File.read(path, 512).include?('BEGIN AGE ENCRYPTED FILE') rescue false
                begin
@@ -145,8 +149,8 @@ begin
 
    if not domains_to_resolve.empty?
       host = '127.0.0.1'
-      port = IO.popen('uci -q get openclash.config.cn_port').read.strip
-      pw = IO.popen('uci -q get openclash.config.dashboard_password').read.strip
+      port = IO.popen('uci -q get ${OC_UCI}.config.cn_port').read.strip
+      pw = IO.popen('uci -q get ${OC_UCI}.config.dashboard_password').read.strip
 
       ips_mutex = Mutex.new
       queue = Queue.new
@@ -190,7 +194,7 @@ end" 2>/dev/null >> $LOG_FILE
 
 while :;
 do
-   CONFIG_FILE="/etc/openclash/$(uci_get_config "config_path" |awk -F '/' '{print $5}' 2>/dev/null)"
+   CONFIG_FILE="${OC_ETC}/$(uci_get_config "config_path" |awk -F '/' '{print $5}' 2>/dev/null)"
    ipv6_enable=$(uci_get_config "ipv6_enable" || echo 0)
    enable_redirect_dns=$(uci_get_config "enable_redirect_dns")
    dns_port=$(uci_get_config "dns_port")
@@ -224,25 +228,25 @@ do
    upnp_lease_file=$(uci -q get upnpd.config.upnp_lease_file)
 
 #wait for core start complete
-while ( [ -n "$(unify_ps_pids "/etc/init.d/openclash")" ] )
+while ( [ -n "$(unify_ps_pids "${OC_INIT} ")" ] )
 do
    sleep 1
 done >/dev/null 2>&1
 
 #check the clash service status
-CORE_JSON=$(ubus call service list '{"name":"openclash"}' 2>/dev/null)
+CORE_JSON=$(ubus call service list "{\"name\":\"$OC_SERVICE\"}" 2>/dev/null)
 if [ -n "$CORE_JSON" ]; then
    # stop signals the watchdog itself, this exits it when the core vanished otherwise
-   if [ -z "$(echo "$CORE_JSON" | jsonfilter -e '@.openclash.instances.openclash')" ]; then
+   if [ -z "$(echo "$CORE_JSON" | jsonfilter -e "@.${OC_SERVICE}.instances.openclash")" ]; then
       LOG_WATCHDOG "OpenClash Service Not Running, Exit..."
       exit 0
    fi
    # procd drops the respawn table once it gave up on the core (crash loop)
-   if [ "$(echo "$CORE_JSON" | jsonfilter -e '@.openclash.instances.openclash.running')" != "true" ] \
-      && [ -z "$(echo "$CORE_JSON" | jsonfilter -e '@.openclash.instances.openclash.respawn.retry')" ]; then
-      uci -q set openclash.config.enable=0
-      uci -q commit openclash
-      /etc/init.d/openclash stop >/dev/null 2>&1
+   if [ "$(echo "$CORE_JSON" | jsonfilter -e "@.${OC_SERVICE}.instances.openclash.running")" != "true" ] \
+      && [ -z "$(echo "$CORE_JSON" | jsonfilter -e "@.${OC_SERVICE}.instances.openclash.respawn.retry")" ]; then
+      uci -q set ${OC_UCI}.config.enable=0
+      uci -q commit ${OC_UCI}
+      ${OC_INIT} stop >/dev/null 2>&1
       exit 0
    fi
 fi
@@ -251,9 +255,9 @@ fi
    /usr/share/openclash/openclash_history_get.sh
 
 ## Log File Size Manage:
-   LOGSIZE=`ls -l /tmp/openclash.log |awk '{print int($5/1024)}'`
+   LOGSIZE=`ls -l /tmp/openclash${OC_SFX}.log |awk '{print int($5/1024)}'`
    if [ "$LOGSIZE" -gt "$log_size" ]; then
-      : > /tmp/openclash.log
+      : > /tmp/openclash${OC_SFX}.log
       LOG_WATCHDOG "Log Size Limit, Clean Up All Log Records..."
    fi
 
@@ -274,12 +278,12 @@ fi
       if ([ "$nat_last_line" != "$nat_op_line" ] && [ -n "$nat_op_line" ]) || ([ "$man_last_line" != "$man_op_line" ] && [ -n "$man_op_line" ]); then
          ## 转发顺序检查
          LOG_WATCHDOG "Setting Firewall For Rules Order..."
-         /etc/init.d/openclash reload "firewall"
+         ${OC_INIT} reload "firewall"
          let FIREWALL_RELOAD++
-      elif [ -n "$(ip link show utun 2>/dev/null)" ] && [ -n "$(ip rule show 2>/dev/null | grep "fwmark $PROXY_FWMARK")" ] && [ -z "$(ip route list table 354)" ]; then
+      elif [ -n "$(ip link show utun 2>/dev/null)" ] && [ -n "$(ip rule show 2>/dev/null | grep "fwmark $PROXY_FWMARK")" ] && [ -z "$(ip route list table $PROXY_ROUTE_TABLE)" ]; then
          ## 路由表检查
          LOG_WATCHDOG "Setting Firewall For IP Rules Table Recreate..."
-         /etc/init.d/openclash reload "firewall"
+         ${OC_INIT} reload "firewall"
          let FIREWALL_RELOAD++
       else
          FIREWALL_RELOAD=0

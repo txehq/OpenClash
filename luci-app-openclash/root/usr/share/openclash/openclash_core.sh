@@ -56,11 +56,11 @@ RELEASE_BRANCH=$(uci_get_config "release_branch" || echo "master")
 if [ -z "$DIRECT_CORE_URL" ]; then
    lua /usr/share/openclash/openclash_version.lua "$github_address_mod" 2>/dev/null
    if [ "$CORE_TYPE" = "Oix" ]; then
-      CORE_LV=$(jsonfilter -i /tmp/openclash_version_history.json -e "@.oix.ver" 2>/dev/null)
+      CORE_LV=$(jsonfilter -i /tmp/openclash${OC_SFX}_version_history.json -e "@.oix.ver" 2>/dev/null)
    elif [ "$CORE_TYPE" = "Smart" ]; then
-      CORE_LV=$(jsonfilter -i /tmp/openclash_version_history.json -e "@.${RELEASE_BRANCH}.latest.core_smart" 2>/dev/null)
+      CORE_LV=$(jsonfilter -i /tmp/openclash${OC_SFX}_version_history.json -e "@.${RELEASE_BRANCH}.latest.core_smart" 2>/dev/null)
    else
-      CORE_LV=$(jsonfilter -i /tmp/openclash_version_history.json -e "@.${RELEASE_BRANCH}.latest.core_meta" 2>/dev/null)
+      CORE_LV=$(jsonfilter -i /tmp/openclash${OC_SFX}_version_history.json -e "@.${RELEASE_BRANCH}.latest.core_meta" 2>/dev/null)
    fi
    if [ -z "$CORE_LV" ]; then
       LOG_ERROR "【"$CORE_TYPE"】Core Version Check Error, Please Try Again Later..."

@@ -1,4 +1,5 @@
 #!/usr/bin/lua
+local OCI = require "luci.openclash_instance"
 
 -- Probe status:
 -- 0 = reset / not tested
@@ -24,7 +25,7 @@ local tested_set = {}
 local proxy_index = {}
 local group_set = {}
 local config_cache = {}
-local unlock_cache_file = "/etc/openclash/history/streaming_unlock_cache"
+local unlock_cache_file = (OCI.etc() .. "/history/streaming_unlock_cache")
 local unlock_cache_info = {}
 
 -- MSG holds every fixed log fragment. Fragments outside the 【】 markers are

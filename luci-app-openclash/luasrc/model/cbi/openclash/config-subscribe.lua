@@ -1,3 +1,5 @@
+local OCI = require "luci.openclash_instance"
+OCI.bind()
 
 local m, s, o
 local openclash = "openclash"
@@ -14,7 +16,7 @@ font_off = [[</b>]]
 bold_on = [[<strong>]]
 bold_off = [[</strong>]]
 
-m = Map("openclash", translate("Config Subscribe"))
+m = Map(OCI.pkg(), translate("Config Subscribe"))
 m.pageaction = false
 
 s = m:section(TypedSection, "openclash")
@@ -132,15 +134,15 @@ o = a:option(Button, "Commit", " ")
 o.inputtitle = translate("Commit Settings")
 o.inputstyle = "apply"
 o.write = function()
-	m.uci:commit("openclash")
+	m.uci:commit(OCI.pkg())
 end
 
 o = a:option(Button, "Apply", " ")
 o.inputtitle = translate("Update Config")
 o.inputstyle = "apply"
 o.write = function()
-	m.uci:set("openclash", "config", "enable", 1)
-	m.uci:commit("openclash")
+	m.uci:set(OCI.pkg(), "config", "enable", 1)
+	m.uci:commit(OCI.pkg())
 	SYS.call("/usr/share/openclash/openclash.sh >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
