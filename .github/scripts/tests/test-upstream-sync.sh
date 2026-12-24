@@ -287,6 +287,7 @@ t_guard_always_needs_its_own_guard() {
 
 t_guard_status_functions_any_case() {
   local fn
+  # shellcheck disable=SC2016  # ${{ }} is a GitHub expression, kept literal
   for fn in 'ALWAYS()' 'success()' '${{ !Cancelled() }}'; do
     rm -rf "$T/wf"
     wf a.yml "on: push
