@@ -105,13 +105,13 @@ def matching_paren(expr):
 
 
 def has_direct_guard(cond):
-    raw = cond.strip()
-    # one plain expression, or exactly one ${{ }} around all of it; anything else is not a guard
-    if raw.startswith("${{"):
-        if not raw.endswith("}}") or raw.count("${{") != 1 or raw.count("}}") != 1:
+    # One plain expression, or exactly one ${{ }} around all of it, with nothing outside it:
+    # GitHub treats any other value with ${{ }} in it (" ${{ x }}", a block scalar's trailing
+    # newline) as a string template, and a non-empty string is true. So it is not a guard.
+    if "${{" in cond or "}}" in cond:
+        if not (cond.startswith("${{") and cond.endswith("}}")
+                and cond.count("${{") == 1 and cond.count("}}") == 1):
             return False
-    elif "${{" in raw or "}}" in raw:
-        return False
     expr = unwrap(cond)
     if len(split_top(expr, "||")) != 1:
         return False

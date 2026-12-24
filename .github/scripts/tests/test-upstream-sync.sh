@@ -310,6 +310,15 @@ t_guard_split_expressions_are_not_a_guard() {
   wf a.yml $'on: push\njobs:\n  j:\n    if: ${{ always() }} && ${{ github.repository == \'vernesong/OpenClash\' }}\n    runs-on: x\n    steps: [{run: a}]'
   guard_check "$T/wf"
   [ "$RC" = 1 ] || { cat "$T/out"; fail "two \${{ }} expressions in one if: passed"; }
+  # text outside the one expression makes the value a string template, which is always true
+  rm -rf "$T/wf"
+  wf a.yml $'on: push\njobs:\n  j:\n    if: " ${{ github.repository == \'vernesong/OpenClash\' }}"\n    runs-on: x\n    steps: [{run: a}]'
+  guard_check "$T/wf"
+  [ "$RC" = 1 ] || { cat "$T/out"; fail "a guard with a leading space passed"; }
+  rm -rf "$T/wf"
+  wf a.yml $'on: push\njobs:\n  j:\n    if: |\n      ${{ github.repository == \'vernesong/OpenClash\' }}\n    runs-on: x\n    steps: [{run: a}]'
+  guard_check "$T/wf"
+  [ "$RC" = 1 ] || { cat "$T/out"; fail "a guard in a block scalar (trailing newline) passed"; }
 }
 
 t_guard_new_file_and_bad_yaml() {
