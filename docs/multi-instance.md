@@ -152,9 +152,19 @@ It runs:
   reboot or `fw4 reload` regenerates the same sets and rules through the same
   code.
 
+An instance N whose core runs but whose source set is gone (a firewall reload
+deletes the instance's rules and sets, then adds them again) still counts as up:
+an apply-ranges at that moment (another instance's start, a Save & Apply, a
+`fw4 reload`) keeps its UCI sources in instance 1's exclusions. Only the stop
+of that instance gives them back: it writes `/tmp/lock/openclash_N.stopped`
+before its rules go, so every apply-ranges from then on, its own or another's,
+leaves its sources to instance 1 although its core still runs a moment; its next
+start removes the file (TXE-13008).
+
 `check-ranges` compares the live firewall with what a full regeneration would
 produce: each running instance's `openclash_src` elements against its UCI list,
-the exclusion sets against the live source sets of the running instances, the
+the exclusion sets against the live source sets of the running instances (the UCI
+list of one whose core runs while it rebuilds its rules), the
 place of the exclusion rules (first in each chain, once per family), and the guard
 of every chosen base-chain rule of every instance (so a rule added upstream later
 without one shows up). It prints one `DRIFT:` line per difference and exits 1, or

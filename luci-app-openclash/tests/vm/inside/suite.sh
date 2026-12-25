@@ -105,16 +105,16 @@ part_suite() {
 
 part_catchall() {
    prep; hot_install
-   echo "== run-catchall: c01, a client of instance 2 resolving on port 53, then c02-c06"
+   echo "== run-catchall: c01, a client of instance 2 resolving on port 53, then c02-c07"
    local out out2 miss=""
    step run-catchall ca1 1200 "sh /root/mi-tests/run-catchall.sh c01_base_guard"; out=$OUT
    client-test.sh ocB 53 f1-dns 2>&1 | tail -2
-   step run-catchall ca2 1800 "env CA_SETUP=0 sh /root/mi-tests/run-catchall.sh c02_down_instance c03_reload_keeps c05_self_overlap c06_v6_drift"; out2=$OUT
+   step run-catchall ca2 1800 "env CA_SETUP=0 sh /root/mi-tests/run-catchall.sh c02_down_instance c03_reload_keeps c05_self_overlap c06_v6_drift c07_apply_mid_reload"; out2=$OUT
    grep -qE '^(PASS|FAIL) c01:' <<< "$out" || miss="$miss c01"
-   for c in c02 c03 c05 c06; do grep -qE "^(PASS|FAIL) $c:" <<< "$out2" || miss="$miss $c"; done
+   for c in c02 c03 c05 c06 c07; do grep -qE "^(PASS|FAIL) $c:" <<< "$out2" || miss="$miss $c"; done
    local f=$(( $(count '^FAIL' "$out") + $(count '^FAIL' "$out2") )) p=$(( $(count '^PASS' "$out") + $(count '^PASS' "$out2") ))
    if grep -q '^DONE failures=0$' <<< "$out" && grep -q '^DONE failures=0$' <<< "$out2" && [ -z "$miss" ] && [ "$f" = 0 ]; then
-      result PASS run-catchall "$p PASS, 0 FAIL, c01 c02 c03 c05 c06 all reported"
+      result PASS run-catchall "$p PASS, 0 FAIL, c01 c02 c03 c05 c06 c07 all reported"
    else result FAIL run-catchall "$p PASS, $f FAIL${miss:+, not reported:$miss}"; fi
 }
 

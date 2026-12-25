@@ -17,6 +17,8 @@
 #   (ip6 saddr @openclash_excl6 in the IPv6 chains), like upstream's lan_ac return rules.
 #   The sets hold what the live source sets of the instances that are up hold, so instance 1
 #   never takes the sources a running instance serves, even when a list in UCI is refused.
+#   An instance whose core runs while it rebuilds its rules (a reload: no source set for a
+#   moment) keeps its UCI sources in them; only its stop gives them back (TXE-13008).
 #   Its own rules directly in fw4's base chains (DNS hijack, QUIC and ICMP rejects, its
 #   jumps: the choice is OC_GUARD_AWK of nft.sh) carry "ip saddr != @openclash_excl" or
 #   "ip6 saddr != @openclash_excl6" then; a rule that lacks it gets it by "replace rule",
@@ -83,11 +85,23 @@ oc_inst1_catch_all() {
 }
 
 # what the live source sets of the up instances 2..9 hold, one element per line
+# instance n (2..9) rebuilds its rules: its core runs, but its source set is gone (revert_firewall
+# of a reload or of a fw4 reload, until set_firewall adds it again), and it is not stopping for
+# good (its stop writes /tmp/lock/openclash_n.stopped before its rules go, its next start
+# removes it). Its UCI sources stay excluded from instance 1 meanwhile: its core still serves
+# them (TXE-13008)
+oc_rebuilding() {
+   [ "$1" != 1 ] && [ ! -e "/tmp/lock/openclash_$1.stopped" ] && [ -n "$(oc_core_pids "$1")" ]
+}
+
 oc_claimed_live() {
-   local n
+   local n c
    for n in $(oc_ranges_instances); do
       [ "$n" = 1 ] && continue
-      oc_has_set "oc${n}_openclash_src" || continue
+      if ! oc_has_set "oc${n}_openclash_src"; then
+         oc_rebuilding "$n" && for c in $(oc_cidrs "$n"); do echo "$c"; done
+         continue
+      fi
       oc_set_elems "oc${n}_openclash_src"
       oc_set_elems "oc${n}_openclash_src6"
    done
@@ -258,7 +272,10 @@ oc_apply_ranges_batch() {
    local n p cidrs c claimed="" add
    for n in $(oc_ranges_instances); do
       p=$(oc_pfx "$n")
-      oc_has_set "${p}openclash_src" || continue
+      if ! oc_has_set "${p}openclash_src"; then
+         oc_rebuilding "$n" && claimed="$claimed $(oc_cidrs "$n")"
+         continue
+      fi
       cidrs=$(oc_cidrs "$n")
       add=0
       if [ "$OC_RANGES_ELEMS" = 0 ]; then
