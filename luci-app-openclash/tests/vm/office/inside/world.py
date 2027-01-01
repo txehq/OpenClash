@@ -5,7 +5,7 @@ On the container's loopback, which the VM reaches through qemu's user network (o
 adds the addresses):
   203.0.113.200      HTTP :80 answers "exit=<peer address>", TCP echo :7007, UDP echo :7008 answers
                      "exit=<peer address> <data>"
-  203.0.113.210      DNS :53 (UDP, TCP) for the names in NAMES, NXDOMAIN for the rest
+  203.0.113.210-212  DNS :53 (UDP, TCP) for the names in NAMES, NXDOMAIN for the rest
   127.0.0.1:10801/2  SOCKS5 test exits exit-A and exit-B, which leave from 203.0.113.201 and .202
 A direct connection (past Clash) leaves from 203.0.113.193. The exits connect to 203.0.113.200
 only, and the container has no default route, so nothing leaves it.
@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../inside"))
 from exits import pipe, recvn  # noqa: E402
 
-ORIGIN, RESOLVER = "203.0.113.200", "203.0.113.210"
+ORIGIN, RESOLVERS = "203.0.113.200", ("203.0.113.210", "203.0.113.211", "203.0.113.212")
 NAMES = {"whoami.test": ("203.0.113.200", "2001:db8:ffff::200"), "stream.test": ("203.0.113.200", None)}
 
 
@@ -46,9 +46,9 @@ def listen(addr, port):
 
 def serve(sock, fn, *args):
     while True:
-        c, _ = sock.accept()
+        c, peer = sock.accept()
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        threading.Thread(target=fn, args=(c,) + args, daemon=True).start()
+        threading.Thread(target=fn, args=(c, peer) if fn is say_exit else (c,) + args, daemon=True).start()
 
 
 def echo(c):
@@ -58,6 +58,19 @@ def echo(c):
             if not d:
                 break
             c.sendall(d)
+    except OSError:
+        pass
+    finally:
+        c.close()
+
+
+def say_exit(c, peer):
+    """the exit, and then it waits for the client to close. Were this side the first to close, as a web
+    server is, the connection's ports would stay taken here for a minute, and with 20 new connections a
+    second one of them now and then has to try again after a second"""
+    try:
+        c.sendall(("exit=%s\n" % peer[0]).encode())
+        c.recv(1)
     except OSError:
         pass
     finally:
@@ -88,9 +101,9 @@ def dns_answer(q):
     return q[:2] + struct.pack("!HHHHH", 0x8580 if v else 0x8583, 1, 1 if rr else 0, 0, 0) + question + rr
 
 
-def dns_udp():
+def dns_udp(addr):
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    u.bind((RESOLVER, 53))
+    u.bind((addr, 53))
     while True:
         q, peer = u.recvfrom(4096)
         try:
@@ -191,7 +204,11 @@ if __name__ == "__main__":
     jobs = [(serve, listen("127.0.0.1", 10801), socks, "203.0.113.201"),
             (serve, listen("127.0.0.1", 10802), socks, "203.0.113.202"),
             (serve, listen(ORIGIN, 7007), echo), (udp_echo, ORIGIN, 7008),
-            (dns_udp,), (serve, listen(RESOLVER, 53), dns_tcp)]
+            (serve, listen(ORIGIN, 7009), say_exit)]
+    for a in RESOLVERS:
+        jobs += [(dns_udp, a), (serve, listen(a, 53), dns_tcp)]
     for fn, *args in jobs:
         threading.Thread(target=fn, args=args, daemon=True).start()
+    # the default queue of 5 loses a connection now and then when many new ones come at once
+    ThreadingHTTPServer.request_queue_size = 256
     ThreadingHTTPServer((ORIGIN, 80), Echo).serve_forever()

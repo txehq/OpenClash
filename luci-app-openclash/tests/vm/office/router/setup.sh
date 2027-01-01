@@ -39,7 +39,16 @@ set network.branch.interface='docker'
 set network.branch.target='203.0.113.64/27'
 set network.branch.gateway='203.0.113.2'
 delete network.globals.ula_prefix
+set network.wan.peerdns='0'
+add_list network.wan.dns='203.0.113.210'
+add_list network.wan.dns='203.0.113.211'
+add_list network.wan.dns='203.0.113.212'
+set network.dnsroute=route
+set network.dnsroute.interface='wan'
+set network.dnsroute.target='203.0.113.212/32'
+set network.dnsroute.gateway='10.0.2.2'
 E2
+# ^ three DNS servers of the provider, one of them with a route of its own, as some providers set it
 
 # --- DHCP: dnsmasq leases and local names (port 5453); clients get AdGuard Home as DNS
 uci -q batch <<'E2'
@@ -84,7 +93,9 @@ zone() { # zone <name> <input> <masq> <network|device> <value>
 zone lab REJECT 0 network lab
 zone docker ACCEPT 0 network docker; uci add_list firewall.@zone[-1].device='br-dev0'
 zone vpn REJECT 1 device vpn0
-fwd lab wan; fwd lab docker; fwd lan docker; fwd docker wan; fwd lan vpn
+zone tailnet REJECT 1 device tailscale0
+fwd lab wan; fwd lab docker; fwd lan docker; fwd docker wan; fwd lan vpn; fwd lan tailnet
+uci set firewall.@defaults[0].flow_offloading='1'
 uci add firewall rule >/dev/null
 uci set firewall.@rule[-1].name='lab-dhcp'; uci set firewall.@rule[-1].src='lab'
 uci set firewall.@rule[-1].proto='udp'; uci set firewall.@rule[-1].dest_port='67'; uci set firewall.@rule[-1].target='ACCEPT'
@@ -120,6 +131,7 @@ mkdir -p /www/office; echo 'service=nginx' > /www/office/index.html; echo 'servi
 # --- what a container engine and a VPN client add behind netifd's and fw4's back
 install_sh $H/office-docker.init /etc/init.d/office-docker
 install_sh $H/office-vpn.init /etc/init.d/office-vpn
+install_sh $H/office-tailnet.init /etc/init.d/office-tailnet
 install_sh $H/peer.sh /usr/bin/office-peer
 
 # --- OpenClash: stock 0.48.002, fake-IP, the catch-all of every source but VLAN 20
@@ -129,6 +141,7 @@ cat >> /etc/openclash/custom/openclash_custom_localnetwork_ipv4.list <<'E2'
 198.51.100.0/24  # office lab VLAN
 203.0.113.0/25   # office containers
 203.0.113.128/26 # office VPN
+203.0.113.224/28 # the other office
 E2
 i=0
 while uci -q get openclash.@dns_servers[$i] >/dev/null; do uci set openclash.@dns_servers[$i].enabled='0'; i=$((i + 1)); done
@@ -149,6 +162,6 @@ commit openclash
 E2
 rm -f /etc/openclash/config/a.yaml /etc/openclash/a.yaml
 
-for s in adguardhome mosdns nginx office-docker office-vpn openclash; do /etc/init.d/$s enable; done
+for s in adguardhome mosdns nginx office-docker office-vpn office-tailnet openclash; do /etc/init.d/$s enable; done
 rm -rf $H
 echo "office setup done"

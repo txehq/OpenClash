@@ -61,6 +61,8 @@ Everything here only reads. Write the answers down; each has a reason to stop.
 | connection table | `cat /proc/sys/net/netfilter/nf_conntrack_max /proc/sys/net/netfilter/nf_conntrack_count` at a busy hour | see [below](#the-connection-table) |
 | DNS servers of the cores | see [below](#dns-servers-of-the-cores) | no server that the cores can reach |
 | other OpenClash instances | `ls /etc/config/openclash*` | instances 2 to 9 take room from the fake-IP range: with any of them, 31 engineers need a second range |
+| ways to other offices (a VPN such as Tailscale) | `ip rule; ip route show table all \| grep -v '^default'` | the other side uses 10.40.0.0/16. Otherwise nothing: its policy rules may stay, and a network it has a route for is refused to engineers by itself |
+| offloading | `uci show firewall \| grep flow_offloading` | never: engineers are not offloaded. Note it, for step 3 |
 | VPN that takes all traffic | `ip route show table all` | many routes that together cover everything: no core would get out |
 | packages | `opkg list-installed \| grep kmod-nft`, and whether `opkg update` works | the kernel modules come from the feed of exactly this firmware; a self-built one may not have them |
 
@@ -115,12 +117,19 @@ half of it at most, whatever they do, so the other half must be enough for every
 
 | size (`nf_conntrack_max`) | all engineers | each | good for |
 |---|---|---|---|
-| 65,536 (usual) | 32,768 | 2,048 | 16 who are all at their limit. 31 under light load had 18,762 entries in use [branch] |
-| 262,144 | 131,072 | 4,000 | 31 |
+| 65,536 (usual) | 32,768 | 2,048 | the first two engineers. **Not for more:** see below |
+| 262,144 | 131,072 | 8,192 | 31 |
 
-If the count at the busy hour is more than a third of the size today, make the table larger first. The feature never changes the
-size, it is the administrator's choice. To change it, before the first engineer and not in the same step as anything
-else:
+What ends first is not the number of open connections but of new ones, because a closed one counts for two minutes:
+
+- **65,536:** about 57 new connections a second for all engineers together. 31 engineers with light traffic, 4 new ones a
+  second each, were fine for 20 s; after three minutes more than half of the new connections failed [branch].
+- **262,144:** about 229 a second (computed). With the same traffic 1 of 22,052 failed [branch].
+- One engineer alone gets 34 new TCP connections a second for long with the larger table, 8.5 with the usual one ([the limits](office-network.md#limits-of-connections)).
+
+**262,144 is a condition for going from two engineers to five** (step 8). If the count at the busy hour is more than a third of
+the size today, make the table larger before the first engineer. The feature never changes the
+size, it is the administrator's choice. To change it, not in the same step as anything else:
 
 ```sh
 echo 'net.netfilter.nf_conntrack_max=262144' > /etc/sysctl.d/90-conntrack.conf
@@ -163,12 +172,14 @@ address of each engineer's **proxy server**. Look again after a change of provid
 
 **The first upgrade goes through the helper, never through a plain `opkg install` and never through the
 page "Update".** The scripts of the *installed* version decide what an upgrade stops. Stock's and v0.48.002_p1's stop
-Clash: everybody is without it for 13 to 30 s [VM], and if the power fails meanwhile, OpenClash stays off until the
+Clash: everybody is without it for 13 to 30 s, and meanwhile whoever asks by address leaves with the office's own address [VM]. From v0.48.002_p1 UDP was away once more
+for about 3 s, half a minute later, in 2 of 4 runs [VM]. If the power fails meanwhile, OpenClash stays off until the
 helper has run. Later versions update themselves through the helper.
 
 **Not with the release v0.48.002_p1.** Its helper is the old one, which can reset all settings when the disk is full and restart the
-router when `/tmp` is. A new release is needed first, with a higher version: a build of master still calls itself
-0.48.002_p1, so nobody could tell the two apart on the router.
+router when `/tmp` is. Use 0.48.002_p2 or later. That release comes after the test of the whole system, in two steps of their own: a
+pull request that only raises the version (a build of master still calls itself 0.48.002_p1, so nobody could tell the two
+apart on the router), and then the release itself.
 
 ```sh
 cd /tmp
@@ -200,6 +211,9 @@ The next reboot would start the new version anyway, perhaps at a bad moment. Do 
 - **For about 15 s of it, existing clients leave past Clash**, with the office's own address: the network is back, and Clash's rules are
   not yet. Only what asks by address, as names don't resolve yet. Stock does the same at every reboot: 14.4 s, ours 14.7 s [VM, one run each].
   Who must never show that address should be told before. It does not hold for engineers: their networks don't exist until their core was checked.
+- **With software flow offloading on** (`uci -q get firewall.@defaults[0].flow_offloading`) a UDP flow that begins or goes on in those 15 s, such as a call, can stay past Clash
+  until it pauses: an offloaded flow skips the rules that come later. In the VM it lasted 19 s in one run and more than 86 s, until the
+  measurement ended, in another; the second was stock [VM]. Ending and starting the call helps.
 - **Check:** the round, and the list of step 1 compared with its first version.
 - **Stop:** not back after 5 minutes: the second way in, then [Going back](#going-back).
 
@@ -284,8 +298,8 @@ One new name with a private password for each person, in the controller of the a
 | then | before | look at |
 |---|---|---|
 | the second | | each has their own exit; neither reaches the other |
-| 5 | two quiet working days with two | memory for each one more, connection table at the busy hour |
-| 10 | a quiet week | the same; table of 262,144 when it is not that large yet |
+| 5 | two quiet working days with two, and **a connection table of 262,144** | memory for each one more, connection table at the busy hour |
+| 10 | a quiet week | the same |
 | all | a quiet week | 4 GiB of memory when there are more than about 15 with large profiles |
 
 Before each group, count: available memory now, less 110 MB for each new engineer, less 500 MB. Below zero is a stop. Carry only the
@@ -333,7 +347,7 @@ it does not [VM]. Stock does the same. Go back to stock with the helper (d) inst
 
 | question | who finds out |
 |---|---|
-| a release with the new helper and a version of its own (step 2) | whoever makes releases, before step 2 |
+| the version raised to 0.48.002_p2, in a pull request of its own; then the release (step 2) | after the system test, before step 2 |
 | all lines marked [branch] and [design] | the system test, on master |
 | does a change on the switch or a new Wi-Fi name interrupt others | a trial on a test site |
 | how long the first router needs to boot, and to bring the engineer back | step 3 and step 6 |

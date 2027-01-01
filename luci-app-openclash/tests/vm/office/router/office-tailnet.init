@@ -1,0 +1,50 @@
+#!/bin/sh /etc/rc.common
+# What Tailscale adds to a router (TXE-13765): tailscale0 (203.0.113.225) with another office's network
+# 203.0.113.232/29 behind it, the four policy rules 5210 to 5270 with Tailscale's own numbers and marks,
+# route table 52, and its chains. Only table 52 knows the other office; no address of it is private, so an
+# engineer's core that is kept from it is kept by the route alone. No encryption and no Tailscale.
+START=98
+USE_PROCD=1
+start_service() {
+   local f
+   ip netns list | grep -qw tailpeer || {
+      ip netns add tailpeer
+      ip link add tailscale0 address 02:00:5e:00:53:f1 type veth peer name eth0 address 02:00:5e:00:53:f2 netns tailpeer
+      ip addr add 203.0.113.225/32 dev tailscale0
+      ip link set tailscale0 mtu 1280 up
+      ip -n tailpeer link set lo up
+      ip -n tailpeer addr add 203.0.113.233/29 dev eth0
+      ip -n tailpeer link set eth0 mtu 1280 up
+      ip -n tailpeer route add 203.0.113.225 dev eth0
+      ip -n tailpeer route add default via 203.0.113.225
+   }
+   ip route replace 203.0.113.232/29 dev tailscale0 table 52
+   for f in -4 -6; do
+      ip $f rule show | grep -q '^5270:' && continue
+      ip $f rule add pref 5210 fwmark 0x80000/0xff0000 lookup main
+      ip $f rule add pref 5230 fwmark 0x80000/0xff0000 lookup default
+      ip $f rule add pref 5250 fwmark 0x80000/0xff0000 type unreachable
+      ip $f rule add pref 5270 lookup 52
+   done
+   nft list table ip filter >/dev/null 2>&1 || nft -f - <<'E2'
+table ip filter {
+	chain ts-forward {
+		iifname "tailscale0" counter meta mark set meta mark & 0xff00ffff | 0x00040000
+		meta mark & 0x00ff0000 == 0x00040000 counter accept
+		oifname "tailscale0" counter accept
+	}
+	chain FORWARD {
+		type filter hook forward priority filter; policy accept;
+		counter jump ts-forward
+	}
+}
+E2
+   srv http TCP-LISTEN:80,reuseaddr,fork "EXEC:/usr/bin/office-peer other-office"
+   srv echo TCP-LISTEN:7007,reuseaddr,fork PIPE
+}
+srv() {
+   procd_open_instance "$1"
+   procd_set_param command ip netns exec tailpeer socat "$2" "$3"
+   procd_set_param respawn
+   procd_close_instance
+}

@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LAN, LAN6, DOCKER, VPN = "192.0.2.1", "2001:db8:10::1", "203.0.113.2", "203.0.113.140"
+LAN, LAN6, DOCKER, VPN, OTHER = "192.0.2.1", "2001:db8:10::1", "203.0.113.2", "203.0.113.140", "203.0.113.233"
 ORIGIN, RESOLVER = "203.0.113.200", "203.0.113.210"
 
 
@@ -150,6 +150,7 @@ CHECKS = {
         "container dev": lambda: vm_http("ip netns exec ctdev ", "http://%s/" % ORIGIN),
         "router itself": lambda: vm_http("", "http://%s/" % ORIGIN),
         "laptop over the VPN": lambda: http("laptop", "http://%s/" % VPN),
+        "laptop to the other office": lambda: http("laptop", "http://%s/" % OTHER),
     },
     "bypass": {
         "lab by name": lambda: by_name("lab", RESOLVER),
@@ -168,6 +169,7 @@ CHECKS = {
         "lab to the router's ssh (refused)": lambda: banner("lab", "198.51.100.1", 22),
         "lab to nginx on the LAN address (refused)": lambda: http("lab", "http://%s:8088/" % LAN),
         "lab to the VPN (refused)": lambda: http("lab", "http://%s/" % VPN),
+        "lab to the other office (refused)": lambda: http("lab", "http://%s/" % OTHER),
     },
 }
 

@@ -284,6 +284,18 @@ class Traffic(Case):
             self.assertEqual(rc, 1, out)
             self.assertIn("CHANGED    lost udp past Clash", out)
 
+    def test_the_one_lost_flow_that_can_be_known(self):
+        lost = {"udp through Clash": probe(gaps=[(22, 99)])}
+        line = "lost udp through Clash: no answer from <0-5> s until the end, <20-120> s later"
+        rc, out = self.compare(probes=lost, known=line + "\tTXE-1 x\tsometimes")
+        self.assertEqual(rc, 0, out)
+        # the whole line, within its times, and never as an expected change
+        for kw in ({"known": "lost udp through Clash: *\tTXE-1 x\t1"}, {"known": line.replace("<0-5>", "<5-9>") + "\tTXE-1 x\tsometimes"},
+                   {"allow": line + "\tx"}, {"allow": "lo* udp through Clash: no answer*\tx"}):
+            rc, out = self.compare(probes=lost, **kw)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("CHANGED    lost udp through Clash", out)
+
     def test_broken_connection_without_a_gap(self):
         self.differs("broken http to uhttpd: 1x from +1.0 s to +1.0 s: closed", probes={"http to uhttpd": probe(breaks=[(21, "closed")])})
 
@@ -299,6 +311,26 @@ class Traffic(Case):
         self.differs("past udp through Clash: exit=b, from +5.0 s to +8.0 s", probes=said)
         rc, out = self.compare(allow="past *\tx", probes=said)
         self.assertEqual(rc, 1, out)
+
+    def test_a_new_connection_left_past_its_instance(self):
+        for kind, name in (("exit", "new connections by address through Clash"), ("newudp", "new udp by address through Clash")):
+            self.differs("past %s: exit=b, from +5.0 s to +8.0 s" % name,
+                         probes={name: probe(kind=kind, answers=[[1, "exit=a"], [25, "exit=b"], [28, "exit=a"]])})
+
+    def test_one_old_answer_does_not_split_a_stretch(self):
+        name = "new udp by address through Clash"
+        self.differs("past %s: exit=b, from +5.0 s to +15.0 s" % name, probes={name: probe(kind="newudp", answers=[
+            [1, "exit=a"], [25, "exit=b"], [30, "exit=a"], [30.2, "exit=b"], [35, "exit=a"]])})
+        # but a short moment past the instance is still one
+        self.differs("past %s: exit=b, from +5.0 s to +5.2 s" % name, probes={name: probe(kind="newudp", answers=[
+            [1, "exit=a"], [25, "exit=b"], [25.2, "exit=a"]])})
+
+    def test_signed_out_of_luci(self):
+        self.differs("broken LuCI session: signed out, from +5.0 s", probes={"LuCI session": probe(kind="luci", answers=[[1, "signed in"], [25, "signed out"]])})
+
+    def test_a_probe_that_asks_once_a_second(self):
+        self.same(probes={"LuCI session": probe(kind="luci", gaps=[(22, 24.3)])})
+        self.differs("gap LuCI session: 2.8", probes={"LuCI session": probe(kind="luci", gaps=[(22, 24.8)])})
 
     def test_the_udp_probe_keeps_the_exit(self):
         import probes

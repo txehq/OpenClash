@@ -12,16 +12,34 @@ the whole container); compare.py turns the times into the longest gap. Kinds:
            different answer and when it first came
   http     one keep-alive connection, one request at a time
   connect  a new TCP connection to an echo each time
+  exit     a new TCP connection each time to a server that says which exit it came from
+  newudp   the same with UDP: a new socket each time, every 0.2 s
+  ssh      one ssh session on the router that sends back every line
+  luci     one signed-in LuCI session, asked through uhttpd once a second
+
+Whoever asks by name while Clash is away gets silence, because a fake IP leads nowhere else. Whoever asks
+by address leaves directly and is answered: only the exit in the answer shows it ("past" in compare.py).
 """
 import json
 import os
+import re
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
 
 EVERY, SILENT = 0.05, 15
+SLOWER = {"newudp": 0.2, "luci": 1}     # kinds that ask less often than EVERY
+# a kind whose answer may come later than the limit: uhttpd lets a new connection wait 1 s now and then, while
+# nothing happens (44 of 2,297 in a run of new connections, offloading on or off)
+LATE = {"luci": 1}
+# Each kind that makes many connections has source ports of its own, and takes one again after 400 s. OpenClash
+# redirects every TCP connection to one local port. Two of one client with one source port are then the same to
+# the router, which remembers a closed one for two minutes, and the SYN of the second can stay unanswered
+PORTS = {"connect": 10000, "exit": 20000}
+SIGNED_OUT = "signed out"
 LAN = "192.0.2.1"
 # name: (client, kind, host, port, detail); a host that is a name is looked up through the client's
 # own DNS path at the start, and again after a connection failed, as an application does
@@ -29,6 +47,11 @@ PROBES = {
     "tcp through Clash": ("laptop", "tcp", "stream.test", 7007, ""),
     "udp through Clash": ("laptop", "udp", "203.0.113.200", 7008, ""),
     "new connections through Clash": ("laptop", "connect", "stream.test", 7007, ""),
+    "new connections by address through Clash": ("laptop", "exit", "203.0.113.200", 7009, ""),
+    "new udp by address through Clash": ("laptop", "newudp", "203.0.113.200", 7008, ""),
+    "ssh session": ("laptop", "ssh", LAN, 22, ""),
+    "LuCI session": ("laptop", "luci", LAN, 80, ""),
+    "tcp to the other office": ("laptop", "tcp", "203.0.113.233", 7007, ""),
     "dns through AdGuard Home, mosdns and Clash": ("laptop", "dns", LAN, 53, "whoami.test"),
     "http to nginx": ("laptop", "http", LAN, 8088, "/"),
     "http to uhttpd": ("laptop", "http", LAN, 80, "/office.txt"),
@@ -77,6 +100,7 @@ class Probe(threading.Thread):
         self.kind, self.name, self.detail, self.stop = kind, host, detail, stop
         self.addr = (host if host[0].isdigit() else resolve(host), port)
         self.rx, self.sent, self.breaks, self.answers, self.start_at = [], 0, [], [], now()
+        self.port = -1      # the last one used, counted from PORTS
 
     def run(self):
         while not self.stop():
@@ -94,16 +118,99 @@ class Probe(threading.Thread):
                         pass    # the old address is tried again
 
     def open(self):
-        s = socket.create_connection(self.addr, 2)
+        if self.kind == "ssh":
+            # the far end of the pair is ssh's input and output: it closes when the session ends
+            s, far = socket.socketpair()
+            with far:
+                subprocess.Popen(["ssh", "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+                                  "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-i", "/state/id_vm", "root@" + self.addr[0], "cat"],
+                                 stdin=far.fileno(), stdout=far.fileno(), stderr=subprocess.DEVNULL)
+            return s
+        mine = None
+        if self.kind in PORTS:
+            self.port = (self.port + 1) % 8000
+            mine = ("", PORTS[self.kind] + self.port)
+        s = socket.create_connection(self.addr, 2, mine)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return s
 
     def ticks(self):
-        t = now()
+        t, every = now(), SLOWER.get(self.kind, EVERY)
         while not self.stop():
             yield
-            t = max(t + EVERY, now())
+            t = max(t + every, now())
             time.sleep(max(0, t - now()))
+
+    def ssh(self):
+        self.tcp()
+
+    def ask(self, request):
+        """one HTTP request on a connection of its own -> the whole answer"""
+        with self.open() as s:
+            s.settimeout(2)
+            s.sendall(request)
+            got = b""
+            while True:
+                # whole by its own count: the close behind it can come much later, or not at all
+                head, _, body = got.partition(b"\r\n\r\n")
+                m = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
+                d = b"" if m and len(body) >= int(m.group(1)) else s.recv(65536)
+                if not d:
+                    return got.decode("latin1")
+                got += d
+
+    def exit(self):
+        for _ in self.ticks():
+            with self.open() as s:
+                s.settimeout(2)
+                self.sent += 1
+                d = b""
+                while not d.endswith(b"\n"):
+                    more = s.recv(100)
+                    if not more:
+                        raise OSError("closed by the other side")
+                    d += more
+            self.note(d.decode("latin1").strip())
+            self.rx.append(now())
+
+    def newudp(self):
+        for _ in self.ticks():
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(0.18)
+                try:
+                    s.sendto(b"tick", self.addr)
+                    self.sent += 1
+                    self.note(s.recv(2048).decode("latin1").split(" ")[0])
+                    self.rx.append(now())
+                except OSError:
+                    pass    # no answer comes, the gap shows it
+
+    def post(self, path, kind, body):
+        return self.ask(("POST %s HTTP/1.0\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n%s" % (path, self.addr[0], kind, len(body), body)).encode())
+
+    def luci(self):
+        """signs in once, as a browser does; when the session ends it stays signed out"""
+        sid = ""
+        for _ in self.ticks():
+            self.sent += 1
+            try:
+                if not self.answers:
+                    m = re.search(r"sysauth\w*=([0-9a-f]{32})", self.post("/cgi-bin/luci/", "application/x-www-form-urlencoded", "luci_username=root&luci_password="))
+                    if not m:
+                        continue
+                    sid = m.group(1)
+                    self.start_at = now()   # signing in is no silence
+                said = self.post("/ubus/", "application/json", json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "method": "call", "params": [sid, "system", "board", {}]}))
+            except OSError:
+                continue    # the web server is away: the gap shows it
+            if '"result":[0,' in said:
+                self.note("signed in")
+            elif '"error"' in said or '"result":[' in said:
+                self.note(SIGNED_OUT)
+            else:
+                continue
+            self.rx.append(now())
 
     def tcp(self):
         with self.open() as s:
@@ -192,9 +299,10 @@ class Probe(threading.Thread):
 
 
 def may_end(asked, t, last):
-    """may the probes stop, asked to at <asked>? last: each one's last answer. One that is silent at that
-    moment gets up to 10 s, which tells a moment without an answer from traffic that does not come back"""
-    return t - asked > 10 or all(t - x < 0.3 for x in last)
+    """may the probes stop, asked to at <asked>? last: each one's last answer, or (that, how often it asks).
+    One that is silent at that moment gets up to 10 s, which tells a moment without an answer from traffic
+    that does not come back"""
+    return t - asked > 10 or all(t - x < 0.3 + every for x, every in (x if isinstance(x, tuple) else (x, 0) for x in last))
 
 
 def main(client, out):
@@ -206,8 +314,10 @@ def main(client, out):
             mine[name] = Probe(kind, host, port, detail, stop)
     for p in mine.values():
         p.start()
+    while any(p.kind == "luci" and not p.rx for p in mine.values()):
+        time.sleep(0.1)     # one.sh gives up after 30 s
     open(out + ".started", "w").close()
-    while asked is None or not may_end(asked, now(), [p.rx[-1] if p.rx else 0 for p in mine.values()]):
+    while asked is None or not may_end(asked, now(), [(p.rx[-1] if p.rx else 0, SLOWER.get(p.kind, 0)) for p in mine.values()]):
         time.sleep(0.2)
         if asked is None and os.path.exists(out + ".stop"):
             asked = now()

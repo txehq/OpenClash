@@ -24,7 +24,8 @@ A pattern has to match all of "<category> <item>" or all of "<category> <item>: 
   - allow cannot excuse an interruption, a broken connection or an error message
   - a loss (gone, not running, no answer) is covered only by a pattern that says so
   - nothing excuses a source that was not read, a missing proof, a failed operation, a probe that gets
-    no answers at the end, or a restart of the router without the proof "rebooted"
+    no answers at the end, or a restart of the router without the proof "rebooted". One exception, as a
+    known failure only: the open UDP flow through Clash (OFFLOADED)
 A pattern that breaks this fails the run.
 
 It compares meaning. Left out is what was seen to change while nothing does: counters, timers and
@@ -44,6 +45,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from probes import LATE, SLOWER  # noqa: E402
 from sockets import query_ports  # noqa: E402
 
 GAP_LIMIT = float(os.environ.get("OFFICE_GAP_LIMIT", "0.5"))
@@ -57,7 +59,7 @@ SECTIONS = ("boot", "link", "addr", "route4", "route6", "rule4", "rule6", "nft",
 MAY_BE_EMPTY = ("leases",)
 # a probe notices a dead connection after 15 s of silence and then connects again: an interruption
 # that began while the router was away may show this much later
-AWAY_TAIL = {"tcp": 20}   # seconds: an open connection sends again later and later; the others 3
+AWAY_TAIL = {"tcp": 20, "ssh": 20}   # seconds: an open connection sends again later and later; the others 3
 BURST = 10
 # what the office must look like before an operation: a broken office compares equal to itself
 SHAPE = {
@@ -86,6 +88,7 @@ SHAPE = {
     "exit container dev": r"200 exit=203\.0\.113\.201",
     "exit router itself": r"200 exit=203\.0\.113\.201",
     "exit laptop over the VPN": r"200 service=vpn exit=203\.0\.113\.129",
+    "exit laptop to the other office": r"200 service=other-office exit=203\.0\.113\.225",
     "bypass lab by name": r"200 exit=203\.0\.113\.193",
     "bypass lab by address": r"200 exit=203\.0\.113\.193",
     "bypass lab UDP": r"exit=203\.0\.113\.193 x",
@@ -100,6 +103,7 @@ SHAPE = {
     "internal lab to the router's ssh (refused)": r"no connection",
     "internal lab to nginx on the LAN address (refused)": r"no connection",
     "internal lab to the VPN (refused)": r"no connection",
+    "internal lab to the other office (refused)": r"no connection",
 }
 
 
@@ -482,14 +486,29 @@ def began(t, why):
     return t - (15 if why.startswith("silent for") else 2 if why == "timed out" else 0)
 
 
+def with_ends(answers, usual, end):
+    """-> (answers, the next of each). Two stretches of one wrong exit with less than a second of the usual
+    one between them are one: a new socket can get a port that Clash still remembers from before. A short
+    moment of a wrong exit is never left out"""
+    out = []
+    for t, a in answers:
+        if a.startswith("exit=") and a not in usual and len(out) > 1 and out[-2][1] == a and out[-1][1] in usual and t - out[-1][0] < 1:
+            out.pop()
+        else:
+            out.append((t, a))
+    return out, out[1:] + [(end, "")]
+
+
 def probe_report(probes, marks, limit, away=()):
     """-> ([(category, name, what, first moment, last moment)], [table line]); moments in seconds from
     the start of the operation. Every silence above the limit is one line, and so is every kind of
     broken connection. A probe without answers at its end is "lost", which nothing excuses."""
     out, table = [], []
     op = marks["op"]
+    usual_limit = limit
     for name, p in sorted(probes.items()):
         rx, end = sorted(p["rx"]), p["end"]
+        limit = usual_limit + SLOWER.get(p["kind"], 0) + LATE.get(p["kind"], 0)
         quiet, _ = longest_gap(rx, p["start"] + 1, op) if rx else (float("inf"), 0)
         gap, at = longest_gap(rx, op, end) if rx else (float("inf"), op)
         breaks = [(t - op, why) for t, why in p["breaks"] if t >= op]
@@ -514,10 +533,12 @@ def probe_report(probes, marks, limit, away=()):
                     if ts:
                         out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why),
                                     began(ts[0], why), began(ts[-1], why)))
-        for (t, a), (until, _) in zip(p["answers"], p["answers"][1:] + [(end, "")]):
-            if t >= op and a not in usual and p["kind"] == "udp":
+        for (t, a), (until, _) in zip(*with_ends(p["answers"], usual, end)):
+            if t >= op and a not in usual and p["kind"] in ("udp", "newudp", "exit"):
                 # answered, but from another exit: the client left past its instance, or through another
                 out.append(("past", name, "%s, from %+.1f s to %+.1f s" % (a, t - op, until - op), t - op, until - op))
+            elif t >= op and a not in usual and p["kind"] == "luci":
+                out.append(("broken", name, "%s, from %+.1f s" % (a, t - op), t - op, t - op))
             elif t >= op and a not in usual:
                 out.append(("dns", "answers to the probe " + name, "%s, from %+.1f s" % (a, t - op), t - op, t - op))
     return out, table
@@ -539,6 +560,13 @@ LOSS = ("gone", "-> 0", "not running", "no-answer", "no answer", "no connection"
         "empty answer", "connection broke", "SERVFAIL", "NXDOMAIN", "REFUSED")
 # what nothing excuses
 NEVER = ("unread ", "lost ", "proof ", "boot ", "operation status")
+# but for this one, and only as a known failure: with software flow offloading an open UDP flow that leaves
+# while Clash's rules are away is offloaded, and then meets no rule any more until it pauses (TXE-13765)
+OFFLOADED = "lost udp through Clash: "
+
+
+def never(line):
+    return line.startswith(NEVER) and not line.startswith(OFFLOADED)
 
 
 class Pattern:
@@ -578,7 +606,7 @@ class Pattern:
         t = self.text
         if kind == "want":
             return None
-        if t.startswith(NEVER):
+        if t.startswith(NEVER) and (kind != "known" or never(t)):
             return "nothing excuses this"
         if kind == "allow":
             if t.startswith(TRAFFIC) or t.startswith("operation "):
@@ -586,7 +614,7 @@ class Pattern:
             return "it matches everything" if t.split(" ")[0].strip("*") == "" else None
         if t.split(" ")[0].strip("*") == "":
             return "it has to name a category"
-        if t.startswith(TRAFFIC + ("operation ",)):
+        if t.startswith(TRAFFIC + ("operation ", OFFLOADED)):
             if "*" in t or ": " not in t:
                 return "a known interruption or error is the whole line, without *"
             if "<n>" in t and not t.startswith("operation "):
@@ -614,7 +642,7 @@ def verdict(found, unread, allow, want, known=()):
     allow, known = ([p for p in ps if not p.refused(k)] for k, ps in (("allow", allow), ("known", known)))
     for cat, item, what in found:
         text = "%s %s" % (cat, item)
-        if text.startswith(NEVER):
+        if never(text + ": "):
             bad.append((text, what))
             continue
         was = [k for k in known if k.match(text, what)]
@@ -622,7 +650,7 @@ def verdict(found, unread, allow, want, known=()):
             still[was[0].text] = still.get(was[0].text, 0) + 1
             lines.append("KNOWN      %s: %s   [%s]" % (text, clip(what), was[0].why))
             continue
-        hit = next((a for a in allow if a.match(text, what)), None)
+        hit = next((a for a in allow if a.match(text, what) and not text.startswith(NEVER)), None)
         if hit:
             used.add(hit.text)
             lines.append("expected   %s: %s   [%s]" % (text, clip(what), hit.why))

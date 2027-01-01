@@ -44,7 +44,7 @@ In the order in which they matter.
 | 3 | **The WAN side.** The office check does not look at it; the engineers' own scenarios do | qemu writes every frame of the WAN port; engineers ask for addresses that nothing else asks for. One packet there that is not their core's fails. Control: the router sends one itself and it is found | now |
 | 4 | WAN reconnect, `network reload`, `network restart`, `firewall restart` with the existing networks beside engineers | four steps, each run on stock too: what stock also does is no fault of ours | now |
 | 5 | A new device that joins during a step | a client without a lease asks for one every few seconds | now |
-| 6 | Port forward from the WAN; offloading switched on | both in the made-up office; an open connection through each | now |
+| 6 | Port forward from the WAN | one in the made-up office, with an open connection through it | now |
 | 7 | Load and time: does the LAN get slower? | delay and throughput of the LAN with 0, 2 and 31 engineers under load; memory, CPU, connection table, disk and `/tmp` noted every 5 s | frame now, numbers cores |
 | 8 | What grows slowly: memory, log, `/tmp`, connection table | 31 engineers for eight hours with the hourly work going on; the last hour must look like the second | cores |
 | 9 | A backup of the router put back (`sysupgrade -b`, `-r`), and a firmware upgrade that keeps settings | backup taken, feature installed and used, backup put back, compared | now |
@@ -66,6 +66,11 @@ containers, VPN, nginx, LuCI, stock OpenClash as catch-all), and added to it:
 - two engineers' devices, then 31, each in a namespace of its own, with DHCP as real ones do;
 - on the made-up internet one proxy server with an exit address for each engineer and for the control instance, so a
   wrong exit is seen at once;
+- software flow offloading on, for the existing clients as on many routers (**built**);
+- a way to another office as Tailscale makes it: its policy rules 5210 to 5270, its route table 52 and its chains (**built**).
+  The LAN reaches the other office, the lab does not. No address there is private, so a core that is kept away is kept away by the route
+  alone. No engineer gets there, through the core or around it;
+- three DNS servers of the provider, one with a route of its own (**built**): the router can ask it, a core cannot;
 - one ordinary LAN client that tags its frames with an engineer's VLAN, on a port that does not carry it: it must get nothing.
 
 Every step starts from a fresh copy of the router, so a fault belongs to one step. In addition there
@@ -137,7 +142,8 @@ the VPN and the other engineers. One answer fails the run, unless the allow-list
 
 ## 6. Numbers that are recorded
 
-For 0, 2 and 31 engineers, idle and under the same load: memory in all and of each core, CPU, delay to the
+For 0, 2 and 31 engineers, idle and under the same load, **each load for at least three minutes** (closed connections count for two, so a
+table that is too small looks fine for the first 20 s) and with a connection table of 262,144: memory in all and of each core, CPU, delay to the
 first byte (median and 99%), throughput, entries in the connection table, disk and `/tmp`. For each step: how long it took and
 the longest pause of each probe. They go into the rollout plan, each with the run it comes from.
 

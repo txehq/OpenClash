@@ -9,8 +9,8 @@
 set -euo pipefail
 ip route del default 2>/dev/null || true
 ip -6 route del default 2>/dev/null || true
-for a in 193 200 201 202 210; do ip addr replace 203.0.113.$a/32 dev lo; done
-for a in 200 210; do ip route replace local 203.0.113.$a dev lo table local src 203.0.113.193; done
+for a in 193 200 201 202 210 211 212; do ip addr replace 203.0.113.$a/32 dev lo; done
+for a in 200 210 211 212; do ip route replace local 203.0.113.$a dev lo table local src 203.0.113.193; done
 ip link show ocbrA >/dev/null 2>&1 || ip link add ocbrA type bridge vlan_filtering 1 vlan_default_pvid 1 mcast_snooping 0
 ip link show ocbrB >/dev/null 2>&1 || ip link add ocbrB type bridge
 for X in A B; do
