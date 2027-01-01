@@ -80,11 +80,12 @@ func TestStorm(t *testing.T) {
 const (
 	closeCall, openCall = "Gate.Close", "Gate.Open"
 
-	crashBound = 3 * time.Minute   // until a core that broke by itself is noticed and the network closed
-	gateBound  = 15 * time.Second  // from an accepted stop, or the last trouble with the gate, until it is closed
-	startBound = time.Minute       // for a daemon that starts
-	cleanBound = 150 * time.Second // for one operation on an engineer without faults; a reload waits twice behind others
-	calmBound  = 6 * time.Minute   // for everything, once the faults stop
+	crashBound   = 3 * time.Minute   // until a core that broke by itself is noticed and the network closed
+	gateBound    = 15 * time.Second  // from an accepted stop, or the last trouble with the gate, until it is closed
+	startBound   = time.Minute       // for a daemon that starts
+	cleanBound   = 150 * time.Second // for one operation on an engineer without faults; a reload waits twice behind others
+	outsideBound = 4 * time.Minute   // until a change from outside is undone; a look can get no answer three times
+	calmBound    = 6 * time.Minute   // for everything, once the faults stop
 )
 
 type storm struct {
@@ -99,6 +100,10 @@ type storm struct {
 	lives  int
 	shared bool // what concerns everyone has faults too
 	disk   bool // the disk is full at times
+
+	foreign time.Time // when something outside last put in another allow-list
+	stuck   int       // how many of the next calls for the list fail; the last one hangs
+	stuckAt time.Time // when one last failed, for this or any other reason
 
 	slowest time.Duration // operation of an engineer without faults
 
@@ -125,14 +130,18 @@ type person struct {
 	opened   int                     // event at which the network was last opened
 	reason   int                     // event that last gave a reason to close it
 	crashed  time.Time               // when the core last broke by itself
+	outside  time.Time               // when something outside last changed the network
+	gone     bool                    // their network went together with a change of the allow-list
+	doubt    bool                    // and the daemon was told
 	openAt   time.Time               // when the network was last opened
 	paused   time.Time               // until then the core refuses connections, because it applies a profile
 }
 
 type watched struct {
-	op, id string
-	at     time.Time
-	over   bool
+	excused bool // see excused
+	op, id  string
+	at      time.Time
+	over    bool
 }
 
 // life is one daemon from its start to its kill.
@@ -261,6 +270,21 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 	default:
 	}
 	pl := s.plan(call, instance, faulty)
+	s.mu.Lock()
+	if call == "Network.SetOfficeAccess" && s.stuck > 0 {
+		if s.stuck--; s.stuck > 0 {
+			pl.fault = "fails"
+		} else {
+			pl.fault, pl.late = "ignores", time.Duration(20+me%100)*time.Second
+		}
+		s.count["list "+pl.fault]++
+		select {
+		case <-s.healed:
+			pl.fault = ""
+		default:
+		}
+	}
+	s.mu.Unlock()
 	s.say("  %s %d %s", call, instance, pl.fault)
 	trouble := func() {
 		if pl.fault == "" {
@@ -269,6 +293,9 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.now++
+		if call == "Network.SetOfficeAccess" {
+			s.stuckAt = time.Now()
+		}
 		for _, q := range s.people {
 			if q == p || sharedCall(instance) {
 				q.reason = s.now
@@ -375,7 +402,7 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		}
 	})
 	if call == openCall {
-		s.allowed(d)
+		s.allowed(d, p)
 	}
 	if unchecked {
 		s.wrong("opened on a profile nobody checked", "%s", p.name)
@@ -388,7 +415,14 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		p.paused = time.Now().Add(time.Duration(s.now%4000) * time.Millisecond)
 	}
 	s.now++
-	reason, opened, crashed := p.reason, p.opened, p.crashed
+	if call == "Network.Inspect" && p.gone {
+		p.doubt = true
+	}
+	if call == "Network.Inspect" || call == "Network.Ensure" { // it is there again before anybody looked
+		p.gone = false
+	}
+	unset := !s.stuckAt.IsZero() && time.Since(s.stuckAt) < calmBound // then everyone is closed
+	reason, opened, crashed, outside := p.reason, p.opened, p.crashed, p.outside
 	if p.openAt.After(crashed) && p.openAt.Sub(crashed) < 2*crashBound {
 		crashed = p.openAt // the core broke before the call took effect
 	}
@@ -402,13 +436,13 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		}
 	}
 	s.mu.Unlock()
-	if _, portal := s.reach(p.id); wasBarred && portal && !hadPortal {
+	if _, portal := s.reach(p.id); wasBarred && portal && !hadPortal && time.Since(outside) > outsideBound {
 		s.wrong("portal after a suspend", "%s was suspended or deleted before, and %s lets them reach the portal", p.name, call)
 	}
 	if call == openCall && wasCut {
 		s.wrong("opened after a stop", "%s was stopped, suspended or deleted before, and %s takes effect", p.name, call)
 	}
-	if eng := d.st.Get().Engineers[p.id]; call == closeCall && wasOpen && !wasCut && reason < opened && !s.disk && !stiff && eng != nil &&
+	if eng := d.st.Get().Engineers[p.id]; call == closeCall && wasOpen && !wasCut && reason < opened && !s.disk && !stiff && !unset && eng != nil &&
 		eng.State == store.Online && !s.waiting(d, p.id) {
 		s.wrong("closed for no reason", "%s was online and healthy, and nothing has happened since the network was opened", p.name)
 	}
@@ -416,7 +450,7 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		i := w.Instances[instance]
 		for _, n := range w.Nets {
 			if eng := d.st.Get().Engineers[p.id]; eng != nil && i != nil && n.VLAN == eng.Alloc.VLAN && n.Open && i.Running && i.Checked != i.Starts &&
-				time.Since(crashed) > crashBound {
+				time.Since(crashed) > crashBound && time.Since(outside) > outsideBound {
 				s.wrong("open without a check", "after %s the network of %s is open on a core whose exit was not checked", call, p.name)
 			}
 		}
@@ -426,7 +460,9 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 
 // allowed looks at the office allow-list when a network opens: it is the stored one, the one an
 // administrator is setting, or empty.
-func (s *storm) allowed(d *life) {
+//
+// A list from outside is noticed at the next look only, but at once by who finds that their network is gone.
+func (s *storm) allowed(d *life, p *person) {
 	state := d.st.Get()
 	ok := [][]backend.AccessRule{nil, state.Access.Rules}
 	for _, o := range state.Ops {
@@ -436,8 +472,26 @@ func (s *storm) allowed(d *life) {
 	}
 	var now []backend.AccessRule
 	s.router.Edit(func(w *fake.World) { now = slices.Clone(w.Access) })
+	s.mu.Lock()
+	unseen := slices.Contains(now, foreign) && !p.doubt && time.Since(s.foreign) < outsideBound
+	if p.doubt && !slices.Contains(now, foreign) {
+		p.doubt = false
+	}
+	s.mu.Unlock()
+	if unseen {
+		return
+	}
 	if !slices.ContainsFunc(ok, func(l []backend.AccessRule) bool { return fmt.Sprint(l) == fmt.Sprint(now) }) {
 		s.wrong("opened with a withdrawn allow-list", "%v is in force, stored is %v", now, state.Access.Rules)
+	}
+}
+
+// excused remembers that an operation ran while the allow-list could not be set.
+func (s *storm) excused(op string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, w := range s.ops {
+		w.excused = w.excused || w.op == op
 	}
 }
 
@@ -770,6 +824,74 @@ func (s *storm) crash() {
 	s.trace = append(s.trace, fmt.Sprintf("%9.3f CRASH of %s, %d, stays down: %v", time.Since(s.begun).Seconds(), p.name, p.instance, dies))
 }
 
+// outside is something on the router that is not the daemon: it takes a network away or opens one, or
+// flushes the whole table.
+func (s *storm) outside() {
+	state := s.life().st.Get()
+	what := s.rng.IntN(7) // 5 and 6 put another allow-list in, 6 takes a network away with it
+	s.mu.Lock()
+	var who []*person
+	for id, p := range s.people {
+		if state.Engineers[id] != nil {
+			who = append(who, p)
+		}
+	}
+	s.mu.Unlock()
+	if len(who) == 0 {
+		return
+	}
+	slices.SortFunc(who, func(a, b *person) int { return a.instance - b.instance })
+	if p := who[s.rng.IntN(len(who))]; what > 0 {
+		who = []*person{p}
+	}
+	s.mu.Lock() // before it happens, so that nobody is blamed for it
+	s.now++
+	if what >= 5 {
+		s.foreign, s.stuck = time.Now(), 0
+		for _, p := range s.people {
+			p.gone, p.doubt = false, false
+		}
+		if s.rng.IntN(2) == 0 { // and then it cannot be set, and the emptying hangs
+			s.stuck = 4
+		}
+	}
+	for _, p := range who {
+		p.reason, p.outside = s.now, time.Now()
+		for _, w := range s.ops {
+			w.over = w.over || w.id == p.id
+		}
+	}
+	s.mu.Unlock()
+	s.router.Edit(func(w *fake.World) {
+		if what == 0 {
+			w.Access = nil
+		}
+		if what >= 5 {
+			w.Access = append(slices.Clone(state.Access.Rules), foreign)
+		}
+		for _, p := range who {
+			a := state.Engineers[p.id].Alloc
+			n := w.Nets[a.CIDR.String()]
+			switch {
+			case n == nil || n.VLAN != a.VLAN:
+			case what == 5:
+			case what == 0 || what == 1 || what == 6:
+				delete(w.Nets, a.CIDR.String())
+				s.mu.Lock()
+				p.gone = what == 6
+				s.mu.Unlock()
+			case what == 2:
+				n.Open, n.Portal = false, false
+			case what == 3:
+				n.Open = false
+			default:
+				n.Open, n.Portal = true, true
+			}
+		}
+	})
+	s.say("OUTSIDE %d, %d engineers, the first %s", what, len(who), who[0].name)
+}
+
 // replace is procd starting the core again with the working profile while a new one is checked.
 func (s *storm) replace(p *person) {
 	did := false
@@ -851,6 +973,7 @@ func (s *storm) check() {
 			}
 		}
 	}), d.ready
+	stuckAt := s.stuckAt
 	var ops []watched
 	for _, w := range s.ops {
 		ops = append(ops, *w)
@@ -869,11 +992,27 @@ func (s *storm) check() {
 		return troubled[fmt.Sprint(closeCall, " ", p.instance, " ", to)], p.trouble[to]
 	}
 	s.mu.Unlock()
+	stays := false
+	s.router.Edit(func(w *fake.World) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if slices.Contains(w.Access, foreign) && time.Since(s.foreign) > calmBound {
+			for _, n := range w.Nets {
+				stays = stays || n.Open
+			}
+		}
+	})
+	if stays {
+		s.wrong("the foreign list stays", "somebody is online with an allow-list that something outside put in %v ago", time.Since(s.foreign))
+	}
 	for _, p := range people {
 		since := p.cutAt
 		hangs, trouble := closing(p)
 		if trouble.After(since) {
 			since = trouble
+		}
+		if time.Since(p.outside) < outsideBound {
+			continue
 		}
 		if p.cut && ready && !hangs && time.Since(since) > gateBound {
 			open, portal := s.reach(p.id)
@@ -896,7 +1035,7 @@ func (s *storm) check() {
 					since = t
 				}
 			}
-			if eng == nil || p.faulty || s.shared || hangs || time.Since(since) < crashBound {
+			if eng == nil || p.faulty || s.shared || hangs || time.Since(since) < crashBound || time.Since(p.outside) < outsideBound {
 				continue
 			}
 			n, i := w.Nets[eng.Alloc.CIDR.String()], w.Instances[p.instance]
@@ -920,6 +1059,13 @@ func (s *storm) check() {
 			continue
 		}
 		text := fmt.Sprintf("%s of %s, who has no faults: %+v", o.Kind, p.name, o.Steps)
+		if !stuckAt.IsZero() && time.Since(stuckAt) < calmBound { // nothing opens while the list cannot be set
+			s.excused(w.op)
+			continue
+		}
+		if w.excused {
+			continue
+		}
 		if o.State == store.Running && ready {
 			s.slowest = max(s.slowest, time.Since(w.at))
 		}
@@ -1090,6 +1236,9 @@ func (s *storm) run() {
 		}
 		if s.rng.IntN(10) == 0 {
 			s.crash()
+		}
+		if s.rng.IntN(8) == 0 {
+			s.outside()
 		}
 		s.request()
 		switch {

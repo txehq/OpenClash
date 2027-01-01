@@ -55,6 +55,7 @@ const (
 	atOnceFor    = 15 * time.Second // after which a start that hangs does not count any more
 	readLimit    = 20 * time.Second // for a look at the router
 	startLimit   = 10 * time.Second // for that at the start, before the gate closes
+	emptyLimit   = 10 * time.Second // for emptying the allow-list, before everyone is closed
 	sureAfter    = 5 * time.Second  // a core that does not answer is asked once more
 	keepOps      = 24 * time.Hour   // how long a finished operation can be asked for
 	keepVersions = 20               // rule versions kept for undo
@@ -82,6 +83,7 @@ type Engine struct {
 	wg        sync.WaitGroup
 	admission sync.Mutex    // held while an operation is decided and written, never during a call
 	places    chan struct{} // for heavy work
+	reads     chan struct{} // for the looks that come every minute
 	access    access
 	control   control
 
@@ -107,7 +109,7 @@ type Engine struct {
 func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
-		places: make(chan struct{}, atOnce), access: access{wake: make(chan struct{}, 1)}, control: control{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, turns: map[string]chan struct{}{}, taken: map[string]bool{},
+		places: make(chan struct{}, atOnce), reads: make(chan struct{}, readsAtOnce), access: access{wake: make(chan struct{}, 1), busy: make(chan struct{}, 1)}, control: control{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, turns: map[string]chan struct{}{}, taken: map[string]bool{},
 		RetryEvery: time.Minute, CheckEvery: time.Minute, StepTimeout: 2 * time.Minute, PauseLimit: 10 * time.Second, Hook: func(string) {}}
 }
 

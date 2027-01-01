@@ -141,7 +141,8 @@ type Gate interface {
 	// false, something newer was decided, and Set must change nothing and return ErrStale. current
 	// is quick and never waits.
 	Set(ctx context.Context, a numbering.Alloc, access Access, current func() bool) error
-	// State looks at the router. It changes nothing. A network that does not exist is Blocked.
+	// State looks at the router. It changes nothing. The daemon asks every minute for everyone, so it
+	// must not wait for anything that concerns another engineer. A network that does not exist is Blocked.
 	State(ctx context.Context, a numbering.Alloc) (Access, error)
 }
 
@@ -165,7 +166,7 @@ type Network interface {
 	// that of one that exists stays as it is.
 	Ensure(ctx context.Context, a numbering.Alloc) error
 	// Inspect reports whether interface, addresses and filter are complete and exactly as Ensure
-	// leaves them for this allocation. It changes nothing.
+	// leaves them for this allocation. It changes nothing, and is asked as often as Gate.State.
 	Inspect(ctx context.Context, a numbering.Alloc) (complete bool, err error)
 	// Devices counts the devices that are connected now. It changes nothing and answers within two
 	// seconds. An error means that the number is not known; never return 0 for that.
