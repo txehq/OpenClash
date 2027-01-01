@@ -6,9 +6,26 @@
 #than 0 keeps this script, and it runs again at the next boot or install
 [ "$(df -kP /etc | awk 'END { print $(NF-2) + 0 }')" -ge 512 ] || { echo "luci-app-openclash: the disk is full, nothing was set up" >&2; exit 1; }
 
+#what the preinst kept on the disk before the postrm of stock or v0.48.002_p1 deleted everything. Looked at
+#before anything here writes the settings: ones written long after that copy are the user's, and stay. The
+#touch: if this is cut short, what it has written by then is not
+OC_LEGACY=""
+if [ "$OC_HOT_INSTALL" != "1" ] && [ ! -f "/etc/openclash.keep/complete" ] && [ -f "/etc/openclash.legacy/complete" ]; then
+	if grep -qs "^config openclash 'config'" /etc/config/openclash && [ "$(date -r /etc/config/openclash +%s)" -gt "$(($(date -r /etc/openclash.legacy/complete +%s) + 600))" ]; then
+		echo "luci-app-openclash: the settings are newer than those kept by an unfinished upgrade, which are now in /etc/openclash.legacy.old" >&2
+		rm -rf /etc/openclash.legacy.old && mv /etc/openclash.legacy /etc/openclash.legacy.old
+	else
+		OC_LEGACY="/etc/openclash.legacy"
+		touch "$OC_LEGACY/complete"
+	fi
+fi
+
 #oc_put <from> <to>: a copy beside the file, then a rename, never into the file itself
 oc_put() {
 	mkdir -p "${2%/*}"
+	#from OC_LEGACY, which is on the same disk and goes away after this: a link needs no space. The rm:
+	#a rename over another link to the same file leaves both
+	[ -n "$OC_LEGACY" ] && ln -f "$1" "$2.oc_new" 2>/dev/null && mv -f "$2.oc_new" "$2" && { rm -f "$2.oc_new"; return 0; }
 	cp -pf "$1" "$2.oc_new" && cmp -s "$1" "$2.oc_new" && mv -f "$2.oc_new" "$2" && return 0
 	rm -f "$2.oc_new"
 	return 1
@@ -207,6 +224,20 @@ cp -f "/etc/openclash/rule_provider/oc-cn-domain.mrs" "/usr/share/openclash/back
 
 #Restore
 #kept on the disk (TXE-13744): by openclash_hot_install.sh, which also cleans up, or by prerm
+#the same as the copies in /tmp, which a power cut takes away (TXE-13744)
+if [ -n "$OC_LEGACY" ]; then
+	rm -rf /tmp/openclash.bak /tmp/openclash /tmp/openclash_instances.bak
+	cp -pf "$OC_LEGACY/1/uci" /tmp/openclash.bak && cmp -s "$OC_LEGACY/1/uci" /tmp/openclash.bak || exit 1
+	ln -s "$OC_LEGACY/1/home" /tmp/openclash
+	for d in "$OC_LEGACY"/*/; do
+		n=$(basename "$d")
+		[ "$n" != 1 ] || continue
+		mkdir -p "/tmp/openclash_instances.bak/$n"
+		cp -pf "${d}uci" "/tmp/openclash_instances.bak/$n/uci" && cmp -s "${d}uci" "/tmp/openclash_instances.bak/$n/uci" || exit 1
+		[ ! -d "${d}home" ] || ln -s "${d}home" "/tmp/openclash_instances.bak/$n/home"
+		[ ! -f "${d}enabled" ] || touch "/tmp/openclash_instances.bak/$n/enabled"
+	done
+fi
 if [ -f "/etc/openclash.keep/complete" ]; then
 	sh /usr/share/openclash/openclash_hot_install.sh --restore || exit 1
 elif [ -f "/tmp/openclash.bak" ]; then
@@ -319,6 +350,9 @@ fi
 
 #instances 2..9 copied aside by preinst/prerm (TXE-12019, docs/multi-instance.md)
 [ -d /tmp/openclash_instances.bak ] && sh /usr/share/openclash/openclash_instance.sh restore >/dev/null 2>&1
+#everything is back
+sync
+[ -z "$OC_LEGACY" ] || { rm -f "$OC_LEGACY/complete"; rm -rf "$OC_LEGACY"; }
 #a hot install (openclash_hot_install.sh) leaves the running instances alone: they keep their
 #core and rules, the new code applies at their next start
 if [ "$OC_HOT_INSTALL" != "1" ]; then

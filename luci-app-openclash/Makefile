@@ -102,9 +102,15 @@ define Package/$(PKG_NAME)/preinst
 	if [ "$$PKG_UPGRADE" = 1 ] && [ -f /etc/config/openclash ] && [ ! -f /etc/uci-defaults/luci-openclash ]; then
 		# Installed-Size is that of the compressed files, about a third of what they take
 		need=$$(awk '/^Installed-Size:/ { print int($$2 * 3 / 1024) }' "$${0%/*}/control" 2>/dev/null)
-		had=$$(sed "s#^#$$([ ! -d /overlay/upper ] || echo /overlay/upper)#" /usr/lib/opkg/info/luci-app-openclash.list 2>/dev/null | tr '\n' '\0' | xargs -0 ls -lnd 2>/dev/null | awk '{ n += $$5 } END { print int(n / 1024) }')
+		# the files below /etc/openclash are kept until the end, here or by the prerm
+		had=$$(grep -v '^/etc/openclash/' /usr/lib/opkg/info/luci-app-openclash.list 2>/dev/null | sed "s#^#$$([ ! -d /overlay/upper ] || echo /overlay/upper)#" | tr '\n' '\0' | xargs -0 ls -lnd 2>/dev/null | awk '{ n += $$5 } END { print int(n / 1024) }')
 		free=$$(df -kP /etc | awk 'END { print $$(NF-2) + 0 }')
-		[ "$$((free + $${had:-0}))" -ge "$$(($${need:-0} + 4096))" ] || refuse "not enough space on the disk: $$free kB free"
+		# legacy: the copy that is made below, of all but the cores
+		legacy=/etc/openclash.legacy copies=0
+		# settings that were written long after an earlier copy are the user's
+		[ -f $$legacy/complete ] && grep -q "^config openclash 'config'" /etc/config/openclash && [ "$$(date -r /etc/config/openclash +%s)" -gt "$$(($$(date -r $$legacy/complete +%s) + 600))" ] && rm -rf $$legacy.old && mv $$legacy $$legacy.old
+		[ -n "$$ours" ] || [ -f $$legacy/complete ] || copies=$$({ du -sk /etc/openclash /etc/openclash_[1-9]*; du -sk /etc/openclash/core /etc/openclash_[1-9]*/core | sed 's/^/-/'; } 2>/dev/null | awk '{ n += $$1 } END { print n + 0 }')
+		[ "$$((free + $${had:-0}))" -ge "$$(($${need:-0} + copies + 4096))" ] && [ "$$free" -ge "$$((copies + 1024))" ] || refuse "not enough space on the disk: $$free kB free"
 		# the prerm of this version has kept them on the disk
 		[ -n "$$ours" ] && exit 0
 	fi
@@ -136,6 +142,28 @@ define Package/$(PKG_NAME)/preinst
 			[ -f "$$c" ] && [ "$$n" -gt 1 ] 2>/dev/null || continue
 			cmp -s "$$c" "/tmp/openclash_instances.bak/$$n/uci" && [ "$$(sums "/etc/openclash_$$n")" = "$$(sums "/tmp/openclash_instances.bak/$$n/home")" ] || refuse "the settings of instance $$n could not be copied to /tmp"
 		done
+		# /tmp is gone after a power cut: the same on the disk. uci-defaults puts it back. One that is there
+		# is of an install that was cut short: then the live settings are the package's.
+		# keep_home <home> <dir>: a copy, but links to the cores, which are large and never written in place
+		keep_home() {
+			mkdir "$$2" || return 1
+			for f in "$$1"/* "$$1"/.[!.]*; do
+				[ -e "$$f" ] || [ -L "$$f" ] || continue
+				case "$$f" in */core) cp -al "$$f" "$$2/" ;; *) cp -a "$$f" "$$2/" ;; esac || return 1
+			done
+			[ "$$(sums "$$1")" = "$$(sums "$$2")" ]
+		}
+		if [ ! -f $$legacy/complete ]; then
+			rm -rf $$legacy
+			(umask 077; mkdir -p $$legacy/1) && cp -p /etc/config/openclash $$legacy/1/uci && cmp -s /etc/config/openclash $$legacy/1/uci && keep_home /etc/openclash $$legacy/1/home || { rm -rf $$legacy; refuse "the settings could not be kept on the disk"; }
+			for c in /etc/config/openclash_*; do
+				n=$${c##*_}
+				[ -f "$$c" ] && [ "$$n" -gt 1 ] 2>/dev/null || continue
+				mkdir $$legacy/$$n && cp -p "$$c" $$legacy/$$n/uci && cmp -s "$$c" $$legacy/$$n/uci && { [ ! -d "/etc/openclash_$$n" ] || keep_home "/etc/openclash_$$n" $$legacy/$$n/home; } || { rm -rf $$legacy; refuse "the settings of instance $$n could not be kept on the disk"; }
+				[ ! -e "/tmp/openclash_instances.bak/$$n/enabled" ] || touch $$legacy/$$n/enabled
+			done
+			touch $$legacy/complete && sync
+		fi
 	fi
 	exit 0
 endef
@@ -186,7 +214,9 @@ define Package/$(PKG_NAME)/postrm
 #!/bin/sh
 	# TXE-13744: an upgrade: uci-defaults of the new version puts the settings back
 	[ "$$PKG_UPGRADE" = 1 ] && [ -f /etc/openclash.keep/complete ] && exit 0
-	rm -rf /etc/openclash.keep /etc/uci-defaults/00_openclash_keep
+	rm -rf /etc/openclash.keep /etc/uci-defaults/00_openclash_keep /etc/openclash.legacy.old
+	# the only copy of the settings, when a reinstall is to finish an upgrade that was cut short
+	[ ! -f /etc/openclash.legacy/complete ] || echo "luci-app-openclash: the settings from before an unfinished upgrade stay in /etc/openclash.legacy" >&2
 	DEFAULT_DNSMASQ_CFGID="$$(uci -q show "dhcp.@dnsmasq[0]" | awk 'NR==1 {split($0, conf, /[.=]/); print conf[2]}' 2>/dev/null)"
 	if [ -f "/tmp/etc/dnsmasq.conf.$DEFAULT_DNSMASQ_CFGID" ]; then
 	   DNSMASQ_CONF_DIR="$$(awk -F '=' '/^conf-dir=/ {print $2}' "/tmp/etc/dnsmasq.conf.$DEFAULT_DNSMASQ_CFGID" 2>/dev/null)"
@@ -234,6 +264,8 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/*.*.lmo $(1)/usr/lib/lua/luci/i18n/
 	$(CP) $(PKG_BUILD_DIR)/root/* $(1)/
 	$(CP) $(PKG_BUILD_DIR)/luasrc/* $(1)/usr/lib/lua/luci/
+	# TXE-13744: what openclash_hot_install.sh compares an install with: every file that nothing changes later
+	(cd $(1) && find . -type f ! -path './etc/openclash/*' ! -path './etc/config/*' ! -path './etc/uci-defaults/*' ! -path './usr/share/openclash/ui/*' ! -path './usr/share/openclash/backup/*' ! -path './www/luci-static/resources/openclash/pac/*' ! -name files.md5 -exec md5sum {} + | sort -k 2 > usr/share/openclash/files.md5)
 endef
 
 $(eval $(call BuildPackage,$(PKG_NAME)))

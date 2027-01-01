@@ -91,7 +91,8 @@ The plugin update (Update in LuCI, the version list and the one-key update) read
 
 With opkg the package is installed by the hot install helper
 ([multi-instance.md](multi-instance.md#hot-install)), which is asked first: without enough space
-on the disk or in `/tmp` the update is refused before OpenClash is stopped, and the log says why.
+on the disk (35 to 45 MB in the tests) or in `/tmp` the update is refused before OpenClash is stopped, and the log
+says why. With less disk space, run the helper by hand with `--without-rollback`.
 
 The repository is named once, in `/usr/share/openclash/res/plugin_release_repo`; the Lua
 helpers (`luci.openclash`: `plugin_release_url`, `github_fetch_urls`), the shell checksum

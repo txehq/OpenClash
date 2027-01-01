@@ -95,7 +95,8 @@ run_with_timeout() {
 
 LAST_VER=$(echo "$PLUGIN_LATEST" |sed "s/^v//g" |tr -d "\n")
 if [ "$PKG_TYPE" = "opkg" ]; then
-   OP_CV=$(rm -f /var/lock/opkg.lock && opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
+   # not under an opkg that runs: an install may be under way (TXE-13744)
+   OP_CV=$({ pidof opkg || rm -f /var/lock/opkg.lock; } >/dev/null; opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
 else
    OP_CV=$(rm -f /lib/apk/db/lock && apk list luci-app-openclash 2>/dev/null|grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*(_p[0-9]+)?' | head -1 2>/dev/null)
 fi
@@ -327,7 +328,7 @@ check_install_success()
    local current_version=""
 
    if [ "$PKG_TYPE" = "opkg" ]; then
-      current_version=$(rm -f /var/lock/opkg.lock && opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
+      current_version=$({ pidof opkg || rm -f /var/lock/opkg.lock; } >/dev/null; opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
    else
       current_version=$(apk list luci-app-openclash 2>/dev/null |grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*(_p[0-9]+)?' | head -1 2>/dev/null)
    fi

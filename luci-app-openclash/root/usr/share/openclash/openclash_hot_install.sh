@@ -5,23 +5,23 @@
 # survive.
 #
 #   sh openclash_hot_install.sh <luci-app-openclash .ipk>
+#   sh openclash_hot_install.sh --without-rollback <.ipk>   with less disk space, see "room"
 #   sh openclash_hot_install.sh --check <.ipk>   only say whether it would be refused
 #   openclash_hot_install.sh --keep | --restore  for the package's own scripts (plain opkg)
+#   openclash_hot_install.sh --guard | --boot    for an install that was cut short, see "heal"
 #
 # A plain "opkg install" runs the maintainer scripts of the installed package first; those of
 # upstream 0.48.002 (and of the earlier builds of this fork) stop OpenClash in prerm and
 # delete /etc/openclash and /etc/config/openclash in postrm. This script:
 #   1. checks the package, the disk, /tmp and the memory. Until here nothing has changed: it
 #      refuses with exit code 1;
-#   2. copies the settings to $KEEP, on the disk, so that a power cut does not lose them;
+#   2. copies the settings and the installed version to $KEEP, on the disk;
 #   3. replaces the two scripts of the installed package with ones that do nothing, runs opkg with
 #      OC_HOT_INSTALL=1, and compares every installed file with the package: opkg itself ignores
 #      write errors and reports success;
 #   4. puts back the settings and the boot links as they were, each file by rename, and checks them.
 # If anything fails after step 2 the installed version is put back, whole, and the exit code is 1. After
-# a kill a guard process does that, and after a power cut the next boot; until then a second run goes
-# on from $KEEP, not from what the first one left. Where the disk has no room for links to the
-# installed version (see "room"), only the settings are put back: then run it again.
+# a kill a guard process does that, and after a power cut the next boot.
 #
 # The running cores keep the code and rules they were started with: the new firewall code
 # applies at the next start, restart or firewall reload of each instance.
@@ -38,12 +38,17 @@ CONF="/etc/config/openclash"
 HOME_DIR="/etc/openclash"
 UI="/usr/share/openclash/ui"
 DEFAULTS="/etc/uci-defaults/luci-openclash"
-# what an interrupted run goes on from. It exists under this name only when it is complete
+# the checksums of the package's files that nothing changes after the install (Makefile)
+SUMS="/usr/share/openclash/files.md5"
+# the settings and the installed version, while an install runs. It exists under this name only when
+# it is complete
 KEEP="/etc/openclash.keep"
-# the data files and dashboards, when the disk has no room for them: they can be downloaded again
+# the data files and dashboards with --without-rollback: they can be downloaded again
 KEEP_TMP="/tmp/openclash_keep_data"
 # run by the next boot, first of all uci-defaults, when the power fails during an install
 HOOK="/etc/uci-defaults/00_openclash_keep"
+# what the preinst keeps when plain opkg replaces stock or v0.48.002_p1, whose postrm deletes everything
+LEGACY="/etc/openclash.legacy"
 # kB that must stay free. Disk: what uci, opkg's own lists and the cores write meanwhile. /tmp:
 # opkg unpacks the control files there, and procd dies, and the router with it, when /tmp is full
 # (docs/multi-instance.md). Memory: opkg itself
@@ -63,7 +68,7 @@ mem_kb() { awk '/^MemAvailable:/ { print $2 }' /proc/meminfo; }
 # 1: only those without a second link, which deleting them frees
 kb_of() { tr '\n' '\0' | xargs -0 ls -lnd 2>/dev/null | awk -v one="$1" '/^-/ && (one == "" || $2 == 1) { n += int(($5 + 4095) / 4096) * 4 } END { print n + 0 }'; }
 # on_upper: the files named on stdin, as they are in the writable layer. What is only in the
-# firmware's read-only layer frees nothing when it is deleted, and a link to it is a copy
+# firmware's read-only layer frees nothing when it is deleted
 on_upper() { if [ -d /overlay/upper ]; then sed 's#^#/overlay/upper#'; else cat; fi; }
 
 sync_file() { fsync "$@" 2>/dev/null || sync; }
@@ -95,6 +100,20 @@ put_data() {
 boots() { [ -n "$(find /etc/rc.d -name 'S[0-9]*openclash' 2>/dev/null)" ]; }
 settings_ok() { [ -s "$1" ] && grep -q "^config openclash 'config'" "$1"; }
 
+# How far an install got is not guessed from the files: these marks in $KEEP say it. Each is made when
+# there is space, as mark.<name>, and set by a rename, which needs none
+#   started        opkg may have changed something
+#   restored       the user's settings are in place again
+#   live           an install has failed and put them back: what is there since is the user's
+#   rolling_back   the installed version is being put back: only that, to its end, is right then
+MARKS="started restored live rolling_back"
+mark() {
+   mv -f "$KEEP/mark.$1" "$KEEP/$1" 2>/dev/null || [ -f "$KEEP/$1" ] || : > "$KEEP/$1" 2>/dev/null
+   touch "$KEEP/$1" 2>/dev/null
+   sync_file "$KEEP/$1"
+   [ -f "$KEEP/$1" ]
+}
+
 # opkg writes its list of installed packages into the live file, as the last thing it does: a full
 # disk or a kill at that moment leaves it cut off, and then opkg can install nothing any more. A whole
 # one ends with an empty line, and knows every package of the kept one whose files are still there
@@ -112,13 +131,24 @@ repair_status() {
    say "opkg's list of installed packages was cut off, the kept one is put back"
    put "$KEEP/opkg-status" "$STATUS"
 }
+# put_status: our package's entry as it was. The rest of the list stays, if it is whole: other packages
+# may have been installed since
+put_status() {
+   [ -s "$KEEP/opkg-status" ] || return 0
+   if status_ok && {  awk -v RS= -v ORS='\n\n' -v p="$PKG" '$2 != p' "$STATUS"
+                      awk -v RS= -v ORS='\n\n' -v p="$PKG" '$2 == p' "$KEEP/opkg-status"; } > "$KEEP/status.new" 2>/dev/null &&
+      [ "$(grep -c '^Package: ' "$KEEP/status.new")" = "$({ grep '^Package: ' "$STATUS"; echo "Package: $PKG"; } | sort -u | wc -l)" ]; then
+      put "$KEEP/status.new" "$STATUS"
+   else put "$KEEP/opkg-status" "$STATUS"; fi
+}
 
-# in_place <setting>: a failed install has put all settings back: what is there now is the user's, and
-# may have been changed or emptied since. (A new install starts without this mark)
-in_place() { [ -f "$KEEP/restored" ] && [ -f "$1" ]; }
-# changed_since <data file>: the same for a data file, which that install may not have put back: newer
-# than the mark (opkg gives its files the package's older date)
-changed_since() { [ -f "$KEEP/restored" ] && [ -s "$1" ] && [ "$1" -nt "$KEEP/restored" ]; }
+# edited <file> [mark]: changed by someone long after the install was cut short, which itself takes seconds
+edited() { [ -s "$1" ] && [ -f "${2:-$KEEP/started}" ] && [ "$(date -r "$1" +%s)" -gt "$(($(date -r "${2:-$KEEP/started}" +%s) + 600))" ]; }
+# users_own <setting>: what is there now is newer than the kept one; it may have been emptied
+users_own() { { [ -f "$KEEP/live" ] && [ -f "$1" ]; } || edited "$1"; }
+# changed_since <data file>: the same for a data file, which a failed install may not have put back:
+# newer than the mark (opkg gives its files the package's older date)
+changed_since() { [ -f "$KEEP/live" ] && [ -s "$1" ] && [ "$1" -nt "$KEEP/live" ]; }
 # the router's own settings, which uci replaces with an empty or cut file on a full disk
 ROUTER_CONFIGS="firewall dhcp uhttpd ucitrack"
 config_ok() { [ -s "/etc/config/$1" ] && uci -q show "$1" >/dev/null; }
@@ -150,6 +180,15 @@ interrupted() {
    done
    return 1
 }
+installed_version() { opkg status "$PKG" 2>/dev/null | sed -n 's/^Version: //p'; }
+# opkg writes the version into its list last of all
+versions_agree() { [ -n "$(installed_version)" ] && [ "$(installed_version)" = "$(sed -n 's/^Version: //p' "$INFO/$PKG.control" 2>/dev/null)" ]; }
+# whole: every file of the installed package is there, and has the package's content, if it has $SUMS
+whole() {
+   local f
+   for f in $(grep -v "^$HOME_DIR/\|^$UI/\|^$DEFAULTS\$" "$INFO/$PKG.list" 2>/dev/null); do [ -e "$f" ] || return 1; done
+   [ ! -f "$SUMS" ] || (cd / && md5sum -c "$SUMS" >/dev/null 2>&1)
+}
 
 # the package's own files below /etc/openclash, one path relative to it per line: those of the
 # installed package and, when there is one, of the package to install
@@ -166,19 +205,25 @@ is_setting() { case "$1" in custom/*|overwrite/*) return 0 ;; esac; return 1; }
 
 # replaced: the installed package's scripts are already those of this script
 replaced() { grep -q 'replaced by openclash_hot_install.sh' "$INFO/$PKG.prerm" 2>/dev/null; }
+# the installed package's own scripts, if opkg did not get as far as removing it
+undo_scripts() {
+   local f
+   [ -f "$INFO/$PKG.control" ] && replaced || return 0
+   for f in prerm-pkg postrm-pkg postrm prerm; do
+      [ ! -f "$KEEP/info/$PKG.$f" ] || put "$KEEP/info/$PKG.$f" "$INFO/$PKG.$f" || return 1
+   done
+}
 
-# where the user's copy of a file is: live, in $KEEP, or in /tmp, where a killed install of an
-# earlier version left it
+# where the user's copy of a file is: live, in $KEEP (an install that could not be healed), or in /tmp,
+# where a killed install of an earlier version left it
 pick_source() {
    SOURCE=live
-   recover
-   # killed, and its guard too, before opkg had changed anything
-   interrupted || { undo_scripts; return 0; }
+   interrupted || [ -f "$KEEP/complete" ] || return 0
    if [ -f "$KEEP/complete" ]; then
       SOURCE=keep
       # an install that failed has put the settings back: they may have been changed since
-      [ -f "$KEEP/restored" ] && settings_ok "$CONF" && SOURCE=restored
-   elif settings_ok /tmp/openclash.bak && [ ! -L /tmp/openclash ]; then
+      [ -f "$KEEP/live" ] && settings_ok "$CONF" && SOURCE=restored
+   elif settings_ok /tmp/openclash.bak && [ ! -L /tmp/openclash ] && ! { settings_ok "$CONF" && edited "$CONF" /tmp/openclash.bak; }; then
       SOURCE=tmp
    fi
 }
@@ -203,9 +248,11 @@ src() {
    return 1
 }
 
-# room: what the install needs at its worst moment, and where the data files go meanwhile
+# room: what the install needs at its worst moment: the new version beside a copy of the installed one.
+# With --without-rollback it makes do without that copy: the data files and dashboards go to /tmp, and an
+# install that is cut short has to be run again
 room() {
-   local f s new kept="" copies=0 data=0 code=0 freed disk_need tmp_need disk tmp mem
+   local f s new kept="" copies=0 data=0 code=0 freed disk_need tmp_need disk tmp mem hint=""
    new=$(echo "$NEW_FILES" | awk 'NF { n += int(($1 + 4095) / 4096) * 4 } END { print n + 0 }')
    if [ "$SOURCE" = keep ]; then
       copies=0; kept=$(home_files | sed "s#^#$HOME_DIR/#")
@@ -223,25 +270,26 @@ room() {
    [ "$disk_need" -lt "$((copies + data + code + DISK_SPARE))" ] && disk_need=$((copies + data + code + DISK_SPARE))
    DATA_AT=disk
    if [ "$disk" -lt "$disk_need" ] && [ "$data" -gt 0 ]; then
-      # the data files and dashboards to /tmp instead, and no copy of the code: then the installed
-      # version cannot be put back
-      DATA_AT=tmp
-      disk_need=$((new + copies - freed + DISK_SPARE))
-      [ "$disk_need" -lt "$((copies + DISK_SPARE))" ] && disk_need=$((copies + DISK_SPARE))
-      tmp_need=$((tmp_need + data))
+      if [ -n "$LESS" ]; then
+         DATA_AT=tmp
+         disk_need=$((new + copies - freed + DISK_SPARE))
+         [ "$disk_need" -lt "$((copies + DISK_SPARE))" ] && disk_need=$((copies + DISK_SPARE))
+         tmp_need=$((tmp_need + data))
+      else hint=". With --without-rollback it needs less, but an install that is cut short must then be run again"; fi
    fi
    say "space (kB): disk $disk free, $disk_need needed; /tmp $tmp free, $tmp_need needed; memory $mem available, $((MEM_SPARE + tmp_need - TMP_SPARE)) needed"
-   [ "$disk" -ge "$disk_need" ] || die "refused, nothing was changed: not enough space on the disk ($disk kB free, $disk_need kB needed)"
+   [ "$disk" -ge "$disk_need" ] || die "refused, nothing was changed: not enough space on the disk ($disk kB free, $disk_need kB needed)$hint"
    [ "$tmp" -ge "$tmp_need" ] || die "refused, nothing was changed: not enough space in /tmp ($tmp kB free, $tmp_need kB needed)"
    [ "$mem" -ge "$((MEM_SPARE + tmp_need - TMP_SPARE))" ] || die "refused, nothing was changed: not enough memory ($mem kB available, $((MEM_SPARE + tmp_need - TMP_SPARE)) kB needed)"
 }
 
-# keep: the settings, the package's data files and the boot link, to $KEEP
+# keep: the settings, the boot link and the installed version, to $KEEP
 keep() {
    local f s data
    if [ "$SOURCE" = keep ]; then
       say "going on from an interrupted install, with the settings kept in $KEEP"
-      rm -f "$KEEP/restored"
+      for f in $MARKS; do : > "$KEEP/mark.$f" || return 1; done
+      rm -f "$KEEP/restored" "$KEEP/live" "$KEEP/rolling_back"
       [ -L "$KEEP/data" ] && [ ! -d "$KEEP/data" ] &&
          say "WARNING: the router restarted, and the data files and dashboards that had to be kept in /tmp are gone: those of the package are installed, update them in OpenClash"
       # the router's own settings may have been changed since: only a damaged file is the kept one.
@@ -254,6 +302,7 @@ keep() {
    fi
    [ "$SOURCE" = tmp ] && say "the settings that an earlier install or removal left in /tmp are used"
    rm -rf "$KEEP.new" && mkdir -m 700 "$KEEP.new" || return 1
+   for f in $MARKS; do : > "$KEEP.new/mark.$f" || return 1; done
    if s=$(src settings); then cp -p "$s" "$KEEP.new/settings" && cmp -s "$s" "$KEEP.new/settings" || return 1; fi
    # uci replaces these with an empty file when it commits them on a full disk
    mkdir "$KEEP.new/etc" || return 1
@@ -268,11 +317,8 @@ keep() {
    mkdir -m 700 "$data" || return 1
    for f in $(home_files); do
       s=$(src "home/$f") || continue
-      if is_setting "$f"; then
-         mkdir -p "$KEEP.new/home/${f%/*}" && cp -p "$s" "$KEEP.new/home/$f" && cmp -s "$s" "$KEEP.new/home/$f" || return 1
-      else
-         copy "$s" "$data/home/$f" || return 1
-      fi
+      if is_setting "$f"; then copy "$s" "$KEEP.new/home/$f" || return 1
+      else copy "$s" "$data/home/$f" || return 1; fi
    done
    if s=$(src ui) && { [ -d "$s/metacubexd" ] || [ -d "$s/zashboard" ] || [ -d "$s/yacd" ] || [ -d "$s/dashboard" ]; }; then
       mkdir -p "$data/ui" && cp -a "$s/." "$data/ui/" && [ "$(tree_sum "$s")" = "$(tree_sum "$data/ui")" ] || return 1
@@ -314,18 +360,18 @@ keep() {
 
 tree_sum() { (cd "$1" 2>/dev/null && find . -type f | sort | tr '\n' '\0' | xargs -0 md5sum) | md5sum; }
 
-# restore [failed|all]: everything in $KEEP back to where it was; what is already right is not written.
-# all: the data too, whatever the new package brought. failed: only the settings decide whether it
-# succeeded, and $KEEP stays for the next run
+# restore [failed|all]: everything in $KEEP back to where it was; what is already right is not written,
+# and what the user has changed since stays. all: the data too, whatever the new package brought.
+# failed: only the settings decide whether it succeeded
 restore() {
    local f rc=0 drc=0
    [ -f "$KEEP/complete" ] || return 0
    # copies that a killed run was writing
    find "$HOME_DIR" /etc/config "$INFO" "$STATUS.oc_new" -name '*.oc_new' -type f -exec rm -f {} + 2>/dev/null
-   if [ -f "$KEEP/settings" ] && ! { in_place "$CONF" && settings_ok "$CONF"; }; then put "$KEEP/settings" "$CONF" || rc=1; fi
+   if [ -f "$KEEP/settings" ] && ! { users_own "$CONF" && settings_ok "$CONF"; }; then put "$KEEP/settings" "$CONF" || rc=1; fi
    if [ -d "$KEEP/home" ]; then
       for f in $(cd "$KEEP/home" && find . -type f); do
-         in_place "$HOME_DIR/${f#./}" || put "$KEEP/home/$f" "$HOME_DIR/${f#./}" || rc=1
+         users_own "$HOME_DIR/${f#./}" || put "$KEEP/home/$f" "$HOME_DIR/${f#./}" || rc=1
       done
    fi
    # the data: what the user has downloaded stays, unless the package brings a newer one, or the
@@ -368,9 +414,30 @@ restore() {
       if [ -f "$KEEP/boots" ]; then /etc/init.d/openclash enabled || rc=1; fi
    fi
    sync
-   # the mark says that the install is over. In a hot install opkg is not done when its uci-defaults is
-   if [ "$rc" = 0 ] && [ "$OC_HOT_INSTALL" != 1 ]; then : > "$KEEP/restored" 2>/dev/null; fi
-   return $rc
+   [ "$rc" = 0 ] || return 1
+   [ -z "$1" ] || mark live
+   mark restored
+}
+
+# An install that is cut short puts the installed version back without anyone's help. A kill: the guard, a
+# process of its own, waits for the end of the install. A power cut: the next boot runs $HOOK, before
+# OpenClash starts. Both, and every new run, call "heal", under the lock: then whatever $KEEP holds is of
+# an install that is over.
+
+# heal: 0 when no install is pending any more, and $KEEP is gone
+heal() {
+   recover
+   settled || { roll_back && forget; }
+}
+# settled: nothing has to be rolled back
+settled() {
+   if [ ! -f "$KEEP/complete" ]; then forget
+   elif [ -f "$KEEP/rolling_back" ]; then return 1
+   elif [ ! -f "$KEEP/started" ]; then undo_scripts && repair_status && forget
+   elif interrupted || ! status_ok || ! versions_agree || ! whole; then return 1
+   # the new version is complete, or someone has repaired the router by hand
+   elif [ -f "$KEEP/restored" ] || { settings_ok "$CONF" && edited "$CONF"; }; then repair_configs && undo_scripts && forget
+   else return 1; fi
 }
 
 # roll_back: the version that was installed, whole: its files, the settings, and what opkg knows of it.
@@ -379,6 +446,8 @@ roll_back() {
    local f
    [ -f "$KEEP/complete" ] && [ -d "$KEEP/files" ] && [ -s "$KEEP/info/$PKG.list" ] || return 1
    say "the version that was installed is put back"
+   ROLLED_BACK=1
+   mark rolling_back || return 1
    { cat "$KEEP/new_files" "$INFO/$PKG.list" 2>/dev/null; } | grep -v "^$HOME_DIR/\|^$UI/\|^$CONF\$" | sort -u | while read -r f; do
       [ -f "$f" ] && ! grep -qxF "$f" "$KEEP/info/$PKG.list" && rm -f "$f"
    done
@@ -387,77 +456,66 @@ roll_back() {
    repair_configs && restore all || return 1
    for f in "$KEEP/info/$PKG".*; do put "$f" "$INFO/${f##*/}" || return 1; done
    for f in "$INFO/$PKG".*; do [ -f "$KEEP/info/${f##*/}" ] || rm -f "$f"; done
-   if [ -s "$KEEP/opkg-status" ]; then put "$KEEP/opkg-status" "$STATUS" || return 1; fi
+   put_status || return 1
    sync
 }
 
-# An install that is cut short puts the installed version back without anyone's help, where $KEEP has
-# its files. A kill: the guard, a process of its own, waits for the end of the install. A power cut: the
-# next boot runs $HOOK, before OpenClash starts. Both find nothing to do after a complete install
-guard() { # <pid> [plain]
-   while kill -0 "$1" 2>/dev/null || pidof opkg >/dev/null; do sleep 1; done
-   lock || return 1
-   recover
-   if settled; then :
-   elif roll_back; then
-      forget
-      [ -z "$2" ] || { /etc/init.d/openclash enabled && /etc/init.d/openclash start 9>&-; }
-   # with the package's default settings in place they are better left paused
-   else restore failed || return 1
-   fi
+# a process is its pid and its start time: a pid is used again
+started_at() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $20 }'; }
+guard() { # <pid> <its start time> [plain]
+   while [ "$(started_at "$1")" = "$2" ] || pidof opkg >/dev/null; do sleep 1; done
+   # in plain mode it has the lock from --keep
+   [ -n "$3" ] || until lock; do :; done
+   until heal_or_settings; do flock -u 9; sleep 30; flock 9; done
    watchdogs CONT
+   # plain opkg had stopped it
+   [ -z "$3" ] || [ -z "$ROLLED_BACK" ] || { /etc/init.d/openclash enabled && /etc/init.d/openclash start 9>&-; }
 }
-# settled: there is nothing to roll back, and $KEEP is gone. Either it was never complete, or the new
-# version is whole, or someone has repaired the router since: then the settings are newer than the copy
-settled() {
-   if [ ! -f "$KEEP/complete" ]; then forget
-   elif ! interrupted && settings_ok "$CONF" && [ "$CONF" -nt "$KEEP/complete" ]; then
-      undo_scripts; repair_configs; repair_status; forget
-   elif installed_whole; then { [ -f "$KEEP/restored" ] || restore; } && forget
-   else return 1; fi
-}
-# installed_whole: opkg had finished with the new version, and so had its uci-defaults
-installed_whole() {
-   ! interrupted && status_ok || return 1
-   [ -f "$KEEP/restored" ] || [ "$(installed_version)" != "$(sed -n 's/^Version: //p' "$KEEP/info/$PKG.control" 2>/dev/null)" ]
-}
+# without the kept version (--without-rollback) the settings, and $KEEP stays for the next run. Where not
+# even they can be put back, the package's default settings are in place: then the watchdogs stay paused,
+# and the guard tries again until there is space
+heal_or_settings() { heal || { [ ! -d "$KEEP/files" ] && restore failed; }; }
 # watch_over: starts both, before "keep" writes anything. The braces: a hook that was cut off is a syntax
-# error and does nothing
+# error and does nothing. It stays for the next boot as long as it has not succeeded
 watch_over() { # <pid> [plain]
    local hook
    hook=$(umask 077; mktemp /tmp/openclash_hook.XXXXXX) || return 1
    cat > "$hook" <<EOF
-# put there by openclash_hot_install.sh: see "guard" in it
+# put there by openclash_hot_install.sh: see "heal" in it
 {
+r=0
 for d in $KEEP $KEEP.new $KEEP.old; do
-   if [ -f "\$d/complete" ] && [ -f "\$d/hot_install.sh" ]; then sh "\$d/hot_install.sh" --boot; break; fi
+   if [ -f "\$d/complete" ] && [ -f "\$d/hot_install.sh" ]; then sh "\$d/hot_install.sh" --boot || r=1; break; fi
 done
 [ -n "\$(ls $KEEP/complete $KEEP.new/complete $KEEP.old/complete 2>/dev/null)" ] || rm -rf $KEEP $KEEP.new $KEEP.old
-true
+[ "\$r" = 0 ]
 }
 EOF
    put "$hook" "$HOOK" || { rm -f "$hook" "$HOOK"; return 1; }
    rm -f "$hook"
    sync
-   setsid sh "$0" --guard "$@" </dev/null >/dev/null 2>&1 9>&- &
+   if [ -n "$2" ]; then setsid sh "$0" --guard "$1" "$(started_at "$1")" plain </dev/null >/dev/null 2>&1 &
+   else setsid sh "$0" --guard "$1" "$(started_at "$1")" </dev/null >/dev/null 2>&1 9>&- & fi
 }
 after_boot() {
    local links=1
-   recover
-   # the boot goes on when this fails
+   lock || return 1
    boots || links=0
-   settled && return 0
-   roll_back && forget || { restore failed; return 1; }
+   heal || { [ -d "$KEEP/files" ] || restore failed; return 1; }
    # the boot has read the list of links already
-   [ "$links" = 1 ] || { boots && (sleep 20; /etc/init.d/openclash start) </dev/null >/dev/null 2>&1 & }
+   [ "$links" = 1 ] || { boots && (sleep 20; /etc/init.d/openclash start) </dev/null >/dev/null 2>&1 9>&- & }
+   return 0
 }
 
-# lock: one install at a time; the guard of a killed one needs a moment
+# lock: one install at a time; the guard of a killed one needs a moment. Everything that changes $KEEP
+# holds it, but for the new package's uci-defaults: that runs within an install that does
 lock() {
    local i=0
+   [ -z "$LOCKED" ] || return 0
    mkdir -p /var/lock
    exec 9>/var/lock/openclash_hot_install.lock
    until flock -n 9; do i=$((i + 1)); [ "$i" -le 60 ] || return 1; sleep 1; done
+   LOCKED=1
 }
 
 # forget: the install is complete. The mark goes first, so that what is left is never half of it
@@ -474,6 +532,7 @@ forget() {
 wrong_files() {
    local f rel
    [ -f "$DEFAULTS" ] && echo "$DEFAULTS"
+   [ ! -f "$SUMS" ] || (cd / && md5sum -c "$SUMS" 2>/dev/null) | sed -n 's#^\./\(.*\): FAILED.*#/\1#p'
    echo "$NEW_FILES" | awk 'NF { print $2 }' | tr '\n' '\0' | xargs -0 ls -lnd 2>/dev/null | awk '{ print $5, $9 }' > "$LOG.have"
    echo "$NEW_FILES" | awk -v have="$LOG.have" 'BEGIN { while ((getline l < have) > 0) { split(l, x, " "); size[x[2]] = x[1] } }
       NF && size[$2] != $1 { print $2 }' | while read -r f; do
@@ -527,7 +586,7 @@ watchdogs() { local p; p=$(pidof openclash_watchdog.sh); [ -z "$p" ] || kill "-$
 
 read_package() {
    local control
-   [ -n "$IPK" ] && [ -f "$IPK" ] || die "usage: $0 [--check] <$PKG .ipk>"
+   [ -n "$IPK" ] && [ -f "$IPK" ] || die "usage: $0 [--check|--without-rollback] <$PKG .ipk>"
    command -v opkg >/dev/null 2>&1 || die "needs opkg (apk based releases are not supported)"
    control=$(tar -xzOf "$IPK" ./control.tar.gz 2>/dev/null | tar -xzO ./control 2>/dev/null)
    [ "$(echo "$control" | sed -n 's/^Package: //p')" = "$PKG" ] || die "refused, nothing was changed: $IPK is not a $PKG package"
@@ -539,23 +598,55 @@ read_package() {
    echo "$NEW_FILES" | grep -q ' /etc/init.d/openclash$' || die "refused, nothing was changed: $IPK is damaged"
 }
 
+noaction() {
+   local out
+   out=$(opkg install --noaction --force-downgrade --force-reinstall "$IPK" 2>&1) || die "refused, nothing was changed: opkg cannot install it: $(echo "$out" | tail -n 5 | tr '\n' ' ')"
+}
 check() {
-   local out n
+   local n
    read_package
+   lock || die "refused, nothing was changed: another install is running"
    case "$NEW_FILES" in *" /usr/share/openclash/openclash_instance.sh"*) ;; *)
       n=$(instances | sed 1d | tr '\n' ' ')
       [ -z "$n" ] || die "refused, nothing was changed: $VERSION knows only one instance, remove the others first (openclash_instance.sh remove <n>): $n" ;;
    esac
+   # an earlier install that was cut short comes to its end first
+   recover
+   [ ! -f "$KEEP/complete" ] || heal || say "an earlier install was cut short, and the version from before it cannot be put back"
    pick_source
    room
    repair_status || die "refused: opkg's list of installed packages is cut off and could not be put back, its copy is $KEEP/opkg-status"
-   out=$(opkg install --noaction --force-downgrade --force-reinstall "$IPK" 2>&1) || die "refused, nothing was changed: opkg cannot install it: $(echo "$out" | tail -n 5 | tr '\n' ' ')"
+   noaction
+}
+
+# finish_legacy: plain opkg was cut short while it replaced stock or v0.48.002_p1. Nothing runs any more,
+# and $LEGACY has all settings: the new package's uci-defaults puts them back
+finish_legacy() {
+   local new disk rc
+   say "an install with plain opkg was cut short: it is finished, with the settings kept in $LEGACY"
+   new=$(echo "$NEW_FILES" | awk 'NF { n += int(($1 + 4095) / 4096) * 4 } END { print n + 0 }') disk=$(free_kb /etc)
+   [ "$disk" -ge "$((new + DISK_SPARE))" ] || die "refused, nothing was changed: not enough space on the disk ($disk kB free, $((new + DISK_SPARE)) kB needed)"
+   noaction
+   opkg install --force-downgrade --force-reinstall "$IPK" > "$LOG" 2>&1 9>&-
+   rc=$?
+   cat "$LOG"
+   interrupted || ! whole || [ -e "$LEGACY" ] || [ "$(installed_version)" != "$VERSION" ] || { say "done, no core was running"; exit 0; }
+   die "FAILED (opkg: $rc, see $LOG). The settings are in $LEGACY: free some space and run this again"
 }
 
 install() {
    local before after files_before files_after rc wrong f
    trap '' HUP # the ssh session it was started from may end
-   lock || die "refused, nothing was changed: another hot install is running"
+   read_package
+   lock || die "refused, nothing was changed: another install is running"
+   if [ -f "$LEGACY/complete" ]; then
+      # settings written long after that are the user's. Aside, not deleted: OpenClash itself may have
+      # written them
+      if [ -f "$KEEP/complete" ] || ! interrupted || { settings_ok "$CONF" && edited "$CONF" "$LEGACY/complete"; }; then
+         say "the settings are newer than those kept by an unfinished upgrade, which are now in $LEGACY.old"
+         rm -rf "$LEGACY.old" && mv "$LEGACY" "$LEGACY.old"
+      else finish_legacy; fi
+   fi
    check
    before=$(running) files_before=$(stamps)
    say "running cores (instance:pid):${before:- none}"
@@ -564,13 +655,13 @@ install() {
    keep || { rm -rf "$KEEP.new" "$KEEP_TMP.new"; die "refused, nothing was changed: the settings could not be copied to $KEEP"; }
 
    trap '' INT TERM
-   echo "$NEW_FILES" | awk 'NF { print $2 }' > "$KEEP/new_files"
+   echo "$NEW_FILES" | awk 'NF { print $2 }' >> "$KEEP/new_files"
    trap 'watchdogs CONT' EXIT
    watchdogs STOP
    if [ -f "$INFO/$PKG.control" ]; then
       for f in prerm postrm; do
          printf '#!/bin/sh\n# replaced by openclash_hot_install.sh\nexit 0\n' > "$INFO/$PKG.$f.oc_new" && chmod 0755 "$INFO/$PKG.$f.oc_new" && mv -f "$INFO/$PKG.$f.oc_new" "$INFO/$PKG.$f" || {
-            undo_scripts; forget; die "the package's scripts could not be replaced, nothing was installed"; }
+            undo_scripts && forget; die "the package's scripts could not be replaced, nothing was installed"; }
       done
       rm -f "$INFO/$PKG.prerm-pkg" "$INFO/$PKG.postrm-pkg"
    fi
@@ -584,6 +675,7 @@ install() {
       mkdir /tmp/openclash_instances.bak
    fi
 
+   mark started || { undo_scripts && forget; die "$KEEP could not be written, nothing was installed"; }
    OC_HOT_INSTALL=1 opkg install --force-downgrade --force-reinstall "$IPK" > "$LOG" 2>&1 9>&-
    rc=$?
    cat "$LOG"
@@ -602,10 +694,10 @@ install() {
       for f in $ROUTER_CONFIGS; do
          [ -f "$KEEP/etc/$f" ] && { put "$KEEP/etc/$f" "/etc/config/$f" || say "/etc/config/$f could not be put back, its copy is $KEEP/etc/$f"; }
       done
-      restore failed || { trap - EXIT; die "FAILED, and the settings could not be put back: they are in $KEEP, and OpenClash's watchdogs are paused. Free some space and run this again"; }
+      restore failed || { trap - EXIT; die "FAILED, and the settings could not be put back: they are in $KEEP, and OpenClash's watchdogs are paused. Free some space: it is tried again every 30 s"; }
       die "FAILED (opkg: $rc, see $LOG). The settings are as before, but files of the package are missing: free some space and run this again, before the next reboot"
    fi
-   restore || { trap - EXIT; die "FAILED: the package is installed, but the settings could not all be put back: they are in $KEEP, and OpenClash's watchdogs are paused. Free some space and run this again"; }
+   restore || { trap - EXIT; die "FAILED: the package is installed, but the settings could not all be put back: they are in $KEEP, and OpenClash's watchdogs are paused. Free some space: the version from before is put back then"; }
 
    after=$(running) files_after=$(stamps)
    say "running cores after (instance:pid):${after:- none}"
@@ -619,25 +711,25 @@ install() {
       say "done, no core was running"
    fi
 }
-installed_version() { opkg status "$PKG" 2>/dev/null | sed -n 's/^Version: //p'; }
-# the installed package's own scripts, if opkg did not get as far as removing it
-undo_scripts() {
-   local f
-   [ -f "$INFO/$PKG.control" ] && replaced || return 0
-   for f in prerm postrm prerm-pkg postrm-pkg; do
-      [ -f "$KEEP/info/$PKG.$f" ] && put "$KEEP/info/$PKG.$f" "$INFO/$PKG.$f"
-   done
-}
 
+LESS="" ROLLED_BACK="" LOCKED=""
 case "$1" in
    --check) IPK=$2; check; say "$VERSION can be installed" ;;
-   # plain opkg, prerm of the installed package: refuse the upgrade or keep the settings
-   --keep) NEW_FILES=""; pick_source; room; p=$(pidof opkg | awk '{ print $1 }'); watch_over "${p:-$$}" plain && keep || exit 1 ;;
-   --guard) guard "$2" "$3" ;;
+   # plain opkg, prerm of the installed package: refuse the upgrade or keep the settings. The guard it
+   # starts holds the lock until opkg has ended
+   --keep) NEW_FILES=""
+      lock || die "refused, nothing was changed: another install is running"
+      recover
+      [ ! -f "$KEEP/complete" ] || heal || die "refused, nothing was changed: an earlier install was cut short, finish it with openclash_hot_install.sh"
+      pick_source; room; p=$(pidof opkg | awk '{ print $1 }')
+      watch_over "${p:-$$}" plain && keep && mark started || exit 1 ;;
+   --guard) guard "$2" "$3" "$4" ;;
    --boot) after_boot ;;
-   # plain opkg, uci-defaults of the new package. opkg writes its list of packages after that: $KEEP stays until it has ended
+   # plain opkg, uci-defaults of the new package. opkg writes its list of packages after that: the guard
+   # removes $KEEP when it has ended, and this does if the guard is gone
    --restore) recover; restore || exit 1
-      [ "$OC_HOT_INSTALL" = 1 ] || (while pidof opkg >/dev/null; do sleep 1; done; repair_status && forget) </dev/null >/dev/null 2>&1 & ;;
+      [ "$OC_HOT_INSTALL" = 1 ] || (while pidof opkg >/dev/null; do sleep 1; done; lock && heal) </dev/null >/dev/null 2>&1 & ;;
    *) case "$0" in /usr/share/openclash/*) die "run a copy outside /usr/share/openclash, see the header of this script" ;; esac
+      [ "$1" = --without-rollback ] && { LESS=1; shift; }
       IPK=$1; install ;;
 esac

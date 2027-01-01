@@ -307,14 +307,29 @@ settings and boot link, and nobody has to do anything for it:
 - the power fails: the next boot does, before OpenClash starts
   (`/etc/uci-defaults/00_openclash_keep`, removed afterwards).
 
-A copy never replaces newer settings: if the router was repaired by hand before the next boot or
-the next run, and its settings are newer than the copy, they stay and the copy is removed.
+This may itself be cut short: marks in `/etc/openclash.keep` say how far the install and the recovery
+got, and the next boot goes on from there. Until the recovery has succeeded the guard tries again
+every 30 seconds, and the boot script stays. Whether the files are complete is decided by their
+checksums (`/usr/share/openclash/files.md5`, part of the package). Only one install or recovery runs at
+a time.
 
-Then run the install again. The exception is a disk with too little room for both versions (step 1
-prints what it needs): then the data files and dashboards are kept in `/tmp`, the installed
-version's files are not kept, and only the settings are put back. In that case, run the helper
-again before the next reboot; after a power cut OpenClash stays off until you do, and the data
-files and dashboards are those of the package.
+A copy never replaces newer settings: settings changed after a failed install has put them back stay,
+and so do those of a router that was repaired by hand more than ten minutes after the install was cut
+short. Then the copy is removed.
+
+Then run the install again.
+
+**With too little disk space** for both versions (35 to 45 MB in the tests; step 1 prints the numbers) the helper
+refuses, and so does the in-app updater. Free some space, or run the helper with less protection:
+
+```
+sh /tmp/oc-hot.sh --without-rollback luci-app-openclash.ipk
+```
+
+The data files and dashboards are then kept in `/tmp`, the installed version's files are not kept, and
+after a failure only the settings are put back. In that case, run the helper again before the next
+reboot; after a power cut OpenClash stays off until you do, and the data files and dashboards are those
+of the package.
 
 No nft rule of any instance is touched, and the connections of the web servers stay open:
 uhttpd and nginx are neither restarted nor reloaded. When the package changes one of their
@@ -355,8 +370,14 @@ upstream 0.48.002 or from v0.48.002_p1:
 | cores keep running | yes | no | no |
 | too little disk space | refused | refused, and OpenClash is started again | refused, and OpenClash is started again |
 | too little space in `/tmp` | refused | refused when the old scripts' copy is incomplete, but those scripts fill `/tmp` first, which can restart the router | settings are kept on the disk |
-| killed or power cut half-way | the installed version comes back by itself | the settings are only in `/tmp` from the moment the old `postrm` deletes them: a power cut loses them | the installed version comes back by itself |
-| `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked | a removal for the package scripts: not checked |
+| killed or power cut half-way | the installed version comes back by itself | OpenClash is off, but all settings are on the disk, in `/etc/openclash.legacy`: run the helper, which finishes the install with them | the installed version comes back by itself |
+| `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked, and the settings are only in `/tmp` meanwhile | a removal for the package scripts: not checked, and the settings are only in `/tmp` meanwhile |
+
+`/etc/openclash.legacy` is made by the new package's `preinst`: copies of the settings and homes of all
+instances, only for root, with links to the cores. It is removed when the install is complete. An
+upgrade that has no room for it is refused. If the settings have been changed long after it was made,
+they stay, and it becomes `/etc/openclash.legacy.old`: it holds subscription links and passwords, so
+delete it when you don't need it.
 
 So use the helper from the new package, above all for the first upgrade. The in-app updater of
 v0.48.002_p1 still uses plain opkg; later ones use the helper.

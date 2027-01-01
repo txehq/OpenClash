@@ -4,7 +4,7 @@
 allow_package_files
 servfail_allow
 prepare() {
-   hot_install "$PACKAGE" && instance2_add && next_version "$PACKAGE" /work/next.ipk &&
+   hot_install "$PACKAGE" && instance2_add && next_payload "$PACKAGE" /work/next.ipk &&
    put_package /work/next.ipk /tmp/next.ipk && put_package "$PACKAGE" /tmp/this.ipk
 }
 op() { vm "cat > /tmp/office-killer.sh" < "$OFF/router/killer.sh" && on_router 900 "sh /tmp/office-killer.sh ${KILLS:-30}"; }
