@@ -1,6 +1,7 @@
 # the disk fills up while opkg writes our package: the install must fail and put the settings back,
 # and the same install must succeed once there is space (TXE-13744)
 allow_package_files
+for c in firewall openclash; do allow "config $c.*office_note*" "what the user changes after the failed install"; done
 op() {
    put_package "$PACKAGE" /tmp/office-pkg.ipk
    vm "tar -xzOf /tmp/office-pkg.ipk ./data.tar.gz | tar -xzO ./usr/share/openclash/openclash_hot_install.sh > /tmp/oc-hot.sh"
@@ -17,5 +18,14 @@ op() {
       cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; exit 1; }
       # opkg writes its list of packages into the live file
       n=$(grep -c "^Package:" /usr/lib/opkg/status); echo "packages that opkg knows: $n, before: $pkgs"; [ "$n" = "$pkgs" ] || exit 1
-      sh /tmp/oc-hot.sh /tmp/office-pkg.ipk'
+      # what the user changes now may not be taken back: not by the uci-defaults that the next boot runs
+      # (its part with the settings), and not by the next install
+      sleep 2
+      uci set firewall.office_note=rule; uci set firewall.office_note.enabled=0; uci commit firewall
+      uci set openclash.config.office_note=1; uci commit openclash
+      kept() { [ "$(uci -q get openclash.config.office_note)$(uci -q get firewall.office_note.enabled)" = 10 ] || { echo "$1 took back what the user changed"; exit 1; }; }
+      OC_HOT_INSTALL=1 sh /tmp/oc-hot.sh --restore || exit 1
+      kept "the next boot"
+      sh /tmp/oc-hot.sh /tmp/office-pkg.ipk || exit 1
+      kept "the next install"'
 }

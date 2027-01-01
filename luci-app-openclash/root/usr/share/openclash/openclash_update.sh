@@ -267,7 +267,7 @@ if [ -n "$DOWNLOAD_URL" ]; then
                continue
             else
                if [ "$PKG_TYPE" = "opkg" ]; then
-                  LOG_ERROR "【OpenClash - v$LAST_VER】Pre update test failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【opkg --force-downgrade install /tmp/openclash.ipk】"
+                  LOG_ERROR "【OpenClash - v$LAST_VER】Pre update test failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【cp /usr/share/openclash/openclash_hot_install.sh /tmp/oc-hot.sh; sh /tmp/oc-hot.sh /tmp/openclash.ipk】"
                else
                   LOG_ERROR "【OpenClash - v$LAST_VER】Pre update test failed after 3 attempts, the file is saved in /tmp/openclash.apk, please try to update manually with【apk add -q --force-overwrite --clean-protected --allow-untrusted /tmp/openclash.apk】"
                fi
@@ -405,12 +405,14 @@ install_success=false
 
 # opkg (TXE-13744): installed by the hot install helper, from a copy, because opkg replaces it. It
 # refuses without enough space: ask before OpenClash is stopped
-HOT=/tmp/openclash_hot_install.sh
 if [ "$PKG_TYPE" = "opkg" ]; then
-   cp -f /usr/share/openclash/openclash_hot_install.sh "$HOT"
-   if ! check_err=$(sh "$HOT" --check /tmp/openclash.ipk 2>&1); then
+   HOT_DIR=$(mktemp -d /tmp/openclash_hot.XXXXXX)
+   HOT="$HOT_DIR/openclash_hot_install.sh"
+   if ! check_err=$(cp /usr/share/openclash/openclash_hot_install.sh "$HOT" 2>&1 && cmp /usr/share/openclash/openclash_hot_install.sh "$HOT" 2>&1 && sh "$HOT" --check /tmp/openclash.ipk 2>&1); then
       LOG_ERROR "OpenClash was not updated and keeps running:【$(echo "$check_err" | tail -n 1 | head -c 500)】, the file is saved in /tmp/openclash.ipk"
+      [ -n "$HOT_DIR" ] && rm -rf "$HOT_DIR"
       dec_job_counter_and_restart 0
+      del_update_lock
       exit 1
    fi
 fi
@@ -455,6 +457,8 @@ while [ $install_retry_count -lt $max_install_retries ]; do
    fi
 done
 
+[ -n "$HOT_DIR" ] && rm -rf "$HOT_DIR"
+
 if [ "$install_success" = true ]; then
    if [ "$PKG_TYPE" = "opkg" ]; then
       rm -rf /tmp/openclash.ipk >/dev/null 2>&1
@@ -463,7 +467,7 @@ if [ "$install_success" = true ]; then
    fi
 else
    if [ "$PKG_TYPE" = "opkg" ]; then
-      LOG_ERROR "OpenClash update failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【opkg --force-downgrade install /tmp/openclash.ipk】【$(echo "$install_err" | tr '\n' ' ' | head -c 500)】"
+      LOG_ERROR "OpenClash update failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【cp /usr/share/openclash/openclash_hot_install.sh /tmp/oc-hot.sh; sh /tmp/oc-hot.sh /tmp/openclash.ipk】【$(echo "$install_err" | tr '\n' ' ' | head -c 500)】"
    else
       LOG_ERROR "OpenClash update failed after 3 attempts, the file is saved in /tmp/openclash.apk, please try to update manually with【apk add -q --force-overwrite --clean-protected --allow-untrusted /tmp/openclash.apk】【$(echo "$install_err" | tr '\n' ' ' | head -c 500)】"
    fi

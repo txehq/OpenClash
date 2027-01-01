@@ -105,6 +105,10 @@ repair_status() {
    put "$KEEP/opkg-status" "$STATUS"
 }
 
+# changed_since <file>: a failed install has put the settings back, and after that the user changed
+# this file (opkg gives its files the package's older date)
+changed_since() { [ -f "$KEEP/restored" ] && [ -s "$1" ] && [ "$1" -nt "$KEEP/restored" ]; }
+
 # interrupted: an install was cut short. Its files are gone, or its uci-defaults did not finish
 interrupted() {
    local f
@@ -152,7 +156,7 @@ src() {
          is_setting "${1#home/}" || kept=$KEEP/data/$1 ;;
    esac
    # a failed install has put back the settings, but perhaps not the data
-   case "$SOURCE:$kept" in restored:"$KEEP"/data/*) live=$kept ;; esac
+   case "$SOURCE:$kept" in restored:"$KEEP"/data/*) changed_since "$live" || live=$kept ;; esac
    case "$SOURCE" in
       keep) set -- "$kept" ;;
       restored) set -- "$live" "$kept" ;;
@@ -197,7 +201,15 @@ room() {
 # keep: the settings, the package's data files and the boot link, to $KEEP
 keep() {
    local f s data
-   if [ "$SOURCE" = keep ]; then say "going on from an interrupted install, with the settings kept in $KEEP"; return 0; fi
+   if [ "$SOURCE" = keep ]; then
+      say "going on from an interrupted install, with the settings kept in $KEEP"
+      rm -f "$KEEP/restored"
+      # the router's other settings may have been changed since: only a damaged file is the kept one
+      for f in firewall dhcp uhttpd ucitrack; do
+         [ -s "/etc/config/$f" ] && uci -q show "$f" >/dev/null && { put "/etc/config/$f" "$KEEP/etc/$f" || return 1; }
+      done
+      return 0
+   fi
    [ "$SOURCE" = tmp ] && say "the settings that an earlier install or removal left in /tmp are used"
    rm -rf "$KEEP.new" && mkdir -m 700 "$KEEP.new" || return 1
    if s=$(src settings); then cp -p "$s" "$KEEP.new/settings" && cmp -s "$s" "$KEEP.new/settings" || return 1; fi
@@ -255,15 +267,18 @@ restore() {
    [ -f "$KEEP/complete" ] || return 0
    # copies that a killed run was writing
    find "$HOME_DIR" /etc/config "$INFO" "$STATUS.oc_new" -name '*.oc_new' -type f -exec rm -f {} + 2>/dev/null
-   if [ -f "$KEEP/settings" ]; then put "$KEEP/settings" "$CONF" || rc=1; fi
+   if [ -f "$KEEP/settings" ] && ! changed_since "$CONF"; then put "$KEEP/settings" "$CONF" || rc=1; fi
    if [ -d "$KEEP/home" ]; then
-      for f in $(cd "$KEEP/home" && find . -type f); do put "$KEEP/home/$f" "$HOME_DIR/${f#./}" || rc=1; done
+      for f in $(cd "$KEEP/home" && find . -type f); do
+         changed_since "$HOME_DIR/${f#./}" || put "$KEEP/home/$f" "$HOME_DIR/${f#./}" || rc=1
+      done
    fi
    # the data: what the user has downloaded stays, unless the package brings a newer one, or the
    # list has the format of the other firewall
    if [ -d "$KEEP/data/home" ]; then
       for f in $(cd "$KEEP/data/home" && find . -type f); do
          f=${f#./}
+         changed_since "$HOME_DIR/$f" && continue
          case "$f" in
             rule_provider/oc-cn-domain.mrs) [ -s "$HOME_DIR/$f" ] && continue ;;
             GeoSite.dat) [ -s "$HOME_DIR/$f" ] && [ "$HOME_DIR/$f" -nt "$KEEP/data/home/$f" ] && [ -z "$1" ] && continue ;;
