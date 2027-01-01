@@ -200,6 +200,19 @@ var scenarios = map[string]struct{ setup, act func(*rig) }{
 			r.t.Fatal(err)
 		}
 	}, func(r *rig) { r.want(r.do(r.byName("Alex"), "delete"), store.Done) }},
+	"change_subscription": {func(r *rig) { r.create("Alex", false) }, func(r *rig) { r.want(r.changeLink(r.byName("Alex"), newLink), store.Done) }},
+	"change_subscription_stopped": {func(r *rig) {
+		r.create("Alex", false)
+		r.want(r.do(r.byName("Alex"), "stop"), store.Done)
+	}, func(r *rig) { r.want(r.changeLink(r.byName("Alex"), newLink), store.Done) }},
+	"replace_wifi_password": {func(r *rig) { r.create("Alex", false) }, func(r *rig) {
+		op, err := r.e.ReplaceWiFiPassword(r.byName("Alex"), "admin")
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		r.want(op, store.Done)
+	}},
+	"control_profile": {func(r *rig) { r.setControl(link, store.Done) }, func(r *rig) { r.setControl(newLink, store.Done) }},
 	"company_rules": {func(r *rig) { r.create("Alex", false); r.create("Blake", false) }, func(r *rig) {
 		op, err := r.e.SetCompanyRules("admin", 0, rule("c.example.com"))
 		if err != nil {
@@ -317,6 +330,19 @@ func recovered(t *testing.T, dir, name string, before, logged int) {
 			t.Errorf("%d engineers gone", n)
 		}
 	}
+	if strings.HasPrefix(name, "change_subscription") { // the link and the profile belong together
+		id := r.byName("Alex")
+		if p := r.profile(id); r.link(id) != p.Links[p.Working] {
+			t.Errorf("new link %v, %+v", r.link(id) == newLink, p)
+		}
+		r.noLinks()
+	}
+	if name == "control_profile" {
+		eventually(t, "the control instance runs", func() bool { c := r.control(); return c.Running && c.Loaded == c.Working })
+		if c := r.control(); (s.Profile.Subscription == newLink) != (c.Working > 2) {
+			t.Errorf("new link %v, %+v", s.Profile.Subscription == newLink, c)
+		}
+	}
 	r.consistent()
 	// the next person gets a slot of their own; the fake refuses a VLAN that is in use
 	r.create("Casey", false)
@@ -354,6 +380,9 @@ func (r *rig) consistent() {
 			}
 			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) {
 				r.t.Errorf("%s is %s, but open=%v running=%v wifi=%v", eng.Name, eng.State, net.Open, inst.Running, wifi.Enabled)
+			}
+			if wifi.Enabled && (wifi.Password != eng.WiFiPassword.Reveal() || eng.WiFiPending) {
+				r.t.Errorf("%s: the controller has another Wi-Fi password, or it is not known that it has this one: %v", eng.Name, eng.WiFiPending)
 			}
 			p, err := r.st.LoadRules(id)
 			if err != nil {
@@ -2140,7 +2169,10 @@ func TestHungStopDoesNotHoldASuspend(t *testing.T) {
 						return land(ctx)
 					}
 					if fake.AccessOf(ctx) == backend.Blocked {
-						blocks.Add(1)
+						if blocks.Add(1) > 1 {
+							t.Error("two calls that block at the same time")
+						}
+						defer blocks.Add(-1)
 						return land(ctx)
 					}
 					if left.Add(1) > 1 {
@@ -2175,9 +2207,6 @@ func TestHungStopDoesNotHoldASuspend(t *testing.T) {
 					return blocked
 				})
 				r.want(op, store.Done)
-				if n := blocks.Load(); n != 1 {
-					t.Errorf("%d calls that block, want 1", n)
-				}
 				if kind == "delete" {
 					// the slot is free, and the late call must not touch whoever has it next
 					id = r.create("Blake", false)

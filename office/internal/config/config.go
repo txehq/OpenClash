@@ -33,7 +33,39 @@ type Config struct {
 	FakeIPPrefix int
 	Issuer       string
 	ClientID     string
+	Portal       Portal
 }
+
+// Portal is the section of oc-portal, as far as its ports can clash with something. It listens on
+// them at the gateway address of each engineer network, and at the addresses in Listen.
+type Portal struct {
+	Enabled                 bool
+	Port, HTTPPort, DNSPort int
+	Listen                  []Listener
+}
+
+// Listener is an entry of the list portal.listen or portal.listen_http, which Field names.
+type Listener struct {
+	Field string
+	Addr  netip.AddrPort
+}
+
+// Ports are the portal's ports by the name of their option.
+func (p Portal) Ports() []PortOption {
+	return []PortOption{{"portal.port", p.Port}, {"portal.http_port", p.HTTPPort}, {"portal.dns_port", p.DNSPort}}
+}
+
+type PortOption struct {
+	Field string
+	Port  int
+}
+
+// MarkBits are added to an engineer's mark by the firewall, so the marks themselves must be free
+// of them: one for connections, and one for what has passed the feature's table.
+const (
+	ConnMark   = 0x10000
+	PassedMark = 0x20000
+)
 
 // Default is the configuration of an empty file.
 func Default() Config {
@@ -45,6 +77,7 @@ func Default() Config {
 		MarkBase:     0x4000,
 		FakeIPPools:  []netip.Prefix{netip.MustParsePrefix("198.19.0.0/16")},
 		FakeIPPrefix: 21,
+		Portal:       Portal{Port: 19443, HTTPPort: 19080, DNSPort: 19053},
 	}
 }
 
@@ -62,10 +95,6 @@ func Load(path string) (Config, []Problem, error) {
 		problems = append(problems, Problem{Code: "config", Field: field, Message: fmt.Sprintf(format, a...)})
 	}
 	for _, s := range sections {
-		if s.Type != "office" {
-			continue
-		}
-		c.Enabled = s.Get("enabled", "0") == "1"
 		number := func(field string, min, max int, set func(int)) {
 			v := s.Get(field, "")
 			if v == "" {
@@ -73,11 +102,39 @@ func Load(path string) (Config, []Problem, error) {
 			}
 			n, err := strconv.ParseInt(v, 0, 64)
 			if err != nil || n < int64(min) || n > int64(max) {
+				if s.Type == "portal" {
+					field = "portal." + field
+				}
 				bad(field, "%s must be a number from %d to %d", field, min, max)
 				return
 			}
 			set(int(n))
 		}
+		if s.Type == "portal" {
+			c.Portal.Enabled = s.Get("enabled", "0") == "1"
+			if c.Portal.Enabled {
+				number("port", 1, 65535, func(n int) { c.Portal.Port = n })
+				number("http_port", 1, 65535, func(n int) { c.Portal.HTTPPort = n })
+				number("dns_port", 1, 65535, func(n int) { c.Portal.DNSPort = n })
+				c.Portal.Listen = nil
+				for _, list := range []string{"listen", "listen_http"} {
+					for _, v := range s.Values(list) {
+						// the portal refuses to start with these
+						a, err := netip.ParseAddrPort(v)
+						if err != nil || a.Port() == 0 || a.Addr().Unmap().IsUnspecified() {
+							bad("portal."+list, "portal.%s must be an address of the router and a port, such as 192.0.2.1:8443", list)
+							continue
+						}
+						c.Portal.Listen = append(c.Portal.Listen, Listener{"portal." + list, a})
+					}
+				}
+			}
+			continue
+		}
+		if s.Type != "office" {
+			continue
+		}
+		c.Enabled = s.Get("enabled", "0") == "1"
 		number("max_engineers", 1, MaxSlots, func(n int) { c.MaxEngineers = n })
 		number("vlan_base", 1, 4093, func(n int) { c.VLANBase = n })
 		number("port_base", 1024, 65535, func(n int) { c.PortBase = n })
@@ -137,6 +194,28 @@ func (c Config) check() []Problem {
 	}
 	if top := c.PortBase + 10*(c.MaxEngineers+1); top > 65536 {
 		bad("port_base", "%d engineers from port %d do not fit below port 65536", c.MaxEngineers, c.PortBase)
+	}
+	if top := c.MarkBase + uint32(c.MaxEngineers); (c.MarkBase|top)&(ConnMark|PassedMark) != 0 {
+		bad("mark_base", "the marks %#x to %#x must not have the bits %#x and %#x, which the firewall adds to them", c.MarkBase, top, ConnMark, PassedMark)
+	}
+	if c.Portal.Enabled {
+		among := func(field string, port int) {
+			if first, last := c.PortBase, c.PortBase+10*(c.MaxEngineers+1)-1; port >= first && port <= last {
+				bad(field, "%s %d is among the ports of the instances, %d to %d", field, port, first, last)
+			}
+		}
+		for _, l := range c.Portal.Listen {
+			among(l.Field, int(l.Addr.Port()))
+		}
+		ports := c.Portal.Ports()
+		for i, p := range ports {
+			among(p.Field, p.Port)
+			for _, q := range ports[:i] {
+				if p.Port == q.Port {
+					bad(p.Field, "%s and %s are both %d", q.Field, p.Field, p.Port)
+				}
+			}
+		}
 	}
 	for i, p := range c.FakeIPPools {
 		if p.Bits() > c.FakeIPPrefix {

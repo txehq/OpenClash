@@ -26,8 +26,8 @@ func actor(r *http.Request) string {
 	return "root"
 }
 
-// engineerView has no field for a secret: the subscription link and the Wi-Fi password
-// are never returned.
+// engineerView has no field for a secret. The subscription link is never returned, and the Wi-Fi
+// password by one route only, once.
 type engineerView struct {
 	ID            string    `json:"id"`
 	Name          string    `json:"name"`
@@ -44,6 +44,8 @@ type engineerView struct {
 	Bound         bool      `json:"bound"` // has signed in to the portal
 	Fault         string    `json:"fault,omitempty"`
 	Warning       string    `json:"warning,omitempty"`
+	WiFiPassword  string    `json:"wifi_password"`     // pending, ready to be shown, or shown
+	Devices       *int      `json:"devices,omitempty"` // connected now; absent when that is not known
 	LastOp        string    `json:"last_op"`
 	Created       time.Time `json:"created"`
 }
@@ -53,9 +55,42 @@ func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerVi
 	if missing == nil {
 		missing = []string{}
 	}
+	password := "ready"
+	if eng.WiFiPending {
+		password = "pending"
+	} else if eng.WiFiShown {
+		password = "shown"
+	}
 	return engineerView{eng.ID, eng.Name, eng.Email, e.Health(ctx, eng), eng.Alloc.Slot, eng.Alloc.Instance,
 		eng.Alloc.VLAN, eng.Alloc.CIDR.String(), eng.ExitIP, e.SameExit(eng), eng.Follow, missing, eng.Subject != "",
-		eng.Fault, eng.Warning, eng.LastOp, eng.Created}
+		eng.Fault, eng.Warning, password, e.Devices(ctx, eng), eng.LastOp, eng.Created}
+}
+
+// Preflight is the answer of the check, which the daemon also prints on its own.
+func Preflight(problems []config.Problem) any {
+	if problems == nil {
+		problems = []config.Problem{}
+	}
+	return map[string]any{"ok": len(problems) == 0, "problems": problems}
+}
+
+func viewOp(o *store.Op) opView {
+	v := opView{o.ID, o.Kind, o.Engineer, o.State, o.Steps, o.Created, nil}
+	if v.Steps == nil {
+		v.Steps = []store.Step{}
+	}
+	if !o.Ended.IsZero() {
+		v.Ended = &o.Ended
+	}
+	return v
+}
+
+func readLink(r *http.Request) (secret.Text, error) {
+	var in struct {
+		Subscription string `json:"subscription"`
+	}
+	err := read(r, &in)
+	return secret.Text(in.Subscription), err
 }
 
 // Admin is the handler of admin.sock.
@@ -138,6 +173,23 @@ func Admin(e *engine.Engine) http.Handler {
 				return nil
 			}))
 		},
+		"PUT /v1/engineers/{id}/subscription": func(r *http.Request) (any, error) {
+			link, err := readLink(r)
+			if err != nil {
+				return nil, err
+			}
+			return started(e.ChangeSubscription(r.PathValue("id"), actor(r), link))
+		},
+		"POST /v1/engineers/{id}/wifi-password/show": func(r *http.Request) (any, error) {
+			password, err := e.ShowWiFiPassword(r.PathValue("id"), actor(r))
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"password": password.Reveal()}, nil
+		},
+		"POST /v1/engineers/{id}/wifi-password/replace": func(r *http.Request) (any, error) {
+			return started(e.ReplaceWiFiPassword(r.PathValue("id"), actor(r)))
+		},
 		"GET /v1/engineers/{id}/delete-preview": func(r *http.Request) (any, error) {
 			eng, err := find(r)
 			if err != nil {
@@ -170,6 +222,17 @@ func Admin(e *engine.Engine) http.Handler {
 				return nil
 			}))
 		},
+		"GET /v1/control": func(r *http.Request) (any, error) {
+			state, p := e.ControlState(r.Context())
+			return map[string]any{"state": state, "exit_ip": p.ExitIP, "fault": p.Fault}, nil
+		},
+		"PUT /v1/control/profile": func(r *http.Request) (any, error) {
+			link, err := readLink(r)
+			if err != nil {
+				return nil, err
+			}
+			return started(e.SetControlProfile(r.Context(), actor(r), link))
+		},
 		"GET /v1/control/selections": func(r *http.Request) (any, error) {
 			groups, err := e.ControlGroups(r.Context())
 			return map[string]any{"groups": groups}, err
@@ -192,8 +255,13 @@ func Admin(e *engine.Engine) http.Handler {
 			}
 			return started(e.SetCompanyRules(actor(r), *in.Rev, in.Rules))
 		},
-		"POST /v1/reload-all":   func(r *http.Request) (any, error) { return started(e.ReloadAll(actor(r))) },
-		"GET /v1/office-access": func(*http.Request) (any, error) { return e.Store.Get().Access, nil },
+		"POST /v1/reload-all": func(r *http.Request) (any, error) { return started(e.ReloadAll(actor(r))) },
+		"GET /v1/office-access": func(*http.Request) (any, error) {
+			return struct {
+				store.OfficeAccess
+				InForce bool `json:"in_force"`
+			}{e.Store.Get().Access, e.AccessInForce()}, nil
+		},
 		"PUT /v1/office-access": func(r *http.Request) (any, error) {
 			var in struct {
 				Rev   *int                 `json:"rev"`
@@ -211,25 +279,21 @@ func Admin(e *engine.Engine) http.Handler {
 			return started(e.SetOfficeAccess(actor(r), store.OfficeAccess{Rev: *in.Rev, Rules: in.Rules}))
 		},
 		"GET /v1/preflight": func(r *http.Request) (any, error) {
-			problems := e.Preflight(r.Context())
-			if problems == nil {
-				problems = []config.Problem{}
+			return Preflight(e.Preflight(r.Context())), nil
+		},
+		"GET /v1/ops": func(*http.Request) (any, error) {
+			list := []opView{}
+			for _, o := range e.Recent() {
+				list = append(list, viewOp(o))
 			}
-			return map[string]any{"ok": len(problems) == 0, "problems": problems}, nil
+			return map[string]any{"ops": list}, nil
 		},
 		"GET /v1/ops/{id}": func(r *http.Request) (any, error) {
 			o := e.Store.Get().Ops[r.PathValue("id")]
 			if o == nil {
 				return nil, &engine.Error{Status: http.StatusNotFound, Code: "not_found", Message: "there is no such operation"}
 			}
-			v := opView{o.ID, o.Kind, o.Engineer, o.State, o.Steps, o.Created, nil}
-			if v.Steps == nil {
-				v.Steps = []store.Step{}
-			}
-			if !o.Ended.IsZero() {
-				v.Ended = &o.Ended
-			}
-			return v, nil
+			return viewOp(o), nil
 		},
 		"GET /v1/log": func(*http.Request) (any, error) {
 			entries, err := e.Log.List()

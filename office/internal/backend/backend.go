@@ -82,7 +82,10 @@ var ErrRestart = errors.New("the core has to restart for this")
 // A core that is started again without the daemon, by procd or by hand, must come up with the
 // working profile and the rules last applied, or not at all. No instance starts by itself at boot.
 type Instances interface {
-	// Ensure creates the instance, stopped, or corrects its settings.
+	// Ensure creates the instance, stopped, or corrects its settings. Its configuration file is the
+	// first thing it makes, with a sign that it is this feature's. It fails on an instance without
+	// that sign, and Stop and Remove leave such a one alone: when Ensure has failed before, the
+	// number may be somebody else's by now.
 	Ensure(ctx context.Context, a numbering.Alloc) error
 	// Start returns once the core answers on the working profile. A healthy core that has loaded
 	// it keeps its process; one that has loaded another is restarted. The gate is closed.
@@ -164,6 +167,9 @@ type Network interface {
 	// Inspect reports whether interface, addresses and filter are complete and exactly as Ensure
 	// leaves them for this allocation. It changes nothing.
 	Inspect(ctx context.Context, a numbering.Alloc) (complete bool, err error)
+	// Devices counts the devices that are connected now. It changes nothing and answers within two
+	// seconds. An error means that the number is not known; never return 0 for that.
+	Devices(ctx context.Context, a numbering.Alloc) (int, error)
 	// Remove also removes what all networks share, such as the table, with the last of them.
 	Remove(ctx context.Context, a numbering.Alloc) error
 	// SetOfficeAccess replaces the allow-list for every engineer network, in one step.
@@ -189,7 +195,10 @@ type WiFiUser struct {
 
 // WiFi manages private passwords on the Wi-Fi controller.
 type WiFi interface {
-	Ensure(ctx context.Context, u WiFiUser) error // create or correct, enabled
+	// Ensure creates or corrects the entry, enabled. When it has another password, that one stops
+	// working, and devices that are connected with it are disconnected: it was replaced because
+	// someone else may know it.
+	Ensure(ctx context.Context, u WiFiUser) error
 	Disable(ctx context.Context, u WiFiUser) error
 	Delete(ctx context.Context, u WiFiUser) error
 }
@@ -202,7 +211,8 @@ type Profiles interface {
 	Prepare(ctx context.Context, a numbering.Alloc, link secret.Text) error
 	// Keep makes New the working profile, in one step that a crash cannot cut in half. The daemon
 	// calls it once the checks have passed, and for the first profile of an instance before the
-	// first start. When it has been done already, it succeeds.
+	// first start. When it has been done already, it succeeds. After an error the old one is still
+	// the working profile.
 	Keep(ctx context.Context, a numbering.Alloc) error
 	// ExitIP returns the address the internet sees for the running instance. It asks by name
 	// through the core, so it fails when the core's DNS or its exit does not work.
@@ -240,6 +250,9 @@ type Selection struct {
 }
 
 // Follow reads and copies proxy choices.
+//
+// Choices survive a restart of the core and a boot, as far as the profile still has them: the
+// control instance's are an administrator's, and nobody makes them again.
 type Follow interface {
 	Groups(ctx context.Context, a numbering.Alloc) ([]Group, error)
 	Select(ctx context.Context, a numbering.Alloc, s Selection) error

@@ -25,7 +25,9 @@ import (
 	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/engine"
 	"github.com/txehq/OpenClash/office/internal/live"
+	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/officelog"
+	"github.com/txehq/OpenClash/office/internal/secret"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
 
@@ -318,6 +320,9 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 	case "fails":
 		return no
 	case "fails after all":
+		if call == "Profiles.Keep" { // an error means that nothing has changed
+			return no
+		}
 		_ = hit(ctx)
 		return no
 	case "hangs":
@@ -369,6 +374,9 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 			stiff = i.Stiff != 0 && (i.Stiff == i.New || i.Stiff == i.Loaded)
 		}
 	})
+	if call == openCall {
+		s.allowed(d)
+	}
 	if unchecked {
 		s.wrong("opened on a profile nobody checked", "%s", p.name)
 	}
@@ -416,10 +424,27 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 	return nil
 }
 
+// allowed looks at the office allow-list when a network opens: it is the stored one, the one an
+// administrator is setting, or empty.
+func (s *storm) allowed(d *life) {
+	state := d.st.Get()
+	ok := [][]backend.AccessRule{nil, state.Access.Rules}
+	for _, o := range state.Ops {
+		if o.State == store.Running && o.Access != nil {
+			ok = append(ok, o.Access.Rules)
+		}
+	}
+	var now []backend.AccessRule
+	s.router.Edit(func(w *fake.World) { now = slices.Clone(w.Access) })
+	if !slices.ContainsFunc(ok, func(l []backend.AccessRule) bool { return fmt.Sprint(l) == fmt.Sprint(now) }) {
+		s.wrong("opened with a withdrawn allow-list", "%v is in force, stored is %v", now, state.Access.Rules)
+	}
+}
+
 // waiting says that something an administrator asked for still has to be done for id.
 func (s *storm) waiting(d *life, id string) bool {
 	for _, o := range d.st.Get().Ops {
-		if o.State != store.Running || o.By == "system" || o.Kind == "reload" || o.Kind == "reload_all" { // they leave it open
+		if o.State != store.Running || o.By == "system" || o.Kind == "reload" || o.Kind == "change_subscription" || o.Kind == "reload_all" { // they leave it open
 			continue
 		}
 		if o.Engineer == id {
@@ -583,10 +608,10 @@ func (s *storm) request() {
 		return
 	}
 	kinds := map[string][]string{
-		store.Online:          {"stop", "stop", "suspend", "suspend", "reload", "reload", "reload", "reload", "delete", "follow_on", "follow_off", "personal", "personal", "retry"},
-		store.Stopped:         {"start", "start", "start", "suspend", "retry", "retry", "delete"},
-		store.Suspended:       {"resume", "resume", "resume", "retry", "retry", "delete"},
-		store.SetupIncomplete: {"retry", "retry", "retry", "delete"},
+		store.Online:          {"stop", "stop", "suspend", "suspend", "reload", "reload", "reload", "reload", "delete", "follow_on", "follow_off", "personal", "personal", "retry", "link", "link", "wifi"},
+		store.Stopped:         {"start", "start", "start", "suspend", "retry", "retry", "delete", "link", "link", "wifi"},
+		store.Suspended:       {"resume", "resume", "resume", "retry", "retry", "delete", "link", "wifi"},
+		store.SetupIncomplete: {"retry", "retry", "link", "delete"},
 		store.Deleting:        {"retry"},
 	}[state.Engineers[id].State]
 	kind := s.pick(kinds...)
@@ -609,9 +634,12 @@ func (s *storm) request() {
 	if last := state.Ops[state.Engineers[id].LastOp]; kind == "retry" && last != nil {
 		opens = last.Kind == "start" || last.Kind == "resume"
 	}
-	gentle := kind == "reload"
+	gentle := kind == "reload" || kind == "link"
 	if last := state.Ops[state.Engineers[id].LastOp]; kind == "retry" && last != nil {
-		gentle = last.Kind == "reload"
+		gentle = last.Kind == "reload" || strings.HasPrefix(last.Kind, "change_subscription")
+	}
+	if state.Engineers[id].State == store.SetupIncomplete { // no profile has passed its checks yet
+		gentle = false
 	}
 	if gentle {
 		s.nextProfile(p)
@@ -627,9 +655,18 @@ func (s *storm) request() {
 	s.ask(d, time.Second, kind, func() {
 		var op string
 		var err error
-		if kind == "retry" {
+		switch kind {
+		case "retry":
 			op, err = d.e.Retry(id, "admin")
-		} else {
+		case "link":
+			op, err = d.e.ChangeSubscription(id, "admin", secret.Text(fmt.Sprintf("%s&n=%d", newLink, len(state.Ops))))
+		case "wifi":
+			if _, err = d.e.ShowWiFiPassword(id, "admin"); err != nil {
+				op, err = d.e.ReplaceWiFiPassword(id, "admin")
+			} else {
+				err = errors.New("it was shown")
+			}
+		default:
 			op, err = d.e.Begin(id, kind, "admin", func(e *store.Engineer) error {
 				if strings.HasPrefix(kind, "follow") {
 					e.Follow = kind == "follow_on"
@@ -757,7 +794,7 @@ func (s *storm) replace(p *person) {
 
 // everyone is a request that concerns all engineers.
 func (s *storm) everyone(d *life) {
-	kind := s.pick("reload all", "reload all", "company rules", "company rules", "allow-list", "select", "look")
+	kind := s.pick("reload all", "reload all", "company rules", "company rules", "allow-list", "select", "look", "control")
 	if kind != "reload all" {
 		s.mu.Lock()
 		for _, p := range s.people {
@@ -780,6 +817,18 @@ func (s *storm) everyone(d *life) {
 				Rules: []backend.AccessRule{{Address: fmt.Sprintf("192.0.2.%d", v+1), Protocol: "tcp", Port: 443}}})
 		case "select":
 			_, err = d.e.SelectControl(context.Background(), "admin", backend.Selection{Group: "Main", Node: fmt.Sprintf("node-%d", v%3+1)})
+		case "control":
+			what := v % 4
+			s.router.Edit(func(w *fake.World) {
+				i := w.Instances[numbering.ControlInstance]
+				if i != nil && i.Working > 0 && what == 0 {
+					i.Bad = i.Made + 1
+				}
+				if i != nil && what == 1 {
+					i.Stiff = i.Made + 1
+				}
+			})
+			_, err = d.e.SetControlProfile(context.Background(), "admin", newLink)
 		case "look":
 			for _, eng := range state.Engineers {
 				d.e.Health(context.Background(), eng)
@@ -877,7 +926,8 @@ func (s *storm) check() {
 		if o.State == store.Running && ready && time.Since(w.at) > cleanBound {
 			s.wrong("delayed by others", "after %v: %s", time.Since(w.at), text)
 		}
-		if (o.State == store.Failed || o.State == store.Blocked) && !strings.Contains(text, "took over") && !strings.Contains(text, "no answer through instance") {
+		if (o.State == store.Failed || o.State == store.Blocked) && !strings.Contains(text, "took over") && !strings.Contains(text, "no answer through instance") &&
+			!strings.Contains(text, "instance 10 is not running") { // the control instance, after a boot or while it is changed
 			s.wrong("failed because of others", "%s", text)
 		}
 	}
@@ -899,12 +949,18 @@ func (s *storm) settled() (left []string) {
 				if n := w.Nets[eng.Alloc.CIDR.String()]; n != nil && (n.Open || n.Portal) {
 					no("%s is %s, but open=%v portal=%v", eng.Name, eng.State, n.Open, n.Portal)
 				}
+				if i := w.Instances[eng.Alloc.Instance]; i != nil && i.Running {
+					no("%s is %s, but the core runs", eng.Name, eng.State)
+				}
 				continue
 			}
 			net, inst, wifi := w.Nets[eng.Alloc.CIDR.String()], w.Instances[eng.Alloc.Instance], w.WiFi[id]
 			if net == nil || inst == nil || wifi == nil {
 				no("%s (%s) lacks a part: %v %v %v", eng.Name, eng.State, net, inst, wifi)
 				continue
+			}
+			if wifi.Enabled && (wifi.Password != eng.WiFiPassword.Reveal() || eng.WiFiPending) {
+				no("%s has another Wi-Fi password than stored, pending %v", eng.Name, eng.WiFiPending)
 			}
 			up := eng.State == store.Online
 			if net.VLAN != eng.Alloc.VLAN {
@@ -916,6 +972,9 @@ func (s *storm) settled() (left []string) {
 			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) || eng.Fault != "" && up {
 				no("%s is %s, fault %q, but open=%v running=%v wifi=%v", eng.Name, eng.State, eng.Fault, net.Open, inst.Running, wifi.Enabled)
 			}
+			if from := inst.Links[inst.Working]; from != eng.Subscription.Reveal() || eng.Keeping != "" {
+				no("%s has the profile of %q and the link %q", eng.Name, from, eng.Subscription.Reveal())
+			}
 			if up && (inst.Loaded != inst.Working || inst.Torn) {
 				no("%s runs profile %d, and %d is the working one", eng.Name, inst.Loaded, inst.Working)
 			}
@@ -926,6 +985,18 @@ func (s *storm) settled() (left []string) {
 			if up && (fmt.Sprint(inst.Rules.Personal) != fmt.Sprint(p.Rules) || fmt.Sprint(inst.Rules.Company) != fmt.Sprint(state.Company.Rules)) {
 				no("%s runs rules %v, stored are %v and %v", eng.Name, inst.Rules, state.Company.Rules, p.Rules)
 			}
+		}
+		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription != "" && (!c.Running || c.Loaded != c.Working || c.Torn || state.Profile.Fault != "") {
+			no("the control instance: fault %q, %+v", state.Profile.Fault, *c)
+		}
+		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription == "" && state.Control != nil && !state.Control.Reserved && c != nil && c.Running {
+			no("the control instance runs, and no profile of it was accepted")
+		}
+		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription != "" && c.Links[c.Working] != state.Profile.Subscription.Reveal() {
+			no("the control instance has the profile of %q", c.Links[c.Working])
+		}
+		if !d.e.AccessInForce() {
+			no("the stored allow-list is not in force")
 		}
 		if fmt.Sprint(w.Access) != fmt.Sprint(state.Access.Rules) {
 			no("the allow-list in force is %v, stored is %v", w.Access, state.Access.Rules)
@@ -987,10 +1058,11 @@ func (s *storm) run() {
 		if s.rng.IntN(3) == 0 {
 			boot++
 			s.say("REBOOT")
+			set := s.d.st.Get().Profile.Subscription != ""
 			s.router.Edit(func(w *fake.World) {
 				w.Nets, w.Access = nil, nil
 				for n, i := range w.Instances {
-					i.Running = n == 10
+					i.Running = n == numbering.ControlInstance && !set // the daemon starts it
 				}
 			})
 		}

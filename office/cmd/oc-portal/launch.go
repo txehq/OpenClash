@@ -65,10 +65,10 @@ func launch(set portal.Settings, run string) error {
 		return fmt.Errorf("the user %s is root", portalUser)
 	}
 	h := handover{Settings: set}
-	if h.Secure, err = handed(set.Listen); err != nil {
+	if h.Secure, err = handed(set.Listen, uid, gid); err != nil {
 		return err
 	}
-	if h.Plain, err = handed(set.ListenHTTP); err != nil {
+	if h.Plain, err = handed(set.ListenHTTP, uid, gid); err != nil {
 		return err
 	}
 	env, err := json.Marshal(h)
@@ -89,8 +89,9 @@ func launch(set portal.Settings, run string) error {
 	return syscall.Exec(program, os.Args, []string{handedOver + "=" + string(env)})
 }
 
-// handed opens ports that stay open in the program started next.
-func handed(addrs []string) (fds []int, err error) {
+// handed opens ports that stay open in the program started next. They are given to the portal's
+// user: by that the daemon tells them from another program's.
+func handed(addrs []string, uid, gid int) (fds []int, err error) {
 	open, err := listen(addrs)
 	if err != nil {
 		return nil, err
@@ -102,6 +103,9 @@ func handed(addrs []string) (fds []int, err error) {
 		}
 		fd, err := syscall.Dup(int(f.Fd())) // without close-on-exec, and not closed by the collector
 		if err != nil {
+			return nil, err
+		}
+		if err := syscall.Fchown(fd, uid, gid); err != nil {
 			return nil, err
 		}
 		fds = append(fds, fd)
