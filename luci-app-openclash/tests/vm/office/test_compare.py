@@ -293,6 +293,20 @@ class Traffic(Case):
     def test_answer_changed_while_running(self):
         self.differs("dns answers to the probe dns past Clash", probes={"dns past Clash": probe(kind="dns", answers=[[1, "a"], [25, "b"]])})
 
+    def test_a_client_left_past_its_instance(self):
+        """every question was answered without a gap, but for three seconds from another exit"""
+        said = {"udp through Clash": probe(kind="udp", answers=[[1, "exit=a"], [25, "exit=b"], [28, "exit=a"]])}
+        self.differs("past udp through Clash: exit=b, from +5.0 s to +8.0 s", probes=said)
+        rc, out = self.compare(allow="past *\tx", probes=said)
+        self.assertEqual(rc, 1, out)
+
+    def test_the_udp_probe_keeps_the_exit(self):
+        import probes
+        p = probes.Probe("udp", "192.0.2.1", 53, "x", lambda: False)
+        p.datagrams = lambda make, take: [take(d) for d in (b"exit=a tick", b"exit=a tick", b"exit=b tick", b"exit=a tick")]
+        p.udp()
+        self.assertEqual([a for _, a in p.answers], ["exit=a", "exit=b", "exit=a"])
+
 
 class Expectations(Case):
     gone = {"after": router(rule4=BASE["rule4"][:1])}

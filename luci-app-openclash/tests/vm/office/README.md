@@ -59,6 +59,7 @@ there is no Wi-Fi.
 | config, file | every uci option, the sha256 of every other file in `/etc` |
 | listener, sysctl, package, clash | listening sockets, network sysctls, installed packages, each instance's mode and group selection |
 | gap, broken | the long-lived traffic |
+| past | the exit that each answer to the two UDP probes names: another one than before, and when |
 
 Meaning is compared, not text. Left out is only what was seen to change while nothing does: nftables
 handles and counters, the time left of leases, addresses, routes and bridge timers, the number of

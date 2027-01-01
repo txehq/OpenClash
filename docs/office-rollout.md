@@ -194,9 +194,12 @@ pidof clash                              # the same numbers
 
 The next reboot would start the new version anyway, perhaps at a bad moment. Do it now, while somebody is there.
 
-- **Interrupted: everybody.** In the VM everything was away for 20 s, DNS for 27 s, traffic through Clash for 49 to 51 s with two instances
+- **Interrupted: everybody.** In the VM everything was away for 20 s, DNS for 27 s, traffic through Clash for 47 to 51 s with two instances
   (42 s with stock and one). For about two minutes more a new connection may fail for a moment [VM]. All open
   connections break. A real router adds the time its firmware needs to start.
+- **For about 15 s of it, existing clients leave past Clash**, with the office's own address: the network is back, and Clash's rules are
+  not yet. Only what asks by address, as names don't resolve yet. Stock does the same at every reboot: 14.4 s, ours 14.7 s [VM, one run each].
+  Who must never show that address should be told before. It does not hold for engineers: their networks don't exist until their core was checked.
 - **Check:** the round, and the list of step 1 compared with its first version.
 - **Stop:** not back after 5 minutes: the second way in, then [Going back](#going-back).
 

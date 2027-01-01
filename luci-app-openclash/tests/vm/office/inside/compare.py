@@ -514,8 +514,11 @@ def probe_report(probes, marks, limit, away=()):
                     if ts:
                         out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why),
                                     began(ts[0], why), began(ts[-1], why)))
-        for t, a in p["answers"]:
-            if t >= op and a not in usual:
+        for (t, a), (until, _) in zip(p["answers"], p["answers"][1:] + [(end, "")]):
+            if t >= op and a not in usual and p["kind"] == "udp":
+                # answered, but from another exit: the client left past its instance, or through another
+                out.append(("past", name, "%s, from %+.1f s to %+.1f s" % (a, t - op, until - op), t - op, until - op))
+            elif t >= op and a not in usual:
                 out.append(("dns", "answers to the probe " + name, "%s, from %+.1f s" % (a, t - op), t - op, t - op))
     return out, table
 
@@ -530,7 +533,7 @@ def while_away(event, away):
 
 NUMBER = r"[-+]?\d+(?:\.\d+)?"
 PLACEHOLDER = re.compile(r"(\*|<n>|<[\d.]+-[\d.]+>)")
-TRAFFIC = ("gap ", "broken ", "dns answers to the probe ")
+TRAFFIC = ("gap ", "broken ", "past ", "dns answers to the probe ")
 # something is not there any more: only a pattern with one of these words covers that
 LOSS = ("gone", "-> 0", "not running", "no-answer", "no answer", "no connection", "no lease", "no advertisement", "no address",
         "empty answer", "connection broke", "SERVFAIL", "NXDOMAIN", "REFUSED")

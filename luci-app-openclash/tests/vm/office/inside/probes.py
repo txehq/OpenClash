@@ -6,7 +6,8 @@ Every probe asks every 50 ms and notes when each answer arrived (CLOCK_MONOTONIC
 the whole container); compare.py turns the times into the longest gap. Kinds:
   tcp      one connection to an echo; a reset, an EOF or 15 s of silence is a break, then it
            connects again
-  udp      one socket to a UDP echo
+  udp      one socket to a UDP echo that says which exit the question came from; "answers" lists
+           every different exit and when it first came
   dns      one socket, the same query each time (no cache on the way); "answers" lists every
            different answer and when it first came
   http     one keep-alive connection, one request at a time
@@ -154,14 +155,15 @@ class Probe(threading.Thread):
                         time.sleep(0.002)
 
     def udp(self):
-        self.datagrams(lambda: b"tick", lambda d: None)
+        # the answer begins with "exit=<address>": where the question left the office
+        self.datagrams(lambda: b"tick", lambda d: self.note(d.decode("latin1").split(" ")[0]))
 
     def dns(self):
-        def take(d):
-            a = answer(d)
-            if not self.answers or self.answers[-1][1] != a:
-                self.answers.append((now(), a))
-        self.datagrams(lambda: query(self.detail, self.sent & 0xFFFF), take)
+        self.datagrams(lambda: query(self.detail, self.sent & 0xFFFF), lambda d: self.note(answer(d)))
+
+    def note(self, a):
+        if not self.answers or self.answers[-1][1] != a:
+            self.answers.append((now(), a))
 
     def http(self):
         with self.open() as s:
