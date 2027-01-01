@@ -1,0 +1,149 @@
+// Package backend is the contract between oc-officed and the parts that change the router
+// or a Wi-Fi controller. Later changes implement one interface each; until then the shipped
+// daemon has none of them and refuses to set anyone up (Set.Missing).
+//
+// Rules for every implementation:
+//
+//   - Every call can be repeated. After a crash the daemon runs the step that was cut off
+//     again, so "make it so" on something that is already so must succeed and disturb
+//     nothing, and removing what is gone must succeed.
+//   - Return nil only when the result was read back and is right.
+//   - Obey ctx. The daemon cancels it when a suspend or delete takes over.
+//   - Never put a secret in an error. Return *Error for text an administrator should read;
+//     any other error is shown as "internal error" and only logged, scrubbed.
+//   - Touch only what belongs to the given allocation.
+package backend
+
+import (
+	"context"
+
+	"github.com/txehq/OpenClash/office/internal/numbering"
+	"github.com/txehq/OpenClash/office/internal/rules"
+	"github.com/txehq/OpenClash/office/internal/secret"
+)
+
+// Error is a failure with text that is safe to show and to log.
+type Error struct{ Message string }
+
+func (e *Error) Error() string { return e.Message }
+
+// Instances controls OpenClash instances 10 and up. The numbers in the allocation are the
+// daemon's decision: ports, mark, route table and fake-IP pool are written as given.
+type Instances interface {
+	// Ensure creates the instance, stopped, or corrects its settings.
+	Ensure(ctx context.Context, a numbering.Alloc) error
+	// Start returns once the core answers. A healthy core keeps its process.
+	Start(ctx context.Context, a numbering.Alloc) error
+	// Reload restarts the core on the current profile.
+	Reload(ctx context.Context, a numbering.Alloc) error
+	Stop(ctx context.Context, a numbering.Alloc) error
+	// Healthy is a quick check: nil when the core runs and answers.
+	Healthy(ctx context.Context, a numbering.Alloc) error
+	// Remove stops the instance and erases its files, profile included.
+	Remove(ctx context.Context, a numbering.Alloc) error
+}
+
+// Network owns the engineer interfaces and the feature's own firewall table.
+type Network interface {
+	// Ensure creates the VLAN interface, DHCP and filter. A new network is blocked; one that
+	// exists keeps being open or blocked.
+	Ensure(ctx context.Context, a numbering.Alloc) error
+	// Block stops all internet and office traffic of the network and closes its connections.
+	Block(ctx context.Context, a numbering.Alloc) error
+	// Open lets the network reach its own instance and the office allow-list.
+	Open(ctx context.Context, a numbering.Alloc) error
+	Remove(ctx context.Context, a numbering.Alloc) error
+	// SetOfficeAccess replaces the allow-list for every engineer network.
+	SetOfficeAccess(ctx context.Context, list []AccessRule) error
+}
+
+// AccessRule is one office service engineers may reach.
+type AccessRule struct {
+	Address  string `json:"address"`
+	Protocol string `json:"protocol"` // tcp or udp
+	Port     int    `json:"port"`
+}
+
+// WiFiUser is one private Wi-Fi password and the VLAN it leads to. ID is the engineer's
+// permanent id: find the controller's entry by it, not by the name.
+type WiFiUser struct {
+	ID       string
+	Name     string
+	VLAN     int
+	Password secret.Text
+}
+
+// WiFi manages private passwords on the Wi-Fi controller.
+type WiFi interface {
+	Ensure(ctx context.Context, u WiFiUser) error // create or correct, enabled
+	Disable(ctx context.Context, u WiFiUser) error
+	Delete(ctx context.Context, u WiFiUser) error
+}
+
+// Profiles turns a subscription link into an instance's profile.
+type Profiles interface {
+	// Import fetches the link, takes proxies, groups and rules from it and stores the
+	// result for the instance. On failure the last working profile stays.
+	Import(ctx context.Context, a numbering.Alloc, link secret.Text) error
+	// ExitIP returns the address the internet sees for the running instance.
+	ExitIP(ctx context.Context, a numbering.Alloc) (string, error)
+}
+
+// Rules puts rules into a running instance.
+type Rules interface {
+	// Apply replaces the company and personal rules, reads them back and checks DNS and
+	// traffic. After an error the daemon applies the previous set again.
+	Apply(ctx context.Context, a numbering.Alloc, s rules.Set) error
+	// ProfileTarget says where the profile's own rules send host: proxy, direct or reject.
+	ProfileTarget(ctx context.Context, a numbering.Alloc, host string) (string, error)
+}
+
+// Group is a proxy group of an instance and its choice.
+type Group struct {
+	Name    string   `json:"name"`
+	Now     string   `json:"now"`
+	Options []string `json:"options"`
+}
+
+// Selection is one choice: this node in this group.
+type Selection struct {
+	Group string `json:"group"`
+	Node  string `json:"node"`
+}
+
+// Follow reads and copies proxy choices.
+type Follow interface {
+	Groups(ctx context.Context, a numbering.Alloc) ([]Group, error)
+	Select(ctx context.Context, a numbering.Alloc, s Selection) error
+	// Copy makes the choices of from in to, by group and node name. A group whose node to
+	// does not have keeps its last choice and is returned in missing.
+	Copy(ctx context.Context, from, to numbering.Alloc) (missing []string, err error)
+}
+
+// Set is every part. A nil part is not built yet.
+type Set struct {
+	Instances Instances
+	Network   Network
+	WiFi      WiFi
+	Profiles  Profiles
+	Rules     Rules
+	Follow    Follow
+}
+
+// Missing names the parts this build does not have.
+func (s Set) Missing() []string {
+	var out []string
+	for _, p := range []struct {
+		name string
+		nil  bool
+	}{
+		{"instance control", s.Instances == nil}, {"engineer networks", s.Network == nil},
+		{"Wi-Fi passwords", s.WiFi == nil}, {"profile import", s.Profiles == nil},
+		{"rules", s.Rules == nil}, {"selection follow", s.Follow == nil},
+	} {
+		if p.nil {
+			out = append(out, p.name)
+		}
+	}
+	return out
+}

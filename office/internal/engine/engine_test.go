@@ -1,0 +1,912 @@
+package engine_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/backend/fake"
+	"github.com/txehq/OpenClash/office/internal/config"
+	"github.com/txehq/OpenClash/office/internal/engine"
+	"github.com/txehq/OpenClash/office/internal/idtoken"
+	"github.com/txehq/OpenClash/office/internal/live"
+	"github.com/txehq/OpenClash/office/internal/officelog"
+	"github.com/txehq/OpenClash/office/internal/rules"
+	"github.com/txehq/OpenClash/office/internal/secret"
+	"github.com/txehq/OpenClash/office/internal/store"
+)
+
+const link = "https://sub.example.net/feed/tok3n-Alpha-9f8e7d?key=s3cretQuery"
+
+type rig struct {
+	t      testing.TB
+	e      *engine.Engine
+	st     *store.Store
+	router *fake.Router
+	live   *live.Static
+	log    *bytes.Buffer
+}
+
+// syncBuffer: the engine logs from several goroutines.
+type syncWriter struct {
+	mu sync.Mutex
+	b  *bytes.Buffer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func open(t testing.TB, dir string, start bool) *rig {
+	t.Helper()
+	st, err := store.Open(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &rig{t: t, st: st, router: fake.New(filepath.Join(dir, "world.json")), live: &live.Static{}, log: &bytes.Buffer{}}
+	r.router.AddControl()
+	r.e = engine.New(engine.Options{Store: st, Log: officelog.Open(filepath.Join(dir, "state", "log.jsonl"), time.Now),
+		Config: config.Default(), Backends: r.router.Backends(), Live: r.live, Now: time.Now,
+		Logger: slog.New(slog.NewTextHandler(&syncWriter{b: r.log}, nil))})
+	if start {
+		if err := r.e.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(r.close)
+	return r
+}
+
+func (r *rig) close() { r.e.Close(); r.st.Close() }
+
+func (r *rig) create(name string, follow bool) string {
+	r.t.Helper()
+	id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{
+		Name: name, Email: strings.ToLower(name) + "@example.com", Link: link, Follow: follow})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	return id
+}
+
+func (r *rig) wait(op string) *store.Op {
+	r.t.Helper()
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+		if o := r.st.Get().Ops[op]; o == nil || o.State != store.Running {
+			return o
+		}
+	}
+	r.t.Fatalf("operation %s does not end: %+v", op, r.st.Get().Ops[op])
+	return nil
+}
+
+func (r *rig) want(op, state string) *store.Op {
+	r.t.Helper()
+	o := r.wait(op)
+	if o == nil || o.State != state {
+		r.t.Fatalf("operation is %+v, want %s\n%s", o, state, r.log)
+	}
+	return o
+}
+
+func (r *rig) do(id, kind string) string {
+	r.t.Helper()
+	op, err := r.e.Begin(id, kind, "admin", nil)
+	if err != nil {
+		r.t.Fatalf("%s: %v", kind, err)
+	}
+	return op
+}
+
+// idle waits until nothing runs, the reconciliation after a start included.
+func (r *rig) idle() {
+	r.t.Helper()
+	quiet := 0
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(3 * time.Millisecond) {
+		quiet++
+		for _, o := range r.st.Get().Ops {
+			if o.State == store.Running {
+				quiet = 0
+			}
+		}
+		if quiet == 10 {
+			return
+		}
+	}
+	r.t.Fatal("it does not become idle")
+}
+
+func (r *rig) openNet(id string) bool {
+	open := false
+	a := r.st.Get().Engineers[id].Alloc
+	r.router.Edit(func(w *fake.World) { n := w.Nets[a.CIDR.String()]; open = n != nil && n.Open })
+	return open
+}
+
+func (r *rig) fail(call, message string) {
+	r.router.Edit(func(w *fake.World) {
+		if message == "" {
+			delete(w.Fail, call)
+		} else {
+			w.Fail[call] = message
+		}
+	})
+}
+
+func wantCode(t testing.TB, err error, code string) {
+	t.Helper()
+	e, ok := err.(*engine.Error)
+	if !ok || e.Code != code {
+		t.Fatalf("got %v, want code %s", err, code)
+	}
+}
+
+func rule(v string) []rules.Rule {
+	return []rules.Rule{{Type: rules.Domain, Value: v, Target: rules.Direct}}
+}
+
+// ---- crash recovery ----
+
+// scenarios are run in a child process that kills itself. setup runs without a kill.
+var scenarios = map[string]struct{ setup, act func(*rig) }{
+	"create": {func(r *rig) { r.create("Alex", true) }, func(r *rig) { r.create("Blake", true) }},
+	"stop":   {func(r *rig) { r.create("Alex", false) }, func(r *rig) { r.want(r.do(r.byName("Alex"), "stop"), store.Done) }},
+	"start": {func(r *rig) {
+		r.create("Alex", false)
+		r.want(r.do(r.byName("Alex"), "stop"), store.Done)
+	}, func(r *rig) { r.want(r.do(r.byName("Alex"), "start"), store.Done) }},
+	"reload":  {func(r *rig) { r.create("Alex", false) }, func(r *rig) { r.want(r.do(r.byName("Alex"), "reload"), store.Done) }},
+	"suspend": {func(r *rig) { r.create("Alex", false) }, func(r *rig) { r.want(r.do(r.byName("Alex"), "suspend"), store.Done) }},
+	"delete": {func(r *rig) {
+		id := r.create("Alex", false)
+		if _, err := r.e.SetPersonal(id, 0, rule("a.example.com"), false); err != nil {
+			r.t.Fatal(err)
+		}
+	}, func(r *rig) { r.want(r.do(r.byName("Alex"), "delete"), store.Done) }},
+	"company_rules": {func(r *rig) { r.create("Alex", false); r.create("Blake", false) }, func(r *rig) {
+		op, err := r.e.SetCompanyRules("admin", 0, rule("c.example.com"))
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		r.want(op, store.Done)
+	}},
+	"personal_rules": {func(r *rig) { r.create("Alex", false) }, func(r *rig) {
+		if _, err := r.e.SetPersonal(r.byName("Alex"), 0, rule("p.example.com"), false); err != nil {
+			r.t.Fatal(err)
+		}
+	}},
+}
+
+func (r *rig) byName(name string) string {
+	for id, e := range r.st.Get().Engineers {
+		if e.Name == name {
+			return id
+		}
+	}
+	return ""
+}
+
+// TestCrashChild is the process that is killed: at its n-th durable point it sends itself
+// SIGKILL, which no code can soften.
+func TestCrashChild(t *testing.T) {
+	dir, name := os.Getenv("OC_CRASH_DIR"), os.Getenv("OC_CRASH_SCENARIO")
+	if dir == "" {
+		t.Skip("only run by TestKillAtEveryStep")
+	}
+	n, err := strconv.ParseInt(os.Getenv("OC_CRASH_AT"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := open(t, dir, false)
+	var count atomic.Int64
+	hook := func(point string) {
+		if count.Add(1) == n {
+			fmt.Printf("KILLED at %s\n", point)
+			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			select {}
+		}
+	}
+	r.st.Hook, r.e.Hook, r.e.Log.Hook = hook, hook, hook
+	scenarios[name].act(r)
+	fmt.Println("SURVIVED")
+}
+
+func TestKillAtEveryStep(t *testing.T) {
+	for name, sc := range scenarios {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			r := open(t, base, false)
+			sc.setup(r)
+			before := len(r.st.Get().Engineers)
+			logged := len(entries(t, r))
+			r.close()
+			points := map[string]bool{}
+			n := 1
+			for ; ; n++ {
+				dir := t.TempDir()
+				if err := os.CopyFS(dir, os.DirFS(base)); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(os.Args[0], "-test.run=^TestCrashChild$", "-test.v")
+				cmd.Env = append(os.Environ(), "OC_CRASH_DIR="+dir, "OC_CRASH_SCENARIO="+name, "OC_CRASH_AT="+strconv.Itoa(n))
+				out, err := cmd.CombinedOutput()
+				if strings.Contains(string(out), "SURVIVED") {
+					if err != nil {
+						t.Fatalf("the child failed: %v\n%s", err, out)
+					}
+					break
+				}
+				_, point, ok := strings.Cut(string(out), "KILLED at ")
+				if !ok {
+					t.Fatalf("point %d: the child neither was killed nor survived: %v\n%s", n, err, out)
+				}
+				point = strings.TrimSpace(point)
+				points[point] = true
+				t.Run(fmt.Sprintf("%02d %s", n, point), func(t *testing.T) { recovered(t, dir, name, before, logged) })
+			}
+			t.Logf("%d kill points, %d different", n-1, len(points))
+			if n < 5 {
+				t.Errorf("only %d kill points: the hooks are not called", n-1)
+			}
+		})
+	}
+}
+
+// recovered starts a daemon on what the killed one left and checks that the world and the
+// state agree, and that the operation happened once or not at all.
+func recovered(t *testing.T, dir, name string, before, logged int) {
+	r := open(t, dir, true)
+	r.idle()
+	s := r.st.Get()
+	for _, o := range s.Ops {
+		if o.State != store.Done {
+			t.Errorf("operation %s is %s after the restart: %+v", o.Kind, o.State, o.Steps)
+		}
+	}
+	if n := len(entries(t, r)) - logged; n > 1 {
+		t.Errorf("%d new log entries for one operation", n)
+	}
+	switch name {
+	case "create":
+		if n := len(s.Engineers) - before; n < 0 || n > 1 {
+			t.Errorf("%d new engineers", n)
+		}
+	case "delete":
+		if n := before - len(s.Engineers); n < 0 || n > 1 {
+			t.Errorf("%d engineers gone", n)
+		}
+	}
+	r.consistent()
+	// the next person gets a slot of their own; the fake refuses a VLAN that is in use
+	r.create("Casey", false)
+	r.consistent()
+}
+
+func entries(t testing.TB, r *rig) []officelog.Entry {
+	t.Helper()
+	list, err := r.e.Log.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+// consistent compares the whole pretend router with the whole state.
+func (r *rig) consistent() {
+	r.t.Helper()
+	s := r.st.Get()
+	slots := map[int]string{}
+	r.router.Edit(func(w *fake.World) {
+		for id, eng := range s.Engineers {
+			if other, ok := slots[eng.Alloc.Slot]; ok {
+				r.t.Errorf("slot %d belongs to %s and %s", eng.Alloc.Slot, id, other)
+			}
+			slots[eng.Alloc.Slot] = id
+			net, inst, wifi := w.Nets[eng.Alloc.CIDR.String()], w.Instances[eng.Alloc.Instance], w.WiFi[id]
+			if net == nil || inst == nil || wifi == nil {
+				r.t.Errorf("%s (%s) lacks a part: %v %v %v", eng.Name, eng.State, net, inst, wifi)
+				continue
+			}
+			up := eng.State == store.Online
+			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) {
+				r.t.Errorf("%s is %s, but open=%v running=%v wifi=%v", eng.Name, eng.State, net.Open, inst.Running, wifi.Enabled)
+			}
+			p, err := r.st.LoadRules(id)
+			if err != nil {
+				r.t.Error(err)
+			}
+			if up && (fmt.Sprint(inst.Rules.Personal) != fmt.Sprint(p.Rules) || fmt.Sprint(inst.Rules.Company) != fmt.Sprint(s.Company.Rules)) {
+				r.t.Errorf("%s runs rules %v, stored are %v and %v", eng.Name, inst.Rules, s.Company.Rules, p.Rules)
+			}
+		}
+		if len(w.Nets) != len(s.Engineers) || len(w.WiFi) != len(s.Engineers) || len(w.Instances) != len(s.Engineers)+1 {
+			r.t.Errorf("left over: %d networks, %d passwords, %d instances for %d engineers", len(w.Nets), len(w.WiFi), len(w.Instances), len(s.Engineers))
+		}
+	})
+	left, _ := filepath.Glob(filepath.Join(r.st.Dir(), "rules", "*"))
+	for _, f := range left {
+		if s.Engineers[strings.TrimSuffix(filepath.Base(f), ".json")] == nil {
+			r.t.Errorf("%s belongs to nobody", f)
+		}
+	}
+}
+
+// ---- operations ----
+
+func TestStepOrder(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	a := r.st.Get().Engineers[id].Alloc
+	var calls []string
+	record := func(kind string, want ...string) {
+		t.Helper()
+		r.router.Edit(func(w *fake.World) { w.Calls = nil })
+		r.want(r.do(id, kind), store.Done)
+		r.router.Edit(func(w *fake.World) { calls = append([]string(nil), w.Calls...) })
+		for i := range want {
+			n := a.Instance
+			if strings.HasPrefix(want[i], "WiFi") {
+				n = a.VLAN
+			}
+			want[i] += " " + strconv.Itoa(n)
+		}
+		if !reflect.DeepEqual(calls, want) {
+			t.Errorf("%s: %v, want %v", kind, calls, want)
+		}
+	}
+	record("stop", "Network.Block", "Instances.Stop")
+	record("start", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Network.Open")
+	record("reload", "Profiles.Import", "Network.Block", "Instances.Reload", "Rules.Apply", "Profiles.ExitIP", "Network.Open")
+	record("suspend", "Network.Block", "WiFi.Disable", "Instances.Stop")
+	record("resume", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Open")
+	record("delete", "Network.Block", "WiFi.Delete", "Instances.Remove", "Network.Remove")
+}
+
+// The exit is checked before the network is opened, and a failure leaves it closed.
+func TestFailedOnboardingStaysClosedAndCanBeRetried(t *testing.T) {
+	for _, call := range []string{"Instances.Ensure", "Profiles.Import", "Network.Ensure", "WiFi.Ensure", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Network.Open"} {
+		r := open(t, t.TempDir(), true)
+		r.fail(call, "broken on purpose")
+		id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.want(op, store.Failed)
+		if eng := r.st.Get().Engineers[id]; eng.State != store.SetupIncomplete || r.openNet(id) {
+			t.Errorf("%s failed: state %s, open %v", call, eng.State, r.openNet(id))
+		}
+		r.fail(call, "")
+		again, err := r.e.Retry(id, "admin")
+		if err != nil || again != op {
+			t.Fatalf("retry: %v %v", again, err)
+		}
+		r.want(op, store.Done)
+		if !r.openNet(id) || r.st.Get().Engineers[id].State != store.Online {
+			t.Errorf("%s: not online after the retry", call)
+		}
+		r.consistent()
+	}
+}
+
+func TestFailedDeleteKeepsTheSlotAndTheBlock(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	slot := r.st.Get().Engineers[id].Alloc.Slot
+	handle := r.signIn("alex")
+	r.fail("WiFi.Delete", "the controller does not answer")
+	op := r.do(id, "delete")
+	if _, err := r.e.FromSession(handle); err == nil {
+		t.Error("the session still works")
+	}
+	r.want(op, store.Blocked)
+	if r.openNet(id) || r.st.Get().Engineers[id].State != store.Deleting {
+		t.Error("not blocked")
+	}
+	if b := r.create("Blake", false); r.st.Get().Engineers[b].Alloc.Slot == slot {
+		t.Error("the reserved slot was given away")
+	}
+	r.fail("WiFi.Delete", "")
+	if _, err := r.e.Retry(id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	r.consistent()
+	if c := r.create("Casey", false); r.st.Get().Engineers[c].Alloc.Slot != slot {
+		t.Error("the freed slot is not used again")
+	}
+}
+
+func (r *rig) signIn(name string) string {
+	r.t.Helper()
+	h, _, err := r.e.SignIn(idtoken.Claims{Issuer: "https://id.example.com", Subject: "sub-" + name, Email: name + "@example.com", EmailVerified: true})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return h
+}
+
+func TestStates(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	bad := func(kinds ...string) {
+		t.Helper()
+		for _, k := range kinds {
+			_, err := r.e.Begin(id, k, "admin", nil)
+			wantCode(t, err, "wrong_state")
+		}
+	}
+	bad("start", "resume")
+	r.want(r.do(id, "stop"), store.Done)
+	bad("stop", "resume", "reload")
+	r.want(r.do(id, "suspend"), store.Done)
+	bad("stop", "start", "suspend", "reload")
+	_, err := r.e.Retry(id, "admin")
+	wantCode(t, err, "nothing_to_retry")
+	_, err = r.e.Begin("eng_nobody", "stop", "admin", nil)
+	wantCode(t, err, "not_found")
+}
+
+// A suspend does not wait for what runs, and what it cut off leaves nothing open.
+func TestSuspendTakesOver(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	reached := make(chan struct{})
+	r.router.Before = func(ctx context.Context, call string, _ int) error {
+		if call == "Instances.Reload" {
+			close(reached)
+			<-ctx.Done() // a reload that hangs
+			return ctx.Err()
+		}
+		return nil
+	}
+	reload := r.do(id, "reload")
+	<-reached
+	_, err := r.e.Begin(id, "follow_on", "admin", nil)
+	wantCode(t, err, "busy")
+	r.want(r.do(id, "suspend"), store.Done)
+	r.want(reload, store.Failed)
+	r.idle()
+	r.consistent()
+}
+
+// An operation that lost its turn while it waited must not close what was opened since.
+func TestLateLoserTouchesNothing(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	var ids []string
+	for _, n := range []string{"Alex", "Blake", "Casey"} {
+		ids = append(ids, r.create(n, false))
+	}
+	hold := make(chan struct{})
+	var held atomic.Int32
+	r.router.Before = func(_ context.Context, call string, n int) error {
+		if call == "Instances.Reload" && n != 13 {
+			held.Add(1)
+			<-hold
+		}
+		return nil
+	}
+	r.do(ids[0], "reload")
+	r.do(ids[1], "reload")
+	for held.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	r.do(ids[2], "reload") // waits for a free place
+	r.want(r.do(ids[2], "stop"), store.Done)
+	start := r.do(ids[2], "start")
+	close(hold)
+	r.want(start, store.Done)
+	r.idle()
+	if !r.openNet(ids[2]) {
+		t.Error("the operation that lost its turn closed the network")
+	}
+	r.consistent()
+}
+
+func TestReloadAllTwoAtATimeWithEachResult(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	var ids []string
+	for i := range 6 {
+		ids = append(ids, r.create(fmt.Sprintf("Eng%d", i), false))
+	}
+	r.want(r.do(ids[5], "stop"), store.Done)
+	var now, most atomic.Int32
+	r.router.Before = func(_ context.Context, call string, n int) error {
+		if call != "Instances.Reload" {
+			return nil
+		}
+		v := now.Add(1)
+		for m := most.Load(); v > m && !most.CompareAndSwap(m, v); m = most.Load() {
+		}
+		time.Sleep(20 * time.Millisecond)
+		now.Add(-1)
+		if n == 13 {
+			return &backend.Error{Message: "the core does not start"}
+		}
+		return nil
+	}
+	op, err := r.e.ReloadAll("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := r.want(op, store.Failed)
+	if m := most.Load(); m != 2 {
+		t.Errorf("%d reloads at the same time, want 2", m)
+	}
+	for i, st := range o.Steps {
+		want := store.Done
+		if i == 2 {
+			want = store.Failed
+		}
+		if st.State != want || st.Name != "reload:"+ids[i] {
+			t.Errorf("step %d: %+v", i, st)
+		}
+	}
+	if len(o.Steps) != 5 {
+		t.Errorf("%d steps: a stopped engineer must not be reloaded", len(o.Steps))
+	}
+	// the one that failed has no internet and says so; the others are fine
+	eng := r.st.Get().Engineers[ids[2]]
+	if r.openNet(ids[2]) || r.e.Health(context.Background(), eng) != store.Unhealthy {
+		t.Error("the failed engineer is not closed and unhealthy")
+	}
+	r.router.Before = nil
+	op, err = r.e.Retry(ids[2], "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	r.consistent()
+}
+
+func TestFailedRefreshKeepsTheProfile(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	r.fail("Profiles.Import", "no answer from "+link)
+	o := r.want(r.do(id, "reload"), store.Done)
+	if r.st.Get().Engineers[id].Warning != "profile_refresh_failed" || !r.openNet(id) {
+		t.Error("no warning, or not online")
+	}
+	if m := o.Steps[0].Message; !strings.Contains(m, "last working profile") || strings.Contains(m, "tok3n") || strings.Contains(m, "sub.example.net") {
+		t.Errorf("message: %s", m)
+	}
+}
+
+func TestRules(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	p, err := r.e.SetPersonal(id, 0, rule("One.example.com."), false)
+	if err != nil || p.Rev != 1 || p.Rules[0].Value != "one.example.com" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	_, err = r.e.SetPersonal(id, 0, rule("two.example.com"), false)
+	wantCode(t, err, "stale_rev")
+	if p, err = r.e.SetPersonal(id, 1, rule("two.example.com"), false); err != nil || len(p.History) != 2 {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if p, err = r.e.SetPersonal(id, 2, nil, true); err != nil || p.Rev != 3 || p.Rules[0].Value != "one.example.com" {
+		t.Fatalf("undo: %+v %v", p, err)
+	}
+	r.consistent()
+
+	// the new rules fail once: the last working ones come back
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Rules.Apply" {
+			r.router.Before = nil
+			return &backend.Error{Message: "read-back differs"}
+		}
+		return nil
+	}
+	_, err = r.e.SetPersonal(id, 3, rule("bad.example.com"), false)
+	wantCode(t, err, "apply_failed_restored")
+	if got, _ := r.st.LoadRules(id); got.Rev != 3 || !r.openNet(id) {
+		t.Errorf("after the restore: %+v", got)
+	}
+	r.consistent()
+
+	// both fail: nobody knows what is in force, so it is closed
+	r.fail("Rules.Apply", "the core refuses")
+	_, err = r.e.SetPersonal(id, 3, rule("bad.example.com"), false)
+	wantCode(t, err, "instance_down")
+	if r.openNet(id) || r.e.Health(context.Background(), r.st.Get().Engineers[id]) != store.Unhealthy {
+		t.Error("unknown rules, and the network is open")
+	}
+	r.fail("Rules.Apply", "")
+	op, err := r.e.Retry(id, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	r.consistent()
+
+	r.want(r.do(id, "stop"), store.Done)
+	_, err = r.e.SetPersonal(id, 3, rule("x.example.com"), false)
+	wantCode(t, err, "instance_down")
+}
+
+func TestPersonalRangesMayNotCoverOurNetworks(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	r.live.Addrs = []netip.Addr{netip.MustParseAddr("203.0.113.7")}
+	for _, v := range []string{"192.168.1.0/24", "10.40.1.0/24", "198.19.0.0/24", "203.0.113.0/24", "127.0.0.1"} {
+		_, err := r.e.SetPersonal(id, 0, []rules.Rule{{Type: rules.IPCIDR, Value: v, Target: rules.Direct}}, false)
+		wantCode(t, err, "invalid_rule")
+	}
+	if _, err := r.e.SetPersonal(id, 0, []rules.Rule{{Type: rules.IPCIDR, Value: "198.51.100.0/24", Target: rules.Direct}}, false); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCompanyRulesAreForEveryoneOrNobody(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	r.create("Alex", false)
+	b := r.create("Blake", false)
+	set := func(rev int, v string) *store.Op {
+		t.Helper()
+		op, err := r.e.SetCompanyRules("admin", rev, rule(v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.wait(op)
+	}
+	if o := set(0, "one.example.com"); o.State != store.Done {
+		t.Fatalf("%+v", o)
+	}
+	n := r.st.Get().Engineers[b].Alloc.Instance
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, i int) (err error) {
+		if call == "Rules.Apply" && i == n {
+			once.Do(func() { err = &backend.Error{Message: "read-back differs"} })
+		}
+		return err
+	}
+	if o := set(1, "two.example.com"); o.State != store.Failed {
+		t.Fatalf("%+v", o)
+	}
+	if c := r.st.Get().Company; c.Rev != 1 || c.Rules[0].Value != "one.example.com" {
+		t.Errorf("stored: %+v", c)
+	}
+	r.consistent()
+	_, err := r.e.SetCompanyRules("admin", 0, rule("x.example.com"))
+	wantCode(t, err, "stale_rev")
+}
+
+func TestFollow(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	a, b := r.create("Alex", true), r.create("Blake", false)
+	now := func(id string) string {
+		v := ""
+		n := r.st.Get().Engineers[id].Alloc.Instance
+		r.router.Edit(func(w *fake.World) { v = w.Instances[n].Now["Main"] })
+		return v
+	}
+	if now(a) != "node-2" || now(b) != "node-1" {
+		t.Fatalf("at onboarding: %s %s", now(a), now(b))
+	}
+	sel := func(node string) {
+		t.Helper()
+		op, err := r.e.SelectControl(context.Background(), "admin", backend.Selection{Group: "Main", Node: node})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.want(op, store.Done)
+	}
+	sel("node-1")
+	if now(a) != "node-1" {
+		t.Error("the follower did not follow")
+	}
+	sel("node-3") // the engineers' profiles do not have it
+	if eng := r.st.Get().Engineers[a]; now(a) != "node-1" || len(eng.FollowMissing) != 1 {
+		t.Errorf("missing node: %s %v", now(a), eng.FollowMissing)
+	}
+	sel("node-2")
+	op, err := r.e.Begin(b, "follow_on", "admin", func(e *store.Engineer) error { e.Follow = true; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	if now(b) != "node-2" {
+		t.Error("turning follow on did not catch up")
+	}
+	_, err = r.e.SelectControl(context.Background(), "admin", backend.Selection{Group: "Main", Node: "nope"})
+	wantCode(t, err, "bad_request")
+}
+
+// A reboot removes networks and processes; the next start brings back exactly the people
+// who were online.
+func TestReboot(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	on, off := r.create("Alex", false), r.create("Blake", false)
+	r.want(r.do(off, "stop"), store.Done)
+	r.close()
+	fake.New(filepath.Join(dir, "world.json")).Edit(func(w *fake.World) {
+		w.Nets = nil
+		for n, i := range w.Instances {
+			i.Running = n == 10
+		}
+	})
+	r = open(t, dir, true)
+	r.idle()
+	if !r.openNet(on) || r.openNet(off) {
+		t.Errorf("open: %v %v", r.openNet(on), r.openNet(off))
+	}
+	r.consistent()
+}
+
+// ---- sign-in and sessions ----
+
+func TestFirstSignInBindsTheAccount(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	c := idtoken.Claims{Issuer: "https://id.example.com", Subject: "s1", Email: "ALEX@example.com"}
+	_, _, err := r.e.SignIn(c)
+	wantCode(t, err, "no_profile") // the email is not verified
+	c.EmailVerified = true
+	if _, _, err = r.e.SignIn(c); err != nil {
+		t.Fatal(err)
+	}
+	// someone else who now has that email does not get the profile
+	_, _, err = r.e.SignIn(idtoken.Claims{Issuer: c.Issuer, Subject: "s2", Email: c.Email, EmailVerified: true})
+	wantCode(t, err, "no_profile")
+	// the same subject at another issuer is another person
+	_, _, err = r.e.SignIn(idtoken.Claims{Issuer: "https://other.example.com", Subject: "s1", Email: c.Email, EmailVerified: true})
+	wantCode(t, err, "no_profile")
+	// the bound person may change their email
+	h, _, err := r.e.SignIn(idtoken.Claims{Issuer: c.Issuer, Subject: "s1", Email: "new@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eng, err := r.e.FromSession(h); err != nil || eng.ID != id {
+		t.Errorf("%v %v", eng, err)
+	}
+	r.want(r.do(id, "suspend"), store.Done)
+	_, err = r.e.FromSession(h)
+	wantCode(t, err, "session_expired")
+	_, _, err = r.e.SignIn(idtoken.Claims{Issuer: c.Issuer, Subject: "s1"})
+	wantCode(t, err, "suspended")
+}
+
+func TestSessionsEndAfterEightHours(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.create("Alex", false)
+	now := time.Now()
+	e := engine.New(engine.Options{Store: r.st, Log: r.e.Log, Config: config.Default(), Backends: r.router.Backends(),
+		Live: r.live, Now: func() time.Time { return now }, Logger: slog.Default()})
+	h, exp, err := e.SignIn(idtoken.Claims{Issuer: "i", Subject: "s", Email: "alex@example.com", EmailVerified: true})
+	if err != nil || exp.Sub(now) > 8*time.Hour {
+		t.Fatal(exp, err)
+	}
+	now = now.Add(8*time.Hour - 2*time.Second)
+	if _, err := e.FromSession(h); err != nil {
+		t.Error(err)
+	}
+	now = now.Add(2 * time.Second)
+	_, err = e.FromSession(h)
+	wantCode(t, err, "session_expired")
+}
+
+// ---- refusals at onboarding ----
+
+func TestCreateRefusals(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	r.create("Alex", false)
+	try := func(in engine.NewEngineer) error {
+		_, _, err := r.e.Create(context.Background(), "admin", in)
+		return err
+	}
+	good := engine.NewEngineer{Name: "Blake", Email: "blake@example.com", Link: link}
+	for _, c := range []struct {
+		field string
+		edit  func(*engine.NewEngineer)
+	}{
+		{"name", func(e *engine.NewEngineer) { e.Name = "" }},
+		{"name", func(e *engine.NewEngineer) { e.Name = "a\nb" }},
+		{"email", func(e *engine.NewEngineer) { e.Email = "nobody" }},
+		{"subscription", func(e *engine.NewEngineer) { e.Link = "file:///etc/passwd-sEcret" }},
+		{"subscription", func(e *engine.NewEngineer) { e.Link = "sEcret%zz://" }},
+	} {
+		in := good
+		c.edit(&in)
+		err := try(in)
+		wantCode(t, err, "bad_request")
+		if e := err.(*engine.Error); e.Field != c.field || strings.Contains(e.Message, "sEcret") {
+			t.Errorf("%+v", e)
+		}
+	}
+	in := good
+	in.Email = "Alex@Example.com"
+	wantCode(t, try(in), "email_in_use")
+
+	r.live.Snap.VLANs = []live.VLAN{{ID: 402, Where: "interface eth0.402"}}
+	err := try(good)
+	wantCode(t, err, "clash")
+	if e := err.(*engine.Error); e.Field != "vlan_base" || !strings.Contains(e.Message, "eth0.402") {
+		t.Errorf("%+v", e)
+	}
+	r.live.Snap.VLANs = nil
+	r.live.Err = fmt.Errorf("netlink is broken")
+	wantCode(t, try(good), "live_read_failed")
+	r.live.Err = nil
+	if n := len(r.st.Get().Engineers); n != 1 {
+		t.Errorf("%d engineers after refusals", n)
+	}
+}
+
+// The shipped daemon has no parts yet: it must refuse, not pretend.
+func TestWithoutPartsNothingStarts(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	r.e.Backends = backend.Set{}
+	_, _, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "a@example.com", Link: link})
+	wantCode(t, err, "not_ready")
+	_, err = r.e.ReloadAll("admin")
+	wantCode(t, err, "not_ready")
+	if p := r.e.Preflight(context.Background()); len(p) < 6 {
+		t.Errorf("preflight: %v", p)
+	}
+}
+
+// ---- secrets ----
+
+func TestNoSecretGetsOut(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	pw := r.st.Get().Engineers[id].WiFiPassword.Reveal()
+	// a careless part: a plain error and a shown one, both with the link and the password
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Instances.Reload" {
+			return fmt.Errorf("Get %q: dial tcp: refused, path /feed/tok3n-Alpha-9f8e7d, password %s", link, pw)
+		}
+		if call == "Network.Block" {
+			return nil
+		}
+		return nil
+	}
+	r.want(r.do(id, "reload"), store.Failed)
+	r.router.Before = nil
+	r.fail("Instances.Reload", "cannot fetch "+link+" with "+pw)
+	op, err := r.e.Retry(id, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Failed)
+	_, err = r.e.ReloadAll("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.idle()
+	logFile, err := os.ReadFile(filepath.Join(r.st.Dir(), "log.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := r.log.String() + string(logFile) + fmt.Sprintf("%+v %#v", *r.st.Get().Engineers[id], *r.st.Get().Engineers[id])
+	for _, o := range r.st.Get().Ops {
+		shown += fmt.Sprintf("%+v", *o)
+	}
+	for _, s := range []string{"tok3n", "s3cretQuery", "sub.example.net", pw} {
+		if strings.Contains(shown, s) {
+			t.Errorf("%q got out:\n%s", s, shown)
+		}
+	}
+	if !strings.Contains(r.log.String(), secret.Hidden) {
+		t.Error("the failure was not logged at all")
+	}
+}

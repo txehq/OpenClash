@@ -1,0 +1,810 @@
+// Package engine decides what may happen to an engineer and carries it out. Every change
+// of more than one step is a journal entry (store.Op): the decision and the entry are
+// written together, each step is recorded before and after it runs, and an entry that was
+// running when the process died is continued from its first step that is not done. Steps
+// can be repeated, so a step that was cut off is simply run again.
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base32"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/config"
+	"github.com/txehq/OpenClash/office/internal/live"
+	"github.com/txehq/OpenClash/office/internal/numbering"
+	"github.com/txehq/OpenClash/office/internal/officelog"
+	"github.com/txehq/OpenClash/office/internal/secret"
+	"github.com/txehq/OpenClash/office/internal/store"
+)
+
+// Error is a refusal with its API code and HTTP status.
+type Error struct {
+	Status               int
+	Code, Message, Field string
+}
+
+func (e *Error) Error() string { return e.Message }
+
+func refuse(status int, code, format string, a ...any) *Error {
+	return &Error{Status: status, Code: code, Message: fmt.Sprintf(format, a...)}
+}
+
+var (
+	errTakenOver = errors.New("taken over")
+	errShutdown  = errors.New("shutting down")
+)
+
+const (
+	stepTimeout  = 2 * time.Minute
+	atOnce       = 2              // instances started or reloaded at the same time
+	keepOps      = 24 * time.Hour // how long a finished operation can be asked for
+	keepVersions = 20             // rule versions kept for undo
+)
+
+// Options are the parts an Engine needs.
+type Options struct {
+	Store    *store.Store
+	Log      *officelog.Log
+	Config   config.Config
+	Problems []config.Problem // what config.Load found
+	Backends backend.Set
+	Live     live.Reader
+	Now      func() time.Time
+	Logger   *slog.Logger
+}
+
+type Engine struct {
+	Options
+	Sessions *Sessions
+
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	wg     sync.WaitGroup
+	admit  sync.Mutex // held while an operation is decided and written
+	locks  locks
+	heavy  chan struct{}
+
+	// Hook is called at each step; the crash tests end the process in it.
+	Hook func(point string)
+}
+
+func New(o Options) *Engine {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
+		heavy: make(chan struct{}, atOnce), Hook: func(string) {}}
+}
+
+// again marks the steps of a retry or a recovery as not done. An operation that ends with an
+// open network starts over: a reboot may have undone its earlier steps, and repeating them
+// is harmless. The others go on from the first step that is not done.
+func again(op *store.Op) {
+	for i, st := range op.Steps {
+		if st.State != store.Done || kinds[op.Kind].serves {
+			op.Steps[i] = store.Step{Name: st.Name, State: store.Pending}
+		}
+	}
+}
+
+// Start continues the operations the last process left, then brings every engineer to
+// their recorded state: a reboot has removed the networks and stopped the instances.
+func (e *Engine) Start() error {
+	err := e.Store.Update(func(s *store.State) error {
+		for _, op := range s.Ops {
+			if op.State == store.Running && !isShared(op.Kind) {
+				again(op)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	var left sync.WaitGroup
+	for id, op := range e.Store.Get().Ops {
+		if op.State == store.Running {
+			left.Add(1)
+			e.wg.Add(1)
+			go func() { defer e.wg.Done(); defer left.Done(); e.run(id) }()
+		}
+	}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		left.Wait()
+		if e.ctx.Err() != nil || len(e.Backends.Missing()) > 0 {
+			return
+		}
+		for id, eng := range e.Store.Get().Engineers {
+			kind := map[string]string{store.Online: "reconcile", store.Stopped: "keep_blocked", store.Suspended: "keep_blocked"}[eng.State]
+			if kind == "" {
+				continue
+			}
+			if _, err := e.Begin(id, kind, "system", nil); err != nil {
+				e.Logger.Warn("not reconciled", "engineer", id, "reason", err.Error())
+			}
+		}
+	}()
+	return nil
+}
+
+// Close stops after the current step; the journal continues at the next Start.
+func (e *Engine) Close() {
+	e.admit.Lock()
+	e.cancel(errShutdown)
+	e.admit.Unlock()
+	done := make(chan struct{})
+	go func() { e.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// locks is one lock per engineer. Whoever holds it can be cancelled by takeOver.
+type locks struct {
+	mu sync.Mutex
+	m  map[string]*lock
+}
+
+type lock struct {
+	sem    chan struct{}
+	cancel context.CancelCauseFunc // of the holder
+}
+
+func (l *locks) get(id string) *lock {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.m == nil {
+		l.m = map[string]*lock{}
+	}
+	if l.m[id] == nil {
+		l.m[id] = &lock{sem: make(chan struct{}, 1)}
+	}
+	return l.m[id]
+}
+
+func (l *locks) acquire(ctx context.Context, id string) (context.Context, func(), error) {
+	k := l.get(id)
+	select {
+	case k.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, context.Cause(ctx)
+	}
+	held, cancel := context.WithCancelCause(ctx)
+	l.mu.Lock()
+	k.cancel = cancel
+	l.mu.Unlock()
+	return held, func() {
+		l.mu.Lock()
+		k.cancel = nil
+		l.mu.Unlock()
+		cancel(nil)
+		<-k.sem
+	}, nil
+}
+
+func (l *locks) takeOver(id string) {
+	k := l.get(id)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if k.cancel != nil {
+		k.cancel(errTakenOver)
+	}
+}
+
+// kind says when an operation on one engineer is allowed and what it does.
+type kind struct {
+	from      []string // states it may start from
+	during    string   // state from the moment it is accepted; empty keeps it
+	after     string   // state once it is done; empty keeps it
+	steps     []string
+	takesOver bool // cancels what runs for this engineer
+	blocked   bool // a failure is "blocked", not "failed"
+	serves    bool // it ends with an open network: a failure closes it again
+	quiet     bool // not in the 90-day log
+}
+
+var kinds = map[string]kind{
+	"create": {after: store.Online, serves: true,
+		steps: []string{"create_instance", "import_profile", "create_network", "create_wifi", "start_instance", "apply_rules", "follow", "check_exit", "open_network"}},
+	"start": {from: []string{store.Stopped}, after: store.Online, serves: true,
+		steps: []string{"start_instance", "apply_rules", "follow", "check_exit", "open_network"}},
+	"resume": {from: []string{store.Suspended}, after: store.Online, serves: true,
+		steps: []string{"start_instance", "apply_rules", "follow", "check_exit", "create_wifi", "open_network"}},
+	"reload": {from: []string{store.Online}, serves: true,
+		steps: []string{"refresh_profile", "block", "reload_instance", "apply_rules", "follow", "check_exit", "open_network"}},
+	"reconcile": {from: []string{store.Online}, serves: true, quiet: true,
+		steps: []string{"create_network", "start_instance", "apply_rules", "follow", "open_network"}},
+	"keep_blocked": {from: []string{store.Stopped, store.Suspended}, quiet: true,
+		steps: []string{"create_network", "block"}},
+	"stop": {from: []string{store.Online}, during: store.Stopped, takesOver: true,
+		steps: []string{"block", "stop_instance"}},
+	"suspend": {from: []string{store.Online, store.Stopped}, during: store.Suspended, takesOver: true, blocked: true,
+		steps: []string{"block", "end_sessions", "disable_wifi", "stop_instance"}},
+	"follow_on":  {from: []string{store.Online, store.Stopped, store.Suspended}, steps: []string{"follow_now"}},
+	"follow_off": {from: []string{store.Online, store.Stopped, store.Suspended}, steps: []string{"follow_now"}},
+	"delete": {from: []string{store.SetupIncomplete, store.Online, store.Stopped, store.Suspended}, during: store.Deleting,
+		takesOver: true, blocked: true,
+		steps: []string{"block", "end_sessions", "delete_wifi", "erase", "release_slot"}},
+}
+
+// shared operations concern everyone; their steps are made when they are accepted.
+const (
+	reloadAll     = "reload_all"
+	companyRules  = "company_rules"
+	officeAccess  = "office_access"
+	controlSelect = "control_select"
+)
+
+func isShared(kind string) bool { _, ok := kinds[kind]; return !ok }
+
+func appliesRules(kind string) bool {
+	return kind == reloadAll || kind == companyRules || slices.Contains(kinds[kind].steps, "apply_rules")
+}
+
+// running returns the operation that runs for an engineer, or the shared ones for "".
+func running(s *store.State, engineer string) []*store.Op {
+	var out []*store.Op
+	for _, op := range s.Ops {
+		if op.State == store.Running && op.Engineer == engineer {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// conflict refuses an operation that applies rules while another shared one does: the two
+// could leave an engineer on rules that were withdrawn.
+func conflict(s *store.State, kind string) error {
+	for _, op := range s.Ops {
+		if op.State != store.Running {
+			continue
+		}
+		if op.Kind == companyRules && appliesRules(kind) ||
+			kind == companyRules && appliesRules(op.Kind) ||
+			op.Kind == kind && isShared(kind) {
+			return refuse(http.StatusConflict, "busy", "another change is running; try again when it has finished")
+		}
+	}
+	return nil
+}
+
+func newID(prefix string) string {
+	b := make([]byte, 15)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return prefix + strings.ToLower(base32.StdEncoding.EncodeToString(b))
+}
+
+func (e *Engine) newOp(kind, engineer, by string, steps []string) *store.Op {
+	op := &store.Op{ID: newID("op_"), Kind: kind, Engineer: engineer, By: by, State: store.Running, Attempt: 1, Created: e.Now().UTC()}
+	for _, s := range steps {
+		op.Steps = append(op.Steps, store.Step{Name: s, State: store.Pending})
+	}
+	return op
+}
+
+// addOp writes an accepted operation into the state and drops finished ones that are old.
+func (e *Engine) addOp(s *store.State, op *store.Op) {
+	needed := map[string]bool{}
+	for _, eng := range s.Engineers {
+		needed[eng.LastOp] = true
+	}
+	for id, o := range s.Ops {
+		if o.State == store.Running || e.Now().Sub(o.Ended) < keepOps || needed[id] && o.State != store.Done {
+			continue
+		}
+		delete(s.Ops, id)
+	}
+	s.Ops[op.ID] = op
+}
+
+func (e *Engine) launch(id string) {
+	e.wg.Add(1)
+	go func() { defer e.wg.Done(); e.run(id) }()
+}
+
+func (e *Engine) closing() error {
+	if e.ctx.Err() != nil {
+		return refuse(http.StatusServiceUnavailable, "restarting", "the service is stopping")
+	}
+	return nil
+}
+
+func (e *Engine) ready() error {
+	if m := e.Backends.Missing(); len(m) > 0 {
+		return refuse(http.StatusServiceUnavailable, "not_ready", "this version cannot do this yet: it has no %s", strings.Join(m, ", "))
+	}
+	return nil
+}
+
+// Begin accepts an operation on one engineer and starts it. change runs in the same write.
+func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) error) (string, error) {
+	if err := e.ready(); err != nil {
+		return "", err
+	}
+	k := kinds[name]
+	e.admit.Lock()
+	defer e.admit.Unlock()
+	if err := e.closing(); err != nil {
+		return "", err
+	}
+	op := e.newOp(name, engineer, by, k.steps)
+	var cut []officelog.Entry
+	err := e.Store.Update(func(s *store.State) error {
+		eng, ok := s.Engineers[engineer]
+		if !ok {
+			return refuse(http.StatusNotFound, "not_found", "there is no such engineer")
+		}
+		if !slices.Contains(k.from, eng.State) {
+			return refuse(http.StatusConflict, "wrong_state", "this cannot be done while the state is %s", eng.State)
+		}
+		if err := conflict(s, name); err != nil {
+			return err
+		}
+		if change != nil {
+			if err := change(eng); err != nil {
+				return err
+			}
+		}
+		for _, o := range running(s, engineer) {
+			if !k.takesOver {
+				return refuse(http.StatusConflict, "busy", "another change of this engineer is running")
+			}
+			o.State, o.Ended = store.Failed, e.Now().UTC()
+			if !kinds[o.Kind].quiet {
+				cut = append(cut, officelog.Entry{Who: eng.Name, WhoID: eng.ID, By: o.By, Action: o.Kind,
+					Result: store.Failed, Key: fmt.Sprintf("%s/%d", o.ID, o.Attempt)})
+			}
+			for i := range o.Steps {
+				if o.Steps[i].State == store.Running {
+					o.Steps[i].State, o.Steps[i].Message = store.Failed, "stopped: "+name+" took over"
+				}
+			}
+		}
+		if k.during != "" {
+			eng.State = k.during
+		}
+		// a follow change must not hide a failed operation that still waits for its retry
+		last := s.Ops[eng.LastOp]
+		unfinished := last != nil && (last.State == store.Failed || last.State == store.Blocked)
+		if !k.quiet && !(unfinished && strings.HasPrefix(name, "follow_")) {
+			eng.LastOp = op.ID
+		}
+		e.addOp(s, op)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range cut {
+		e.record(entry)
+	}
+	if k.during == store.Suspended || k.during == store.Deleting {
+		e.Sessions.EndAll(engineer) // at once, not when the step comes
+	}
+	if k.takesOver {
+		e.locks.takeOver(engineer)
+	}
+	e.launch(op.ID)
+	return op.ID, nil
+}
+
+// BeginShared accepts an operation that concerns everyone.
+func (e *Engine) BeginShared(name, by string, make func(*store.State, *store.Op) error) (string, error) {
+	if err := e.ready(); err != nil {
+		return "", err
+	}
+	e.admit.Lock()
+	defer e.admit.Unlock()
+	if err := e.closing(); err != nil {
+		return "", err
+	}
+	op := e.newOp(name, "", by, nil)
+	err := e.Store.Update(func(s *store.State) error {
+		if err := conflict(s, name); err != nil {
+			return err
+		}
+		if err := make(s, op); err != nil {
+			return err
+		}
+		e.addOp(s, op)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	e.launch(op.ID)
+	return op.ID, nil
+}
+
+// Retry runs an engineer's failed operation again from the step that failed.
+func (e *Engine) Retry(engineer, by string) (string, error) {
+	s := e.Store.Get()
+	eng, ok := s.Engineers[engineer]
+	if !ok {
+		return "", refuse(http.StatusNotFound, "not_found", "there is no such engineer")
+	}
+	last := s.Ops[eng.LastOp]
+	if last == nil || last.State == store.Done {
+		switch {
+		case eng.State == store.Online && eng.Fault != "":
+			return e.Begin(engineer, "reload", by, nil)
+		case eng.Follow && len(eng.FollowMissing) > 0:
+			return e.Begin(engineer, "follow_on", by, nil)
+		}
+		return "", refuse(http.StatusConflict, "nothing_to_retry", "the last operation did not fail")
+	}
+	if err := e.ready(); err != nil {
+		return "", err
+	}
+	e.admit.Lock()
+	defer e.admit.Unlock()
+	if err := e.closing(); err != nil {
+		return "", err
+	}
+	err := e.Store.Update(func(s *store.State) error {
+		op := s.Ops[last.ID]
+		if op == nil || len(running(s, engineer)) > 0 || op.State == store.Running {
+			return refuse(http.StatusConflict, "busy", "another change of this engineer is running")
+		}
+		if err := conflict(s, op.Kind); err != nil {
+			return err
+		}
+		op.State, op.Ended, op.By = store.Running, time.Time{}, by
+		op.Attempt++
+		again(op)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	e.launch(last.ID)
+	return last.ID, nil
+}
+
+// updateOp changes a running operation. It reports false when the operation no longer
+// runs, because another took over.
+func (e *Engine) updateOp(id string, fn func(*store.State, *store.Op)) bool {
+	gone := errors.New("gone")
+	err := e.Store.Update(func(s *store.State) error {
+		op := s.Ops[id]
+		if op == nil || op.State != store.Running {
+			return gone
+		}
+		fn(s, op)
+		return nil
+	})
+	if err != nil && !errors.Is(err, gone) {
+		// the disk is full or broken: what is on it stays valid, and the step runs again
+		// after a restart
+		e.Logger.Error("the state could not be written", "error", e.scrub(err.Error()))
+	}
+	return err == nil
+}
+
+func (e *Engine) scrub(s string) string { return secret.Scrub(s, e.Store.Get().Secrets()...) }
+
+// explain is the text of a failure that may be shown. Only backend.Error and Error are
+// written for people; the rest is logged, scrubbed.
+func (e *Engine) explain(err error, where ...any) string {
+	var b *backend.Error
+	var r *Error
+	switch {
+	case errors.As(err, &b):
+		return e.scrub(b.Message)
+	case errors.As(err, &r):
+		return e.scrub(r.Message)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "it took too long"
+	}
+	e.Logger.Error("internal error", append(where, "error", e.scrub(err.Error()))...)
+	return "internal error; see the system log"
+}
+
+// run carries out an operation until it is done, fails, or is cut off.
+func (e *Engine) run(id string) {
+	op := e.Store.Get().Ops[id]
+	if op == nil {
+		return
+	}
+	if isShared(op.Kind) {
+		e.runShared(op)
+		return
+	}
+	k := kinds[op.Kind]
+	if k.serves {
+		select {
+		case e.heavy <- struct{}{}:
+			defer func() { <-e.heavy }()
+		case <-e.ctx.Done():
+			return
+		}
+	}
+	ctx, unlock, err := e.locks.acquire(e.ctx, op.Engineer)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	// Only an operation that did something cleans up after itself. One that lost its turn
+	// before it got the lock must not touch what a newer one has opened since.
+	touched := false
+	giveUp := func() {
+		if touched {
+			e.closeAfter(k, op.Engineer)
+		}
+	}
+	for i, st := range op.Steps {
+		if st.State == store.Done {
+			continue
+		}
+		if !e.updateOp(id, func(_ *store.State, o *store.Op) { o.Steps[i].State = store.Running }) {
+			giveUp()
+			return
+		}
+		touched = true
+		msg, err := e.step(ctx, st.Name, op.Engineer)
+		if errors.Is(context.Cause(ctx), errShutdown) && err != nil {
+			return // it stays running and is continued at the next start
+		}
+		if err != nil {
+			if errors.Is(context.Cause(ctx), errTakenOver) {
+				giveUp()
+				return
+			}
+			text := e.explain(err, "operation", op.Kind, "step", st.Name, "engineer", op.Engineer)
+			giveUp()
+			e.finish(id, func(s *store.State, o *store.Op) {
+				o.Steps[i].State, o.Steps[i].Message = store.Failed, text
+				o.State = store.Failed
+				if k.blocked {
+					o.State = store.Blocked
+				}
+				if eng := s.Engineers[op.Engineer]; eng != nil && k.serves && eng.State == store.Online {
+					eng.Fault = op.Kind + " failed at " + st.Name
+				}
+			})
+			return
+		}
+		if i == len(op.Steps)-1 {
+			e.finish(id, func(s *store.State, o *store.Op) {
+				o.Steps[i].State, o.Steps[i].Message, o.State = store.Done, msg, store.Done
+				eng := s.Engineers[op.Engineer]
+				if op.Kind == "delete" {
+					// the slot is free in the same write that says so
+					delete(s.Engineers, op.Engineer)
+					for oid, other := range s.Ops {
+						if other.Engineer == op.Engineer && oid != id {
+							delete(s.Ops, oid)
+						}
+					}
+					return
+				}
+				if k.after != "" {
+					eng.State = k.after
+				}
+				if k.serves {
+					eng.Fault = ""
+				}
+			})
+			return
+		}
+		if !e.updateOp(id, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = store.Done, msg }) {
+			giveUp()
+			return
+		}
+	}
+}
+
+// closeAfter makes sure that an operation that did not get to its end leaves no open network.
+func (e *Engine) closeAfter(k kind, engineer string) {
+	eng := e.Store.Get().Engineers[engineer]
+	if !k.serves || eng == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), stepTimeout)
+	defer cancel()
+	if err := e.Backends.Network.Block(ctx, eng.Alloc); err != nil {
+		e.Logger.Error("the network could not be blocked", "engineer", engineer, "error", e.scrub(err.Error()))
+	}
+}
+
+// finish logs the end of an operation and then writes it. After a crash in between, the
+// last step runs again and the log skips the second entry by its key.
+func (e *Engine) finish(id string, fn func(*store.State, *store.Op)) {
+	s := e.Store.Get()
+	op := s.Ops[id]
+	if op == nil || op.State != store.Running {
+		return
+	}
+	// what fn will make of it, for the log, without changing the shared state
+	trial := *op
+	trial.Steps = slices.Clone(op.Steps)
+	people := map[string]*store.Engineer{}
+	for k, v := range s.Engineers {
+		c := *v
+		people[k] = &c
+	}
+	fn(&store.State{Engineers: people, Ops: map[string]*store.Op{}}, &trial)
+	if !kinds[op.Kind].quiet {
+		entry := officelog.Entry{By: op.By, Action: op.Kind, Result: trial.State,
+			Key: fmt.Sprintf("%s/%d", op.ID, op.Attempt)}
+		if eng := s.Engineers[op.Engineer]; eng != nil {
+			entry.Who, entry.WhoID = eng.Name, eng.ID
+		}
+		e.record(entry)
+	}
+	e.updateOp(id, func(s *store.State, o *store.Op) {
+		fn(s, o)
+		o.Ended = e.Now().UTC()
+		o.Company, o.Access, o.Selection = nil, nil, nil
+	})
+}
+
+func (e *Engine) record(entry officelog.Entry) {
+	if err := e.Log.Append(entry); err != nil {
+		e.Logger.Error("the 90-day log could not be written", "error", err.Error())
+	}
+}
+
+// step runs one step of an operation on one engineer. The engineer is read again each
+// time: the record may have changed since the last step.
+func (e *Engine) step(ctx context.Context, name, engineer string) (msg string, err error) {
+	eng := e.Store.Get().Engineers[engineer]
+	if eng == nil {
+		return "", refuse(http.StatusNotFound, "not_found", "the engineer is gone")
+	}
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	e.Hook("before step " + name)
+	defer func() {
+		// a part that ignores the cancellation must not look successful
+		if err == nil && errors.Is(context.Cause(ctx), errTakenOver) {
+			err = errTakenOver
+		}
+		e.Hook("after step " + name)
+	}()
+	b, a := e.Backends, eng.Alloc
+	wifi := backend.WiFiUser{ID: eng.ID, Name: eng.Name, VLAN: a.VLAN, Password: eng.WiFiPassword}
+	change := func(fn func(*store.Engineer)) error {
+		return e.Store.Update(func(s *store.State) error {
+			if p := s.Engineers[engineer]; p != nil {
+				fn(p)
+			}
+			return nil
+		})
+	}
+	switch name {
+	case "create_instance":
+		return "", b.Instances.Ensure(ctx, a)
+	case "import_profile":
+		return "", b.Profiles.Import(ctx, a, eng.Subscription)
+	case "refresh_profile":
+		warning := ""
+		if err := b.Profiles.Import(ctx, a, eng.Subscription); err != nil {
+			if ctx.Err() != nil && context.Cause(ctx) != context.DeadlineExceeded {
+				return "", err
+			}
+			warning = "profile_refresh_failed"
+			msg = "the last working profile is kept: " + e.explain(err, "step", name, "engineer", engineer)
+		}
+		return msg, change(func(p *store.Engineer) { p.Warning = warning })
+	case "create_network":
+		return "", b.Network.Ensure(ctx, a)
+	case "create_wifi":
+		return "", b.WiFi.Ensure(ctx, wifi)
+	case "disable_wifi":
+		return "", b.WiFi.Disable(ctx, wifi)
+	case "delete_wifi":
+		return "", b.WiFi.Delete(ctx, wifi)
+	case "start_instance":
+		return "", b.Instances.Start(ctx, a)
+	case "reload_instance":
+		return "", b.Instances.Reload(ctx, a)
+	case "stop_instance":
+		return "", b.Instances.Stop(ctx, a)
+	case "apply_rules":
+		personal, err := e.Store.LoadRules(engineer)
+		if err != nil {
+			return "", err
+		}
+		return "", b.Rules.Apply(ctx, a, ruleSet(e.Store.Get().Company.Rules, personal.Rules))
+	case "follow", "follow_now":
+		return e.follow(ctx, eng, name == "follow_now")
+	case "check_exit":
+		ip, err := b.Profiles.ExitIP(ctx, a)
+		if err != nil {
+			return "", err
+		}
+		return "", change(func(p *store.Engineer) { p.ExitIP = ip })
+	case "open_network":
+		return "", b.Network.Open(ctx, a)
+	case "block":
+		return "", b.Network.Block(ctx, a)
+	case "end_sessions":
+		e.Sessions.EndAll(engineer)
+		return "", nil
+	case "erase":
+		if err := b.Instances.Remove(ctx, a); err != nil {
+			return "", err
+		}
+		if err := b.Network.Remove(ctx, a); err != nil {
+			return "", err
+		}
+		if err := e.Store.DeleteRules(engineer); err != nil {
+			return "", err
+		}
+		// the name stays until the slot is free, for the log and the page
+		return "", change(func(p *store.Engineer) {
+			p.Email, p.Issuer, p.Subject, p.Subscription, p.WiFiPassword, p.ExitIP = "", "", "", "", "", ""
+		})
+	case "release_slot":
+		return fmt.Sprintf("slot %d is free", a.Slot), nil
+	}
+	return "", fmt.Errorf("unknown step %s", name)
+}
+
+// follow copies the control instance's choices. Inside a start or reload a control
+// instance that is down is no reason to keep the engineer offline: the last choice stays.
+func (e *Engine) follow(ctx context.Context, eng *store.Engineer, strict bool) (string, error) {
+	set := func(missing []string) error {
+		if slices.Equal(missing, eng.FollowMissing) {
+			return nil
+		}
+		return e.Store.Update(func(s *store.State) error {
+			if p := s.Engineers[eng.ID]; p != nil {
+				p.FollowMissing = missing
+			}
+			return nil
+		})
+	}
+	if !eng.Follow {
+		return "follow is off", set(nil)
+	}
+	if strict && eng.State != store.Online {
+		return "it takes effect at the next start", nil
+	}
+	control := e.Store.Get().Control
+	if control == nil {
+		return "there is no control instance yet", nil
+	}
+	missing, err := e.Backends.Follow.Copy(ctx, *control, eng.Alloc)
+	if err != nil {
+		if strict || ctx.Err() != nil {
+			return "", err
+		}
+		return "the last choice is kept: " + e.explain(err, "step", "follow", "engineer", eng.ID), nil
+	}
+	msg := ""
+	if len(missing) > 0 {
+		msg = "node_missing: " + strings.Join(missing, ", ")
+	}
+	return msg, set(missing)
+}
+
+// Preflight lists everything that keeps the feature from being used as configured.
+func (e *Engine) Preflight(ctx context.Context) []config.Problem {
+	out := slices.Clone(e.Problems)
+	for _, m := range e.Backends.Missing() {
+		out = append(out, config.Problem{Code: "not_ready", Message: "this version has no " + m + " yet"})
+	}
+	if e.Config.Issuer == "" || e.Config.ClientID == "" {
+		out = append(out, config.Problem{Code: "config", Field: "issuer", Message: "issuer and client_id are not set: nobody can sign in to the portal"})
+	}
+	snap, err := e.Live.Snapshot(ctx)
+	if err != nil {
+		return append(out, config.Problem{Code: "live_read_failed", Message: "the router's state cannot be read: " + e.scrub(err.Error())})
+	}
+	return append(out, numbering.Check(e.Config, snap, e.Store.Get().Allocs())...)
+}

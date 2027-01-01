@@ -1,0 +1,167 @@
+package live
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/txehq/OpenClash/office/internal/uci"
+)
+
+// readUCI adds what is configured but may not be up: VLANs, networks and routes of
+// /etc/config/network, and ports, marks, source ranges and fake-IP ranges of every
+// OpenClash instance.
+func readUCI(dir string, snap *Snapshot) error {
+	sections, err := uci.Load(filepath.Join(dir, "network"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, s := range sections {
+		name := s.Name
+		if name == "" {
+			name = s.Type
+		}
+		where := "network configuration " + name
+		dev := s.Get("name", s.Get("device", s.Get("ifname", "")))
+		switch s.Type {
+		case "device":
+			if t := s.Get("type", ""); t == "8021q" || t == "8021ad" {
+				addVLAN(snap, s.Get("vid", ""), where, dev)
+			}
+		case "bridge-vlan", "switch_vlan":
+			addVLAN(snap, s.Get("vlan", ""), where, "")
+			addVLAN(snap, s.Get("vid", ""), where, "")
+		case "interface":
+			for _, d := range strings.Fields(dev) {
+				if i := strings.LastIndexByte(d, '.'); i > 0 {
+					addVLAN(snap, d[i+1:], where, d)
+				}
+			}
+			for _, a := range s.Values("ipaddr") {
+				addNet(snap, a, s.Get("netmask", ""), where, dev)
+			}
+			addTable(snap, s.Get("ip4table", ""), where)
+		case "route":
+			addNet(snap, s.Get("target", ""), s.Get("netmask", ""), where, "")
+			addTable(snap, s.Get("table", ""), where)
+		case "rule":
+			addTable(snap, s.Get("lookup", ""), where)
+			if v := s.Get("mark", ""); v != "" {
+				value, mask, _ := strings.Cut(v, "/")
+				m, err1 := strconv.ParseUint(value, 0, 32)
+				k, err2 := strconv.ParseUint(mask, 0, 32)
+				if err2 != nil {
+					k = 0xffffffff
+				}
+				if err1 == nil {
+					snap.Marks = append(snap.Marks, Mark{uint32(m), uint32(k), where})
+				}
+			}
+		}
+	}
+	return readInstances(dir, snap)
+}
+
+func addVLAN(snap *Snapshot, v, where, dev string) {
+	if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 4095 {
+		snap.VLANs = append(snap.VLANs, VLAN{n, where, dev})
+	}
+}
+
+func addTable(snap *Snapshot, v, where string) {
+	if n, err := strconv.ParseUint(v, 0, 32); err == nil {
+		snap.Tables = append(snap.Tables, Table{uint32(n), where})
+	}
+}
+
+func addNet(snap *Snapshot, addr, mask, where, dev string) {
+	p, err := netip.ParsePrefix(addr)
+	if err != nil {
+		a, err := netip.ParseAddr(addr)
+		if err != nil || !a.Is4() {
+			return
+		}
+		bits := 32
+		if m := net.ParseIP(mask).To4(); m != nil {
+			bits, _ = net.IPMask(m).Size()
+		}
+		p = netip.PrefixFrom(a, bits)
+	}
+	if p.Addr().Is4() && p.Bits() > 0 {
+		snap.Nets = append(snap.Nets, Net{Prefix: p.Masked(), Where: where, Dev: dev})
+	}
+}
+
+var instanceFile = regexp.MustCompile(`^openclash(?:_([1-9][0-9]*))?$`)
+
+// instanceMark is luci-app-openclash's mark and route table of instances 1 to 9.
+func instanceMark(n int) uint32 { return uint32(0x162 + n - 1) }
+
+func readInstances(dir string, snap *Snapshot) error {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, f := range files {
+		m := instanceFile.FindStringSubmatch(f.Name())
+		if m == nil {
+			continue
+		}
+		n := 1
+		if m[1] != "" {
+			if n, err = strconv.Atoi(m[1]); err != nil {
+				continue
+			}
+		}
+		sections, err := uci.Load(filepath.Join(dir, f.Name()))
+		if err != nil {
+			return err
+		}
+		inst := Instance{Number: n}
+		where := fmt.Sprintf("OpenClash instance %d", n)
+		for _, s := range sections {
+			if s.Name != "config" {
+				continue
+			}
+			for _, key := range []string{"proxy_port", "tproxy_port", "mixed_port", "socks_port", "http_port", "dns_port", "cn_port"} {
+				if p, err := strconv.Atoi(s.Get(key, "")); err == nil {
+					snap.Ports = append(snap.Ports, Port{p, where})
+				}
+			}
+			def := ""
+			switch {
+			case n == 1:
+				def = "198.18.0.1/16"
+			case n <= 9:
+				def = fmt.Sprintf("198.19.%d.1/19", (n-2)*32)
+			}
+			if v := s.Get("fakeip_range", ""); v != "" && v != "0" {
+				def = v
+			}
+			if p, err := netip.ParsePrefix(def); err == nil {
+				inst.FakeIP = p.Masked()
+			}
+			for _, c := range s.Values("instance_src_cidr") {
+				before := len(snap.Nets)
+				addNet(snap, c, "", "the source list of "+where, "")
+				for i := before; i < len(snap.Nets); i++ {
+					snap.Nets[i].Instance = n
+				}
+			}
+		}
+		if n <= 9 {
+			snap.Marks = append(snap.Marks, Mark{instanceMark(n), 0xffffffff, where})
+			snap.Tables = append(snap.Tables, Table{instanceMark(n), where})
+		}
+		snap.Instances = append(snap.Instances, inst)
+	}
+	return nil
+}

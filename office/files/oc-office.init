@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# The office network's daemon and portal. Nothing runs while oc-office.office.enabled is 0.
+
+START=95
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	[ "$(uci -q get oc-office.office.enabled)" = "1" ] || return 0
+
+	procd_open_instance officed
+	procd_set_param command /usr/sbin/oc-officed
+	procd_set_param respawn 3600 5 5
+	# a step in progress gets this long to end; the journal continues it after a restart
+	procd_set_param term_timeout 20
+	procd_set_param stderr 1
+	procd_close_instance
+
+	procd_open_instance portal
+	procd_set_param command /usr/sbin/oc-portal
+	procd_set_param user ocportal
+	procd_set_param group ocportal
+	procd_set_param no_new_privs 1
+	procd_set_param respawn 3600 5 5
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	restart
+}
+
+service_triggers() {
+	procd_add_reload_trigger oc-office
+}

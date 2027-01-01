@@ -1,0 +1,201 @@
+package idtoken
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+var b64 = base64.RawURLEncoding.EncodeToString
+
+// issuer is a small OpenID provider with one RSA and one EC key.
+type issuer struct {
+	*httptest.Server
+	rsa  *rsa.PrivateKey
+	ec   *ecdsa.PrivateKey
+	down bool
+}
+
+func newIssuer(t *testing.T) *issuer {
+	t.Helper()
+	i := &issuer{}
+	var err error
+	if i.rsa, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
+		t.Fatal(err)
+	}
+	if i.ec, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		if i.down {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": i.URL, "jwks_uri": i.URL + "/keys",
+			"authorization_endpoint": i.URL + "/a", "token_endpoint": i.URL + "/t",
+			// an issuer that announces everything must not widen what is accepted
+			"id_token_signing_alg_values_supported": []string{"RS256", "ES256", "HS256", "RS512", "none"}})
+	})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
+		if i.down {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		pub, err := i.ec.PublicKey.ECDH()
+		if err != nil {
+			panic(err)
+		}
+		xy := pub.Bytes()[1:]
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{
+			map[string]any{"kty": "RSA", "kid": "r", "use": "sig", "n": b64(i.rsa.N.Bytes()), "e": b64(big.NewInt(int64(i.rsa.E)).Bytes())},
+			map[string]any{"kty": "EC", "kid": "e", "use": "sig", "crv": "P-256", "x": b64(xy[:32]), "y": b64(xy[32:])},
+		}})
+	})
+	i.Server = httptest.NewServer(mux)
+	t.Cleanup(i.Close)
+	return i
+}
+
+func (i *issuer) sign(t *testing.T, alg string, claims map[string]any) string {
+	t.Helper()
+	kid := "r"
+	if alg == "ES256" {
+		kid = "e"
+	}
+	h, _ := json.Marshal(map[string]any{"alg": alg, "kid": kid, "typ": "JWT"})
+	c, _ := json.Marshal(claims)
+	in := b64(h) + "." + b64(c)
+	sum := sha256.Sum256([]byte(in))
+	var sig []byte
+	var err error
+	switch alg {
+	case "RS256":
+		sig, err = rsa.SignPKCS1v15(rand.Reader, i.rsa, crypto.SHA256, sum[:])
+	case "RS512":
+		s := sha512.Sum512([]byte(in))
+		sig, err = rsa.SignPKCS1v15(rand.Reader, i.rsa, crypto.SHA512, s[:])
+	case "ES256":
+		r, s, e := ecdsa.Sign(rand.Reader, i.ec, sum[:])
+		if err = e; err == nil {
+			sig = append(r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32))...)
+		}
+	case "HS256": // the public key as the shared secret: the classic confusion
+		m := hmac.New(sha256.New, i.rsa.N.Bytes())
+		m.Write([]byte(in))
+		sig = m.Sum(nil)
+	case "none":
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in + "." + b64(sig)
+}
+
+func TestVerify(t *testing.T) {
+	now := time.Now()
+	iss := newIssuer(t)
+	other := newIssuer(t)
+	claims := func(edit func(map[string]any)) map[string]any {
+		c := map[string]any{"iss": iss.URL, "aud": "office", "sub": "s1", "nonce": "n1", "email": "alex@example.com",
+			"email_verified": true, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix()}
+		if edit != nil {
+			edit(c)
+		}
+		return c
+	}
+	set := func(k string, v any) func(map[string]any) { return func(c map[string]any) { c[k] = v } }
+	del := func(k string) func(map[string]any) { return func(c map[string]any) { delete(c, k) } }
+	good := iss.sign(t, "RS256", claims(nil))
+	parts := strings.Split(good, ".")
+	forged, _ := json.Marshal(claims(set("sub", "s2")))
+
+	for name, c := range map[string]struct {
+		token, nonce, reason string
+	}{
+		"good RS256":                            {good, "n1", ""},
+		"good ES256":                            {iss.sign(t, "ES256", claims(nil)), "n1", ""},
+		"unverified email passes as unverified": {iss.sign(t, "RS256", claims(set("email_verified", false))), "n1", ""},
+
+		"signed by another key":    {other.sign(t, "RS256", claims(nil)), "n1", "signature"},
+		"claims changed":           {parts[0] + "." + b64(forged) + "." + parts[2], "n1", "signature"},
+		"signature removed":        {parts[0] + "." + parts[1] + ".", "n1", ""},
+		"wrong issuer":             {iss.sign(t, "RS256", claims(set("iss", other.URL))), "n1", "issued by a different provider"},
+		"wrong audience":           {iss.sign(t, "RS256", claims(set("aud", "wiki"))), "n1", "audience"},
+		"two audiences, no azp":    {iss.sign(t, "RS256", claims(set("aud", []string{"office", "wiki"}))), "n1", "another client"},
+		"issued to another client": {iss.sign(t, "RS256", claims(set("azp", "wiki"))), "n1", "another client"},
+		"expired":                  {iss.sign(t, "RS256", claims(set("exp", now.Add(-time.Second).Unix()))), "n1", "expired"},
+		"no expiry":                {iss.sign(t, "RS256", claims(del("exp"))), "n1", "expired"},
+		"not valid yet":            {iss.sign(t, "RS256", claims(set("nbf", now.Add(time.Hour).Unix()))), "n1", "before the nbf"},
+		"wrong nonce":              {good, "n2", "nonce"},
+		"no nonce in the token":    {iss.sign(t, "RS256", claims(del("nonce"))), "n1", "nonce"},
+		"no nonce given":           {iss.sign(t, "RS256", claims(set("nonce", ""))), "", "nonce"},
+		"no subject":               {iss.sign(t, "RS256", claims(del("sub"))), "n1", "subject"},
+		"algorithm none":           {iss.sign(t, "none", claims(nil)), "n1", "alg"},
+		"algorithm HS256":          {iss.sign(t, "HS256", claims(nil)), "n1", "alg"},
+		"algorithm RS512":          {iss.sign(t, "RS512", claims(nil)), "n1", "alg"},
+		"email_verified as text":   {iss.sign(t, "RS256", claims(set("email_verified", "true"))), "n1", "claims"},
+		"not a token":              {"hello", "n1", "malformed"},
+		"empty":                    {"", "n1", "malformed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := New(iss.URL, "office", func() time.Time { return now })
+			got, err := v.Verify(context.Background(), c.token, c.nonce)
+			if strings.HasPrefix(name, "good") || strings.HasPrefix(name, "unverified") {
+				if err != nil || got.Subject != "s1" || got.Issuer != iss.URL || got.EmailVerified != strings.HasPrefix(name, "good") {
+					t.Fatalf("%+v %v", got, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalid) || got != (Claims{}) {
+				t.Fatalf("got %+v, %v; want a refusal", got, err)
+			}
+			if !strings.Contains(err.Error(), c.reason) {
+				t.Errorf("refused for another reason: %v; want %q", err, c.reason)
+			}
+		})
+	}
+
+	t.Run("a token works once", func(t *testing.T) {
+		v := New(iss.URL, "office", func() time.Time { return now })
+		if _, err := v.Verify(context.Background(), good, "n1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.Verify(context.Background(), good, "n1"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("used twice: %v", err)
+		}
+	})
+	t.Run("issuer down", func(t *testing.T) {
+		clock := now
+		v := New(iss.URL, "office", func() time.Time { return clock })
+		iss.down = true
+		defer func() { iss.down = false }()
+		if _, err := v.Verify(context.Background(), good, "n1"); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("configuration unreachable: %v", err)
+		}
+		iss.down = false
+		if _, err := v.Verify(context.Background(), good, "bad"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("does not recover: %v", err)
+		}
+	})
+	t.Run("not configured", func(t *testing.T) {
+		if _, err := New("", "", time.Now).Verify(context.Background(), good, "n1"); !errors.Is(err, ErrUnavailable) {
+			t.Error(err)
+		}
+	})
+}

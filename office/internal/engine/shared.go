@@ -1,0 +1,277 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/txehq/OpenClash/office/internal/rules"
+	"github.com/txehq/OpenClash/office/internal/store"
+)
+
+func ruleSet(company, personal []rules.Rule) rules.Set {
+	return rules.Set{Company: company, Personal: personal}
+}
+
+// perEngineer adds one step for each engineer that want accepts, in slot order.
+func perEngineer(s *store.State, op *store.Op, prefix string, want func(*store.Engineer) bool) {
+	var list []*store.Engineer
+	for _, eng := range s.Engineers {
+		if want(eng) {
+			list = append(list, eng)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Alloc.Slot < list[j].Alloc.Slot })
+	for _, eng := range list {
+		op.Steps = append(op.Steps, store.Step{Name: prefix + ":" + eng.ID, State: store.Pending})
+	}
+}
+
+func online(eng *store.Engineer) bool { return eng.State == store.Online }
+
+// ReloadAll reloads every online engineer, two at a time, and reports each result.
+func (e *Engine) ReloadAll(by string) (string, error) {
+	return e.BeginShared(reloadAll, by, func(s *store.State, op *store.Op) error {
+		perEngineer(s, op, "reload", online)
+		return nil
+	})
+}
+
+// SetCompanyRules applies new company rules to every online engineer. They become the
+// stored rules only when everyone has them; otherwise everyone gets the old ones back.
+func (e *Engine) SetCompanyRules(by string, rev int, in []rules.Rule) (string, error) {
+	forbidden, err := e.forbidden(false)
+	if err != nil {
+		return "", err
+	}
+	list, err := rules.Validate(in, rules.MaxCompany, 8, forbidden)
+	if err != nil {
+		return "", ruleError(err)
+	}
+	return e.BeginShared(companyRules, by, func(s *store.State, op *store.Op) error {
+		if rev != s.Company.Rev {
+			return stale()
+		}
+		op.Company = &store.CompanyRules{Rev: rev + 1, Rules: list}
+		perEngineer(s, op, "apply", online)
+		return nil
+	})
+}
+
+// SetOfficeAccess replaces the office allow-list.
+func (e *Engine) SetOfficeAccess(by string, in store.OfficeAccess) (string, error) {
+	list, err := e.checkAccess(in.Rules)
+	if err != nil {
+		return "", err
+	}
+	return e.BeginShared(officeAccess, by, func(s *store.State, op *store.Op) error {
+		if in.Rev != s.Access.Rev {
+			return stale()
+		}
+		op.Access = &store.OfficeAccess{Rev: in.Rev + 1, Rules: list}
+		op.Steps = []store.Step{{Name: "set_access", State: store.Pending}}
+		return nil
+	})
+}
+
+func stale() error {
+	return refuse(http.StatusConflict, "stale_rev", "someone else changed this; read it again")
+}
+
+// runShared runs the steps of a shared operation two at a time and goes on after a
+// failure. A "select" step comes first and alone.
+func (e *Engine) runShared(op *store.Op) {
+	var mu sync.Mutex
+	failed := false
+	one := func(i int) (ok bool) {
+		name := op.Steps[i].Name
+		if !e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State = store.Running }) {
+			return false
+		}
+		e.Hook("before step " + name)
+		msg, err := e.sharedStep(op, name)
+		e.Hook("after step " + name)
+		if e.ctx.Err() != nil {
+			return false // continued at the next start
+		}
+		state := store.Done
+		if err != nil {
+			state, msg = store.Failed, e.explain(err, "operation", op.Kind, "step", name)
+			mu.Lock()
+			failed = true
+			mu.Unlock()
+		}
+		return e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = state, msg }) && err == nil
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, atOnce)
+	for i, st := range op.Steps {
+		if st.State == store.Done {
+			continue
+		}
+		if st.State == store.Failed {
+			failed = true
+			continue
+		}
+		if st.Name == "select" {
+			if !one(i) {
+				break
+			}
+			continue
+		}
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() { defer wg.Done(); defer func() { <-slots }(); one(i) }()
+	}
+	wg.Wait()
+	if e.ctx.Err() != nil {
+		return
+	}
+	if op.Kind == companyRules && failed {
+		e.restoreCompany(op)
+		if e.ctx.Err() != nil {
+			return
+		}
+	}
+	e.finish(op.ID, func(s *store.State, o *store.Op) {
+		o.State = store.Done
+		if failed {
+			o.State = store.Failed
+			return
+		}
+		if o.Company != nil {
+			s.Company = *o.Company
+		}
+		if o.Access != nil {
+			s.Access = *o.Access
+		}
+	})
+}
+
+func (e *Engine) sharedStep(op *store.Op, name string) (string, error) {
+	ctx, cancel := context.WithTimeout(e.ctx, 5*stepTimeout)
+	defer cancel()
+	what, engineer, _ := strings.Cut(name, ":")
+	switch what {
+	case "set_access":
+		return "", e.Backends.Network.SetOfficeAccess(ctx, op.Access.Rules)
+	case "select":
+		control := e.Store.Get().Control
+		if control == nil {
+			return "", noControl()
+		}
+		return "", e.Backends.Follow.Select(ctx, *control, *op.Selection)
+	}
+	if what == "reload" {
+		select {
+		case e.heavy <- struct{}{}:
+			defer func() { <-e.heavy }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	held, unlock, err := e.locks.acquire(ctx, engineer)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	// the person may have been stopped or deleted since this was accepted
+	eng := e.Store.Get().Engineers[engineer]
+	if eng == nil || eng.State != store.Online {
+		return "skipped: no longer online", nil
+	}
+	skipped := func(err error) (string, error) {
+		if errors.Is(context.Cause(held), errTakenOver) {
+			return "skipped: stopped, suspended or deleted meanwhile", nil
+		}
+		return "", err
+	}
+	switch what {
+	case "apply":
+		personal, err := e.Store.LoadRules(engineer)
+		if err != nil {
+			return "", err
+		}
+		if err := e.Backends.Rules.Apply(held, eng.Alloc, ruleSet(op.Company.Rules, personal.Rules)); err != nil {
+			return skipped(err)
+		}
+		return "", nil
+	case "follow":
+		msg, err := e.follow(held, eng, true)
+		if err != nil {
+			return skipped(err)
+		}
+		return msg, nil
+	case "reload":
+		var notes []string
+		for _, step := range kinds["reload"].steps {
+			msg, err := e.step(held, step, engineer)
+			if err != nil {
+				if e.ctx.Err() != nil {
+					return "", err
+				}
+				e.closeAfter(kinds["reload"], engineer)
+				if errors.Is(context.Cause(held), errTakenOver) {
+					return skipped(err)
+				}
+				e.setFault(engineer, "reload failed at "+step)
+				return "", refuse(http.StatusInternalServerError, "failed", "%s: %s", step, e.explain(err, "step", step, "engineer", engineer))
+			}
+			if msg != "" {
+				notes = append(notes, msg)
+			}
+		}
+		e.setFault(engineer, "")
+		return strings.Join(notes, "; "), nil
+	}
+	return "", fmt.Errorf("unknown step %s", name)
+}
+
+// setFault records why an online engineer has no internet, or that all is well.
+func (e *Engine) setFault(engineer, fault string) {
+	err := e.Store.Update(func(s *store.State) error {
+		if p := s.Engineers[engineer]; p != nil && p.State == store.Online {
+			p.Fault = fault
+		}
+		return nil
+	})
+	if err != nil {
+		e.Logger.Error("the state could not be written", "error", e.scrub(err.Error()))
+	}
+}
+
+// restoreCompany gives everyone the company rules that are still the stored ones.
+func (e *Engine) restoreCompany(op *store.Op) {
+	for _, st := range op.Steps {
+		_, engineer, _ := strings.Cut(st.Name, ":")
+		held, unlock, err := e.locks.acquire(e.ctx, engineer)
+		if err != nil {
+			return
+		}
+		if eng := e.Store.Get().Engineers[engineer]; eng != nil && eng.State == store.Online {
+			if personal, err := e.Store.LoadRules(engineer); err == nil {
+				e.restore(held, eng, ruleSet(e.Store.Get().Company.Rules, personal.Rules))
+			}
+		}
+		unlock()
+	}
+}
+
+// restore applies the last working rules again. When even that fails nobody knows which
+// rules are in force, so the network is blocked and the engineer is unhealthy.
+func (e *Engine) restore(ctx context.Context, eng *store.Engineer, s rules.Set) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepTimeout)
+	defer cancel()
+	err := e.Backends.Rules.Apply(ctx, eng.Alloc, s)
+	if err == nil {
+		return true
+	}
+	e.Logger.Error("the last working rules could not be restored", "engineer", eng.ID, "error", e.scrub(err.Error()))
+	e.closeAfter(kind{serves: true}, eng.ID)
+	e.setFault(eng.ID, "the rules could not be restored")
+	return false
+}

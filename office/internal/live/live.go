@@ -1,0 +1,67 @@
+// Package live reads what the router uses now, so that the numbering can refuse a clash.
+// It only reads.
+package live
+
+import (
+	"context"
+	"net/netip"
+)
+
+// Where says, in words an administrator understands, what uses a value. Dev is the network
+// interface, when there is one.
+type VLAN struct {
+	ID         int
+	Where, Dev string
+}
+type Net struct {
+	Prefix     netip.Prefix
+	Where, Dev string
+	Instance   int // the OpenClash instance whose source list holds it, or 0
+}
+type Port struct {
+	Number int
+	Where  string
+}
+
+// Mark is a firewall mark in use. A packet mark m hits it when m&Mask == Value.
+type Mark struct {
+	Value, Mask uint32
+	Where       string
+}
+type Table struct {
+	ID    uint32
+	Where string
+}
+
+// Instance is a configured OpenClash instance, running or not.
+type Instance struct {
+	Number int
+	FakeIP netip.Prefix // zero when it has none
+}
+
+type Snapshot struct {
+	VLANs     []VLAN
+	Nets      []Net
+	Ports     []Port
+	Marks     []Mark
+	Tables    []Table
+	Instances []Instance
+}
+
+// Reader is the router's live state. Snapshot must return an error rather than a partial
+// answer: the caller refuses to continue when it cannot check.
+type Reader interface {
+	Snapshot(ctx context.Context) (Snapshot, error)
+	// RouterAddrs are the IPv4 addresses of the router itself.
+	RouterAddrs() ([]netip.Addr, error)
+}
+
+// Static is a Reader with a fixed answer, for tests and the fake daemon.
+type Static struct {
+	Snap  Snapshot
+	Addrs []netip.Addr
+	Err   error
+}
+
+func (s *Static) Snapshot(context.Context) (Snapshot, error) { return s.Snap, s.Err }
+func (s *Static) RouterAddrs() ([]netip.Addr, error)         { return s.Addrs, s.Err }
