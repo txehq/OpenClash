@@ -162,9 +162,15 @@ jobs:
           fi
 
           # 更新 GeoSite.dat
-          RULES_RELEASE=$(curl -s https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest | jq -r '.tag_name')
-          [ -n "$RULES_RELEASE" ] && [ "$RULES_RELEASE" != "null" ] || { echo "::error::no v2ray-rules-dat release tag"; exit 1; }
-          curl -sSLf "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${RULES_RELEASE}/geosite.dat" -o tmp/GeoSite.dat
+          # txe: the latest release's file without the API, whose limit without a token (60 calls an
+          # hour) is shared by everyone on the runner's address (TXE-13750). The status is checked
+          # too: curl exits 0 when Retry-After is longer than --retry-max-time.
+          if ! STATUS=$(curl -sSLf --retry 4 --retry-all-errors --retry-max-time 120 -w '%{http_code}' \
+              https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat -o tmp/GeoSite.dat) || [ "$STATUS" != 200 ]; then
+            echo "::error::GeoSite.dat: download failed, HTTP status $STATUS"
+            exit 1
+          fi
+          echo "GeoSite.dat: HTTP $STATUS, $(wc -c < tmp/GeoSite.dat) bytes, sha256 $(sha256sum tmp/GeoSite.dat | cut -d' ' -f1)"
           mkdir -p $(dirname "$GEOSITE_PATH")
           cp tmp/GeoSite.dat "$GEOSITE_PATH"
 
