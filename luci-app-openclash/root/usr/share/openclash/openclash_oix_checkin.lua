@@ -8,6 +8,15 @@ local uci = require("luci.model.uci").cursor()
 local fs = require "luci.openclash"
 local json = require "luci.jsonc"
 
+-- texts from a reply go into the log as they are, not through a shell (TXE-13766)
+local function oix_log(text)
+	local file = io.open(OCI.tmp() .. ".log", "a")
+	if file then
+		file:write(os.date("%Y-%m-%d %H:%M:%S") .. " [Info] " .. text .. "\n")
+		file:close()
+	end
+end
+
 local function oix_checkin()
 	local info, path, checkin
 	local token = fs.uci_get_config("config", "oix_token")
@@ -35,12 +44,12 @@ local function oix_checkin()
 			info = json.parse(info)
 		end
 		if info and info.ret == 200 then
-			luci.sys.exec(string.format(('echo "%s [Info] oixCloud Checkin Successful, Result:【%s】" >> ' .. OCI.tmp() .. '.log'), os.date("%Y-%m-%d %H:%M:%S"), info.data.checkin))
+			oix_log(string.format("oixCloud Checkin Successful, Result:【%s】", tostring(info.data.checkin)))
 		else
 			if info and info.msg then
-				luci.sys.exec(string.format(('echo "%s [Info] oixCloud Checkin Failed, Result:【%s】" >> ' .. OCI.tmp() .. '.log'), os.date("%Y-%m-%d %H:%M:%S"), info.msg))
+				oix_log(string.format("oixCloud Checkin Failed, Result:【%s】", tostring(info.msg)))
 			else
-				luci.sys.exec(string.format(('echo "%s [Info] oixCloud Checkin Failed! Please Check And Try Again..." >> ' .. OCI.tmp() .. '.log'), os.date("%Y-%m-%d %H:%M:%S")))
+				oix_log("oixCloud Checkin Failed! Please Check And Try Again...")
 			end
 		end
 	end

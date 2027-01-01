@@ -3915,6 +3915,10 @@ get_config()
    else
       fakeip_range=$(uci_get_config "fakeip_range")
    fi
+   # the range may come from the profile: only an address range goes on to the other scripts (TXE-13766)
+   case "$fakeip_range" in
+      *[!0-9./]*) LOG_WARN "The Fake-IP Range Is Not an IPv4 Cidr, Use The Default Range"; fakeip_range="";;
+   esac
    [ -z "$fakeip_range" ] && fakeip_range="198.18.0.1/16"
 
    if [ "$(uci_get_config "fakeip_range6")"  == "0" ]; then
@@ -3922,6 +3926,9 @@ get_config()
    else
       fakeip_range6=$(uci_get_config "fakeip_range6")
    fi
+   case "$fakeip_range6" in
+      *[!0-9A-Fa-f:./]*) LOG_WARN "The Fake-IP Range Is Not an IPv6 Cidr, Use The Default Range"; fakeip_range6="";;
+   esac
    if [ -z "$fakeip_range6" ]; then
       fakeip_range6="2001:2::1/64"
       fake_ip_range6_enable=0

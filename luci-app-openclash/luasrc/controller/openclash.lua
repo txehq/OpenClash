@@ -706,10 +706,10 @@ function fetch_sub_info(sub_url, sub_ua, sub_headers, raw_info)
 			end
 		end
 
-		info = SYS.exec(string.format("curl -sLI -X GET -m 5 --retry 2 -w 'http_code=%%{http_code}' -H 'User-Agent: %s'%s '%s'", sub_ua, header_args, sub_url))
+		info = SYS.exec(string.format("curl -sLI -X GET -m 5 --retry 2 -w 'http_code=%%{http_code}' -H %s%s --url %s", UTIL.shellquote("User-Agent: " .. sub_ua), header_args, UTIL.shellquote(sub_url)))
 		local http_match = string.match(info, "http_code=(%d+)")
 		if not info or not http_match or tonumber(http_match) ~= 200 then
-			info = SYS.exec(string.format("curl -sLI -X GET -m 5 --retry 2 -w 'http_code=%%{http_code}' -H 'User-Agent: Quantumultx'%s '%s'", header_args, sub_url))
+			info = SYS.exec(string.format("curl -sLI -X GET -m 5 --retry 2 -w 'http_code=%%{http_code}' -H 'User-Agent: Quantumultx'%s --url %s", header_args, UTIL.shellquote(sub_url)))
 		end
 	end
 
@@ -994,11 +994,11 @@ function sub_info_get()
 					local fdi, fdo = nixio.pipe()
 					if not fdi or not fdo then return nil end
 					local cmd = string.format(
-						'OUT=$(curl -sLI -X GET -m 5 --retry 2 -w "http_code=%%{http_code}" -H "User-Agent: %s"%s "%s" 2>/dev/null); '
+						'OUT=$(curl -sLI -X GET -m 5 --retry 2 -w "http_code=%%{http_code}" -H %s%s --url %s 2>/dev/null); '
 						.. 'CODE=$(echo "$OUT" | grep -o "http_code=[0-9]*" | head -1 | cut -d= -f2); '
 						.. 'if [ -n "$OUT" ] && [ "$CODE" = "200" ]; then echo "$OUT"; '
-						.. 'else curl -sLI -X GET -m 5 --retry 2 -w "http_code=%%{http_code}" -H "User-Agent: Quantumultx"%s "%s" 2>/dev/null; fi',
-						sub_ua, header_args, url, header_args, url
+						.. 'else curl -sLI -X GET -m 5 --retry 2 -w "http_code=%%{http_code}" -H "User-Agent: Quantumultx"%s --url %s 2>/dev/null; fi',
+						UTIL.shellquote("User-Agent: " .. sub_ua), header_args, UTIL.shellquote(url), header_args, UTIL.shellquote(url)
 					)
 					local child = nixio.fork()
 					if child > 0 then
@@ -2904,8 +2904,8 @@ function action_myip_check()
 
 	if result.ipify and result.ipify.ip and result.ipify.ip ~= "" then
 		local geo_cmd = string.format(
-			'curl -sL -m 10 --retry 2 -A "%s" "https://api.ip.sb/geoip/%s" 2>/dev/null',
-			fs.user_agent, result.ipify.ip
+			'curl -sL -m 10 --retry 2 -A "%s" %s 2>/dev/null',
+			fs.user_agent, UTIL.shellquote("https://api.ip.sb/geoip/" .. result.ipify.ip)
 		)
 		local geo_data = SYS.exec(geo_cmd)
 
@@ -6893,7 +6893,7 @@ local function fetch_oix_sub(token)
 			end
 			if sub_info[v] then
 				write_padded('{"stage":"downloading_config","text":"' .. luci.i18n.translate("Downloading config...") .. '"}')
-				SYS.exec(string.format(('curl -sL -m 10 --retry 2 --user-agent "clash" "%s" -o "' .. OCI.etc() .. '/config/oixCloud - smart.yaml" >/dev/null 2>&1'), sub_info[v]))
+				SYS.exec(string.format(('curl -sL -m 10 --retry 2 --user-agent "clash" --url %s -o "' .. OCI.etc() .. '/config/oixCloud - smart.yaml" >/dev/null 2>&1'), UTIL.shellquote(sub_info[v])))
 				local core = coremetacv()
 				if core ~= "0" and not string.match(core, "oix") then
 					write_padded('{"stage":"downloading_core","text":"' .. luci.i18n.translate("Downloading core...") .. '"}')
@@ -7065,6 +7065,15 @@ function oix_info()
 	HTTP.write_json({result = result})
 end
 
+-- texts from a reply go into the log as they are, not through a shell (TXE-13766)
+local function oix_log(text)
+	local file = io.open(OCI.tmp() .. ".log", "a")
+	if file then
+		file:write(os.date("%Y-%m-%d %H:%M:%S") .. " [Info] " .. text .. "\n")
+		file:close()
+	end
+end
+
 function oix_checkin()
 	local info, result
 	local path = "/tmp/oix_checkin"
@@ -7078,13 +7087,13 @@ function oix_checkin()
 		if info and info.ret == 200 then
 			fs.unlink("/tmp/oix_info")
 			fs.writefile(path, info)
-			SYS.exec(string.format(("echo -e %s [Info] oixCloud Checkin Successful, Result:【%s】 >> " .. OCI.tmp() .. ".log"), os.date("%Y-%m-%d %H:%M:%S"), info.data.checkin))
+			oix_log(string.format("oixCloud Checkin Successful, Result:【%s】", tostring(info.data.checkin)))
 			result = info
 		else
 			if info and info.msg then
-				SYS.exec(string.format(("echo -e %s [Info] oixCloud Checkin Failed, Result:【%s】 >> " .. OCI.tmp() .. ".log"), os.date("%Y-%m-%d %H:%M:%S"), info.msg))
+				oix_log(string.format("oixCloud Checkin Failed, Result:【%s】", tostring(info.msg)))
 			else
-				SYS.exec(string.format(("echo -e %s [Info] oixCloud Checkin Failed! Please Check And Try Again... >> " .. OCI.tmp() .. ".log"),os.date("%Y-%m-%d %H:%M:%S")))
+				oix_log("oixCloud Checkin Failed! Please Check And Try Again...")
 			end
 			result = info
 		end

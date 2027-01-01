@@ -89,6 +89,9 @@ part_release() {
    if grep -q '^rc=0$' <<< "$out" && grep -q '^DONE fails=0$' <<< "$out" && [ "$(count '^PASS' "$out")" -ge 14 ]; then
       result PASS updater-source "$(count '^PASS' "$out") PASS, 0 FAIL"
    else result FAIL updater-source "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL, $(grep '^DONE' <<< "$out")"; fi
+   step server-names sn 120 "sh -c 'sh /root/rel-tests/release/server-names.sh; echo rc=\$?'"; out=$OUT
+   if grep -q '^rc=0$' <<< "$out" && [ "$(count '^PASS' "$out")" = 4 ]; then result PASS server-names "4 PASS, 0 FAIL"
+   else result FAIL server-names "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL"; fi
 
    echo "== bundled dashboards, served by the core at :9090/ui/<name>/ as LuCI opens them"
    vm "ls -d /usr/share/openclash/ui/*/; uci -q get openclash.config.default_dashboard; grep -E '^external-ui' /etc/openclash/a.yaml"

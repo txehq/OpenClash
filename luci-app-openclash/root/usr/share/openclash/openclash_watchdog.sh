@@ -25,9 +25,10 @@ PROXY_ROUTE_TABLE="$OC_ROUTE_TABLE"
 skip_proxies_address()
 {
 ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
-REG4 = /^((\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.){3}(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])$/
-REG6 = /^(?:(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}:[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){5}:([0-9A-Fa-f]{1,4}:)?[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){4}:([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){3}:([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){2}:([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(([0-9A-Fa-f]{1,4}:){0,5}:((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(::([0-9A-Fa-f]{1,4}:){0,5}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|([0-9A-Fa-f]{1,4}::([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})|(::([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){1,7}:))|\[(?:(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}:[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){5}:([0-9A-Fa-f]{1,4}:)?[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){4}:([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){3}:([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){2}:([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(([0-9A-Fa-f]{1,4}:){0,5}:((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(::([0-9A-Fa-f]{1,4}:){0,5}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|([0-9A-Fa-f]{1,4}::([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})|(::([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){1,7}:))\]$/i
-REG_DOMAIN = /([0-9a-zA-Z-]{1,}\.)+([a-zA-Z]{2,})/
+# Every text is checked as a whole (\A to \z), and every program below gets separate arguments, no shell (TXE-13766)
+REG4 = /\A((\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\.){3}(\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])\z/
+REG6 = /\A(?:(?:(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}:[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){5}:([0-9A-Fa-f]{1,4}:)?[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){4}:([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){3}:([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){2}:([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(([0-9A-Fa-f]{1,4}:){0,5}:((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(::([0-9A-Fa-f]{1,4}:){0,5}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|([0-9A-Fa-f]{1,4}::([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})|(::([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){1,7}:))|\[(?:(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}:[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){5}:([0-9A-Fa-f]{1,4}:)?[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){4}:([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){3}:([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){2}:([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){6}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(([0-9A-Fa-f]{1,4}:){0,5}:((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|(::([0-9A-Fa-f]{1,4}:){0,5}((\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b)\.){3}(\b((25[0-5])|(1\d{2})|(2[0-4]\d)|(\d{1,2}))\b))|([0-9A-Fa-f]{1,4}::([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})|(::([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){1,7}:))\])\z/i
+REG_DOMAIN = /\A(?:(?:[0-9a-zA-Z_-]|[^[:ascii:][:space:][:cntrl:]])+\.)+(?=[^.]*[[:alpha:]])(?:[0-9a-zA-Z_-]|[^[:ascii:][:space:][:cntrl:]])+\.?\z/
 
 def write_ips_set(ips)
    return if ips.nil? or ips.empty?
@@ -37,19 +38,19 @@ def write_ips_set(ips)
       next if ip.nil? or ip.empty?
       if ip.match(REG4) then
          if firewall_v == 'nft' then
-            set_commands << 'nft add element inet fw4 ${OC_NFT_PFX}localnetwork { \"' + ip + '\" } 2>/dev/null'
+            set_commands << ['nft', 'add', 'element', 'inet', 'fw4', '${OC_NFT_PFX}localnetwork', '{ ' + ip + ' }']
          else
-            set_commands << 'ipset add localnetwork \"' + ip + '\" 2>/dev/null'
+            set_commands << ['ipset', 'add', 'localnetwork', ip]
          end
       elsif ip.match(REG6) then
          if firewall_v == 'nft' then
-            set_commands << 'nft add element inet fw4 ${OC_NFT_PFX}localnetwork6 { \"' + ip + '\" } 2>/dev/null'
+            set_commands << ['nft', 'add', 'element', 'inet', 'fw4', '${OC_NFT_PFX}localnetwork6', '{ ' + ip + ' }']
          else
-            set_commands << 'ipset add localnetwork6 \"' + ip + '\" 2>/dev/null'
+            set_commands << ['ipset', 'add', 'localnetwork6', ip]
          end
       end
    end
-   system(set_commands.join('; ')) if not set_commands.empty?
+   set_commands.each { |command| system(*command, err: File::NULL) }
 end
 
 begin
@@ -112,8 +113,7 @@ begin
                         next
                      end
                      begin
-                        syscall = \"lua /usr/share/openclash/openclash_sub_parser.lua \\\"#{path}\\\"\"
-                        sub_servers = IO.popen(syscall).read.split(/\n+/)
+                        sub_servers = IO.popen(['lua', '/usr/share/openclash/openclash_sub_parser.lua', path]).read.split(/\n+/)
                         servers_to_process.concat(sub_servers) if sub_servers
                      rescue Exception => e
                         YAML.LOG_WARN('Failed to parse config file with Lua helper【' + path + ': ' + e.message+'】')
@@ -136,10 +136,12 @@ begin
    domains_to_resolve = Array.new
    ips = Array.new
 
-   servers_to_process.each do |server|
-      if server.to_s.match(REG4) or server.to_s.match(REG6)
+   servers_to_process.each do |value|
+      server = value.to_s
+      next if not server.valid_encoding?
+      if server.match(REG4) or server.match(REG6)
          ips.push(server)
-      elsif server.to_s.match(REG_DOMAIN)
+      elsif server.match(REG_DOMAIN)
          domains_to_resolve.push(server)
       end
    end
@@ -163,8 +165,15 @@ begin
          Thread.new do
             while task = (queue.pop(true) rescue nil)
                domain, qtype = task
-               syscall = 'curl -s -m 3 -H \"Authorization: Bearer ' + pw + '\" \"http://' + host + ':' + port + '/dns/query?name=' + domain + '&type=' + qtype + '\" | jsonfilter -e \"@.Answer[*].data\" 2>/dev/null'
-               result = IO.popen(syscall).read.split(/\n+/)
+               name = domain.b.gsub(/[^0-9a-zA-Z._-]/) { |byte| format('%%%02X', byte.ord) }
+               syscall = ['curl', '-s', '-m', '3', '-H', '@-', 'http://' + host + ':' + port + '/dns/query?name=' + name + '&type=' + qtype]
+               # the secret goes in on stdin: every process can read a command line (TXE-13759)
+               answer = IO.popen(syscall, 'r+') do |io|
+                  io.puts('Authorization: Bearer ' + pw)
+                  io.close_write
+                  io.read
+               end
+               result = IO.popen(['jsonfilter', '-s', answer, '-e', '@.Answer[*].data'], err: File::NULL, &:read).split(/\n+/)
                if result
                   ips_mutex.synchronize do
                      result.each do |ip|
