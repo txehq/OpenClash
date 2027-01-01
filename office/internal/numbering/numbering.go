@@ -237,6 +237,11 @@ func checkOwn(a Alloc, snap live.Snapshot) []config.Problem {
 			out = append(out, clash(a.Slot, "fakeip_pool", "fake-IP pool %s of instance %d overlaps %s of OpenClash instance %d", a.FakeIP, a.Instance, in.FakeIP, in.Number))
 		}
 	}
+	for _, n := range snap.Nets {
+		if n.Prefix.Overlaps(a.FakeIP) && n.Instance != a.Instance {
+			out = append(out, clash(a.Slot, "fakeip_pool", "fake-IP pool %s of instance %d overlaps %s, used by %s", a.FakeIP, a.Instance, n.Prefix, n.Where))
+		}
+	}
 	if a.Slot == 0 {
 		return out
 	}

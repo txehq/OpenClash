@@ -935,8 +935,8 @@ func TestFailedBlockStillCutsOff(t *testing.T) {
 			if w.Instances[a.Instance].Running {
 				t.Errorf("%s: the block failed and the core still runs", kind)
 			}
-			if w.WiFi[id].Enabled != (kind == "stop") {
-				t.Errorf("%s: Wi-Fi enabled = %v", kind, w.WiFi[id].Enabled)
+			if u := w.WiFi[id]; (u != nil && u.Enabled) != (kind == "stop") {
+				t.Errorf("%s: Wi-Fi %+v", kind, u)
 			}
 		})
 		if !r.openNet(id) {
@@ -1606,4 +1606,104 @@ func TestStopWithABrokenDisk(t *testing.T) {
 	}
 	r.want(op, store.Done)
 	r.consistent()
+}
+
+// A block that hangs uses up its own time only.
+func TestHangingBlockDoesNotStopTheRest(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	r.e.RetryEvery, r.e.StepTimeout = 20*time.Millisecond, 60*time.Millisecond
+	id := r.create("Alex", false)
+	var works atomic.Bool
+	r.router.Before = func(ctx context.Context, call string, _ int) error {
+		if call == "Network.Block" && !works.Load() {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	r.want(r.do(id, "suspend"), store.Blocked)
+	r.router.Edit(func(w *fake.World) {
+		if w.Instances[r.st.Get().Engineers[id].Alloc.Instance].Running || w.WiFi[id].Enabled {
+			t.Error("the core still runs, or the Wi-Fi password still works")
+		}
+	})
+	works.Store(true)
+	eventually(t, "blocked", func() bool { return !r.openNet(id) })
+}
+
+// A reload that fails and cannot be closed either: closing is repeated for someone online too.
+func TestFailedCleanupIsRepeated(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	id := r.create("Alex", false)
+	r.fail("Network.Block", "nft does not answer")
+	r.want(r.do(id, "reload"), store.Failed)
+	if !r.openNet(id) {
+		t.Fatal("the test needs a network that is still open")
+	}
+	r.fail("Network.Block", "")
+	eventually(t, "closed", func() bool { return !r.openNet(id) })
+	op, err := r.e.Retry(id, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	time.Sleep(80 * time.Millisecond) // nothing old closes it again
+	r.consistent()
+}
+
+// A suspend was accepted, then the daemon died, and now the disk is full.
+func TestStartWithABrokenDiskStillBlocks(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id, other := r.create("Alex", false), r.create("Blake", false)
+	r.close()
+	r = open(t, dir, false)
+	r.e.RetryEvery = 20 * time.Millisecond
+	err := r.st.Update(func(s *store.State) error {
+		s.Engineers[id].State, s.Engineers[id].LastOp = store.Suspended, "op_x"
+		op := &store.Op{ID: "op_x", Kind: "suspend", Engineer: id, State: store.Running, Attempt: 1, Created: time.Now()}
+		for _, n := range []string{"block", "end_sessions", "disable_wifi", "stop_instance"} {
+			op.Steps = append(op.Steps, store.Step{Name: n, State: store.Pending})
+		}
+		s.Ops["op_x"] = op
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repair := breakDisk(t, dir)
+	if err := r.e.Start(); err != nil {
+		t.Errorf("the daemon gives up: %v", err)
+	}
+	if r.openNet(id) || !r.openNet(other) {
+		t.Errorf("open: %v, the other %v", r.openNet(id), r.openNet(other))
+	}
+	repair()
+	r.want("op_x", store.Done)
+	r.idle()
+	r.consistent()
+}
+
+// An administrator's reload succeeds while a failed reconciliation waits for its next try.
+func TestReconcileGivesWayToAReload(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.close()
+	r = openBoot(t, dir, false, "boot-2")
+	r.e.RetryEvery = 150 * time.Millisecond
+	r.fail("Profiles.ExitIP", "no answer")
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a fault", func() bool { return r.st.Get().Engineers[id].Fault != "" })
+	r.fail("Profiles.ExitIP", "")
+	r.idle()
+	r.want(r.do(id, "reload"), store.Done)
+	before := len(r.calls())
+	time.Sleep(400 * time.Millisecond)
+	if late := r.calls()[before:]; len(late) != 0 {
+		t.Errorf("after the reload: %v", late)
+	}
 }

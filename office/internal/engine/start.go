@@ -22,15 +22,50 @@ func (e *Engine) Start() error {
 	if len(e.Backends.Missing()) > 0 {
 		return nil // nothing can be looked at or continued; the journal waits
 	}
-	inMiddle := midOperation(e.Store.Get())
-	err := e.Store.Update(func(s *store.State) error {
-		for _, op := range s.Ops {
+	before := e.Store.Get()
+	// first of all, and without writing: the disk may be full
+	kept := e.takeOver(midOperation(before))
+	for id := range kept {
+		e.recheck(id)
+	}
+	var cutShort []string
+	for id, op := range before.Ops {
+		if op.State == store.Running {
+			cutShort = append(cutShort, id)
+		}
+	}
+	err := e.prepare(cutShort)
+	if err == nil {
+		e.carryOn(cutShort, kept)
+		return nil
+	}
+	e.Logger.Error("the journal cannot be written; operations that were cut off wait for it", "error", e.scrub(err.Error()))
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		for e.prepare(cutShort) != nil {
+			select {
+			case <-time.After(e.RetryEvery):
+			case <-e.ctx.Done():
+				return
+			}
+		}
+		e.carryOn(cutShort, kept)
+	}()
+	return nil
+}
+
+// prepare marks the steps that have to run again.
+func (e *Engine) prepare(cutShort []string) error {
+	return e.Store.Update(func(s *store.State) error {
+		for _, id := range cutShort {
+			op := s.Ops[id]
 			switch {
-			case op.State != store.Running:
+			case op == nil || op.State != store.Running:
 			case !isShared(op.Kind):
 				again(op)
 			case op.Kind == officeAccess:
-				// the list is set to the stored one below, so a step that was done is not any more
+				// takeOver has set the stored list, so a step that was done is not any more
 				for i := range op.Steps {
 					op.Steps[i] = store.Step{Name: op.Steps[i].Name, State: store.Pending}
 				}
@@ -38,20 +73,18 @@ func (e *Engine) Start() error {
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	kept := e.takeOver(inMiddle)
+}
+
+// carryOn continues the operations that were cut off, then brings every engineer to their
+// recorded state.
+func (e *Engine) carryOn(cutShort []string, kept map[string]bool) {
 	var left sync.WaitGroup
-	for id, op := range e.Store.Get().Ops {
-		if op.State == store.Running {
+	for _, id := range cutShort {
+		if op := e.Store.Get().Ops[id]; op != nil && op.State == store.Running {
 			left.Add(1)
 			e.wg.Add(1)
 			go func() { defer e.wg.Done(); defer left.Done(); e.run(id) }()
 		}
-	}
-	for id := range kept {
-		e.recheck(id)
 	}
 	e.wg.Add(1)
 	go func() {
@@ -60,26 +93,30 @@ func (e *Engine) Start() error {
 		if e.ctx.Err() != nil {
 			return
 		}
-		for id, eng := range e.Store.Get().Engineers {
-			switch eng.State {
+		for id := range e.Store.Get().Engineers {
+			opened := e.opened.of(id)
+			p := eng(e, id)
+			if p == nil {
+				continue
+			}
+			switch p.State {
 			case store.Online:
-				if kept[id] || e.mismatch(eng) == "" { // or a continued operation opened it
+				if kept[id] || e.mismatch(p) == "" { // or a continued operation opened it
 					continue
 				}
-				if _, err := e.Begin(id, "reconcile", "system", nil); err != nil {
+				if err := e.reconcile(id, opened, false); err != nil {
 					e.Logger.Warn("not reconciled yet", "engineer", id, "reason", e.scrub(err.Error()))
-					e.reconcileLater(id, true)
+					e.reconcileLater(id, false)
 				}
 			case store.Stopped, store.Suspended:
 				if _, err := e.Begin(id, "keep_blocked", "system", nil); err != nil {
-					e.blockLater(id, e.RetryEvery)
+					e.closeLater(id, e.RetryEvery)
 				}
 			case store.Deleting: // its deletion failed and waits for a retry
-				e.blockLater(id, 0)
+				e.closeLater(id, 0)
 			}
 		}
 	}()
-	return nil
 }
 
 // midOperation names the engineers something was being done to when the last process ended.
@@ -139,11 +176,10 @@ func (e *Engine) takeOver(inMiddle map[string]bool) map[string]bool {
 				e.closeAfter(kind{serves: true}, id)
 				return
 			}
-			ctx, cancel := context.WithTimeout(e.ctx, inspectTimeout)
-			defer cancel()
-			if err := e.Backends.Network.Block(ctx, p.Alloc); err != nil {
+			err := e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+			if err != nil {
 				e.Logger.Error("the network could not be blocked", "engineer", id, "error", e.scrub(err.Error()))
-				e.blockLater(id, e.RetryEvery)
+				e.closeLater(id, e.RetryEvery)
 			}
 		}()
 	}

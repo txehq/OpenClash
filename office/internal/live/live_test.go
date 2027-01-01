@@ -90,6 +90,8 @@ func TestFakeIPRangeOfTheProfile(t *testing.T) {
 		"dns:\n  fake-ip-range: *pool\n":                                              "",
 		"a:\n  fake-ip-range: 198.19.8.1/21\ndns:\n  fake-ip-range: 198.19.16.1/21\n": "",
 		"missing": "",
+		"dns:\n  \"fake\\u002dip-range\": 198.19.8.1/21\n":                           "",
+		"proxies:\n  \"\\U0001F1E6 a\": 1\n":                                         "198.18.0.0/16",
 		`dns: {"x": "#", "fake-ip-range": "198.19.8.1/21"}`:                          "",
 		`dns: {"fake-ip-range": "198.19.8.1/21", "fake-ip-range": "198.19.16.1/21"}`: "",
 		"dns:\n  ? fake-ip-range\n  : 198.19.8.1/21\n":                               "",
@@ -127,6 +129,44 @@ func TestParseMarks(t *testing.T) {
 	}
 	if !reflect.DeepEqual(s.Marks, want) {
 		t.Errorf("%+v", s.Marks)
+	}
+}
+
+func TestParseMarkSets(t *testing.T) {
+	var s Snapshot
+	parseMarks(&s, `
+	set marks {
+		type mark
+		elements = { 0x00005001, 0x00005010-0x00005013 }
+	}
+	set ports {
+		type inet_service
+		elements = { 0x00000999 }
+	}
+	chain c {
+		meta mark { 0x00004001, 0x00004010-0x00004011,
+			     0x00004020 } accept
+		ct mark 0x00006000-0x00006fff drop
+		meta mark vmap { 0x00004100 : jump x, 0x00004200 : accept }
+		meta mark & 0x0000ff00 == { 0x00007000 } accept
+		ip saddr . meta mark { 192.0.2.1 . 0x00008001 } accept
+		meta mark @marks return
+		tcp dport @ports accept
+	}`)
+	hit := func(m uint32) bool {
+		for _, k := range s.Marks {
+			if m&k.Mask == k.Value {
+				return true
+			}
+		}
+		return false
+	}
+	for m, want := range map[uint32]bool{0x4001: true, 0x4002: false, 0x4010: true, 0x4011: true, 0x4012: false, 0x4020: true,
+		0x6000: true, 0x6abc: true, 0x6fff: true, 0x7000: true, 0x5fff: false, 0x4100: true, 0x4200: true, 0x70ab: true, 0x8001: true,
+		0x5001: true, 0x5012: true, 0x5014: false, 0x999: false} {
+		if hit(m) != want {
+			t.Errorf("mark %#x: in use = %v, want %v", m, !want, want)
+		}
 	}
 }
 

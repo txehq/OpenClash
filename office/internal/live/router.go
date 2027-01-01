@@ -78,6 +78,11 @@ func (r *Router) Snapshot(ctx context.Context) (Snapshot, error) {
 		if err != nil {
 			return snap, fmt.Errorf("read the firewall rules: %w", err)
 		}
+		if nftNamedMark.Match(out) {
+			if out, err = exec.CommandContext(ctx, r.NFT, "list", "ruleset").Output(); err != nil {
+				return snap, fmt.Errorf("read the firewall sets: %w", err)
+			}
+		}
 		parseMarks(&snap, string(out))
 	}
 	return snap, nil
@@ -240,20 +245,61 @@ func readPorts(snap *Snapshot, path, proto string) error {
 	return sc.Err()
 }
 
-var nftMark = regexp.MustCompile(`\b(?:meta|ct) mark (?:(?:&|and) (0x[0-9a-f]+) )?(?:set |== |!= )?(0x[0-9a-f]+)`)
+// The terse listing leaves out what named sets and maps hold; when a rule compares a mark with
+// one of them, parseMarks needs the full listing.
+var (
+	nftMark = regexp.MustCompile(`\b(?:meta|ct) mark (?:(?:&|and) (0x[0-9a-f]+) )?(?:set |== |!= )?(0x[0-9a-f]+)(?:-(0x[0-9a-f]+))?`)
+	// "meta mark [& mask] ... { values }" and "... @name", within one rule
+	nftMarkSet   = regexp.MustCompile(`\b(?:meta|ct) mark (?:(?:&|and) (0x[0-9a-f]+) )?[^\n{@]*(?:\{([^}]*)\}|@(\w+))`)
+	nftHex       = regexp.MustCompile(`\b(0x[0-9a-f]+)(?:-(0x[0-9a-f]+))?`)
+	nftNamed     = regexp.MustCompile(`(?m)^\s*(?:set|map) (\w+) \{\n((?:[^}]|\}[^\n])*?elements = \{[^}]*\})`)
+	nftNamedMark = regexp.MustCompile(`\b(?:meta|ct) mark [^\n{@]*@\w+`)
+)
+
+func addMarks(snap *Snapshot, mask, from, to string) {
+	m := uint64(0xffffffff)
+	if mask != "" {
+		var err error
+		if m, err = strconv.ParseUint(mask, 0, 32); err != nil || m == 0 {
+			return
+		}
+	}
+	a, err := strconv.ParseUint(from, 0, 32)
+	if err != nil {
+		return
+	}
+	if to == "" {
+		if a != 0 {
+			snap.Marks = append(snap.Marks, Mark{uint32(a), uint32(m), fmt.Sprintf("a firewall rule with mark %#x", a)})
+		}
+		return
+	}
+	b, err := strconv.ParseUint(to, 0, 32)
+	if err != nil {
+		return
+	}
+	for v := a; v <= b; { // a range is a few blocks with a common start
+		size := uint64(1)
+		for v&size == 0 && size < 1<<32 && v+2*size-1 <= b {
+			size *= 2
+		}
+		snap.Marks = append(snap.Marks, Mark{uint32(v), uint32(m &^ (size - 1)), fmt.Sprintf("a firewall rule with marks %#x-%#x", a, b)})
+		v += size
+	}
+}
 
 func parseMarks(snap *Snapshot, ruleset string) {
 	for _, m := range nftMark.FindAllStringSubmatch(ruleset, -1) {
-		v, err := strconv.ParseUint(m[2], 0, 32)
-		if err != nil || v == 0 {
-			continue
+		addMarks(snap, m[1], m[2], m[3])
+	}
+	named := map[string]string{}
+	for _, m := range nftNamed.FindAllStringSubmatch(ruleset, -1) {
+		_, values, _ := strings.Cut(m[2], "elements = {")
+		named[m[1]] += values
+	}
+	for _, m := range nftMarkSet.FindAllStringSubmatch(ruleset, -1) {
+		for _, v := range nftHex.FindAllStringSubmatch(m[2]+" "+named[m[3]], -1) {
+			addMarks(snap, m[1], v[1], v[2])
 		}
-		mask := uint64(0xffffffff)
-		if m[1] != "" {
-			if mask, err = strconv.ParseUint(m[1], 0, 32); err != nil || mask == 0 {
-				continue
-			}
-		}
-		snap.Marks = append(snap.Marks, Mark{uint32(v), uint32(mask), fmt.Sprintf("a firewall rule with mark %#x", v)})
 	}
 }

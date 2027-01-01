@@ -362,7 +362,7 @@ func (e *Engine) SetPersonal(engineer string, rev int, in []rules.Rule, undo boo
 		return none, refuse(http.StatusConflict, "busy", "another change is running; try again when it has finished")
 	}
 	// not the request's context: a browser that goes away must not cut an apply in half
-	wait, cancel := context.WithTimeout(e.ctx, stepTimeout)
+	wait, cancel := context.WithTimeout(e.ctx, e.StepTimeout)
 	defer cancel()
 	ctx, unlock, err := e.locks.acquire(wait, engineer)
 	if err != nil {

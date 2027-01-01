@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/rules"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
@@ -187,7 +186,7 @@ func (e *Engine) runShared(op *store.Op) {
 }
 
 func (e *Engine) sharedStep(op *store.Op, name string) (string, error) {
-	ctx, cancel := context.WithTimeout(e.ctx, 5*stepTimeout)
+	ctx, cancel := context.WithTimeout(e.ctx, 5*e.StepTimeout)
 	defer cancel()
 	what, engineer, _ := strings.Cut(name, ":")
 	switch what {
@@ -295,18 +294,19 @@ func (e *Engine) accessKnown(ctx context.Context) error {
 }
 
 // openNetwork opens under the same lock as the check, so that no other list comes between.
-func (e *Engine) openNetwork(ctx context.Context, a numbering.Alloc) error {
+func (e *Engine) openNetwork(ctx context.Context, p *store.Engineer) error {
 	e.access.Lock()
 	defer e.access.Unlock()
 	if err := e.accessKnown(ctx); err != nil {
 		return err
 	}
-	return e.Backends.Network.Open(ctx, a)
+	e.opened.add(p.ID)
+	return e.Backends.Network.Open(ctx, p.Alloc)
 }
 
 // storedAccess sets the stored allow-list. The caller holds access.
 func (e *Engine) storedAccess(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	ctx, cancel := context.WithTimeout(ctx, e.StepTimeout)
 	defer cancel()
 	err := e.Backends.Network.SetOfficeAccess(ctx, e.Store.Get().Access.Rules)
 	e.known = err == nil
@@ -322,7 +322,7 @@ func (e *Engine) restoreAccess() {
 		return
 	}
 	e.Logger.Error("the last office allow-list could not be restored", "error", e.scrub(err.Error()))
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), stepTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), e.StepTimeout)
 	defer cancel()
 	if err := e.Backends.Network.SetOfficeAccess(ctx, nil); err != nil {
 		e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(err.Error()))
@@ -330,14 +330,14 @@ func (e *Engine) restoreAccess() {
 		for id, p := range s.Engineers {
 			e.closeAfter(kind{serves: true}, id) // first, and without writing anything
 			if p.State == store.Online {
-				if _, err := e.Begin(id, "reconcile", "system", nil); err != nil {
-					e.reconcileLater(id, true)
+				if err := e.reconcile(id, e.opened.of(id), false); err != nil {
+					e.reconcileLater(id, false)
 				}
 				continue
 			}
 			for _, o := range running(s, id) { // it may have opened the network a moment ago
 				if kinds[o.Kind].serves {
-					e.reconcileLater(id, true)
+					e.reconcileLater(id, false)
 				}
 			}
 		}
@@ -369,7 +369,7 @@ func (e *Engine) restoreCompany(op *store.Op) {
 // restore applies the last working rules again. When even that fails nobody knows which
 // rules are in force, so the network is blocked and the engineer is unhealthy.
 func (e *Engine) restore(ctx context.Context, eng *store.Engineer, s rules.Set) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.StepTimeout)
 	defer cancel()
 	err := e.Backends.Rules.Apply(ctx, eng.Alloc, s)
 	if err == nil {

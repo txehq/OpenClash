@@ -45,7 +45,6 @@ var (
 )
 
 const (
-	stepTimeout  = 2 * time.Minute
 	atOnce       = 2              // instances started or reloaded at the same time
 	keepOps      = 24 * time.Hour // how long a finished operation can be asked for
 	keepVersions = 20             // rule versions kept for undo
@@ -74,11 +73,14 @@ type Engine struct {
 	admit  sync.Mutex // held while an operation is decided and written
 	locks  locks
 	heavy  chan struct{}
+	opened openings
 	access sync.Mutex // held from setting an office allow-list until it is the stored one
 	known  bool       // the stored allow-list is in force; guarded by access
 
 	// RetryEvery is the pause before a failed reconciliation runs again.
 	RetryEvery time.Duration
+	// StepTimeout bounds each step, and each call that closes a network.
+	StepTimeout time.Duration
 
 	// Hook is called at each step; the crash tests end the process in it.
 	Hook func(point string)
@@ -87,7 +89,7 @@ type Engine struct {
 func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
-		heavy: make(chan struct{}, atOnce), RetryEvery: time.Minute, Hook: func(string) {}}
+		heavy: make(chan struct{}, atOnce), RetryEvery: time.Minute, StepTimeout: 2 * time.Minute, Hook: func(string) {}}
 }
 
 // again marks the steps of a retry or a recovery as not done. An operation that ends with an
@@ -101,10 +103,24 @@ func again(op *store.Op) {
 	}
 }
 
-// reconcileLater repeats a failed reconciliation: after a reboot the internet connection may
-// come up later than this service. It gives way to anything else that happened meanwhile,
-// unless the first one did not even begin.
-func (e *Engine) reconcileLater(engineer string, first bool) {
+// reconcile begins a reconciliation, unless the network was opened since opened was read. That
+// is decided in the write that accepts it. waiting limits it to someone whose last
+// reconciliation or exit check failed, and who still waits for the next.
+func (e *Engine) reconcile(engineer string, opened int, waiting bool) error {
+	_, err := e.Begin(engineer, "reconcile", "system", func(p *store.Engineer) error {
+		if e.opened.of(engineer) != opened ||
+			waiting && !strings.HasPrefix(p.Fault, "reconcile ") && !strings.HasPrefix(p.Fault, "recheck ") {
+			return refuse(http.StatusConflict, "superseded", "something newer has happened")
+		}
+		return nil
+	})
+	return err
+}
+
+// reconcileLater repeats a reconciliation that failed or could not begin: after a reboot the
+// internet connection may come up later than this service.
+func (e *Engine) reconcileLater(engineer string, waiting bool) {
+	opened := e.opened.of(engineer)
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
@@ -114,16 +130,9 @@ func (e *Engine) reconcileLater(engineer string, first bool) {
 			case <-e.ctx.Done():
 				return
 			}
-			p := eng(e, engineer)
-			if p == nil || p.State != store.Online || !first && !strings.HasPrefix(p.Fault, "reconcile ") && !strings.HasPrefix(p.Fault, "recheck ") {
-				return
-			}
-			if first && e.mismatch(p) == "" {
-				return // something else has opened it properly
-			}
-			_, err := e.Begin(engineer, "reconcile", "system", nil)
-			var busy *Error
-			if err == nil || errors.As(err, &busy) && busy.Code != "busy" {
+			err := e.reconcile(engineer, opened, waiting)
+			var no *Error
+			if err == nil || errors.As(err, &no) && no.Code != "busy" {
 				return // when it fails again, it comes back here by itself
 			}
 		}
@@ -519,7 +528,7 @@ func (e *Engine) failLater(op *store.Op) {
 				}
 			})
 			if err == nil && op.Kind == "reconcile" {
-				e.reconcileLater(op.Engineer, false)
+				e.reconcileLater(op.Engineer, true)
 			}
 			if err == nil || errors.Is(err, errGone) {
 				return
@@ -587,9 +596,9 @@ func (e *Engine) run(id string) {
 		}
 		switch {
 		case k.during != "": // accepted, so the person must be offline
-			_ = e.cutOff(eng(e, op.Engineer), k.during != store.Stopped)
+			_ = e.cutOff(op.Engineer)
 		case op.Kind == "keep_blocked":
-			e.blockLater(op.Engineer, e.RetryEvery)
+			e.closeLater(op.Engineer, e.RetryEvery)
 		}
 		e.failLater(op)
 	}
@@ -615,7 +624,7 @@ func (e *Engine) run(id string) {
 			text := e.explain(err, "operation", op.Kind, "step", st.Name, "engineer", op.Engineer)
 			giveUp()
 			if k.during != "" {
-				text += e.cutOff(eng(e, op.Engineer), k.during != store.Stopped)
+				text += e.cutOff(op.Engineer)
 			}
 			err := e.finish(id, func(s *store.State, o *store.Op) {
 				o.Steps[i].State, o.Steps[i].Message = store.Failed, text
@@ -632,10 +641,10 @@ func (e *Engine) run(id string) {
 				return
 			}
 			if op.Kind == "reconcile" {
-				e.reconcileLater(op.Engineer, false)
+				e.reconcileLater(op.Engineer, true)
 			}
 			if op.Kind == "keep_blocked" {
-				e.blockLater(op.Engineer, e.RetryEvery)
+				e.closeLater(op.Engineer, e.RetryEvery)
 			}
 			return
 		}
@@ -674,39 +683,98 @@ func (e *Engine) run(id string) {
 
 func eng(e *Engine, id string) *store.Engineer { return e.Store.Get().Engineers[id] }
 
+// alone runs one call on the router with a time limit of its own. It goes on while the
+// daemon stops: what closes a network must not be cut short.
+func (e *Engine) alone(call func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), e.StepTimeout)
+	defer cancel()
+	return call(ctx)
+}
+
+// cut takes a person who is stopped, suspended or being deleted offline by every means, each
+// tried whatever became of the others.
+func (e *Engine) cut(p *store.Engineer) (blocked, stopped, wifi error) {
+	blocked = e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+	stopped = e.alone(func(ctx context.Context) error { return e.Backends.Instances.Stop(ctx, p.Alloc) })
+	u := backend.WiFiUser{ID: p.ID, Name: p.Name, VLAN: p.Alloc.VLAN, Password: p.WiFiPassword}
+	switch p.State {
+	case store.Suspended:
+		wifi = e.alone(func(ctx context.Context) error { return e.Backends.WiFi.Disable(ctx, u) })
+	case store.Deleting:
+		wifi = e.alone(func(ctx context.Context) error { return e.Backends.WiFi.Delete(ctx, u) })
+	}
+	if err := errors.Join(blocked, stopped, wifi); err != nil {
+		e.Logger.Error("not cut off completely", "engineer", p.ID, "error", e.scrub(err.Error()))
+	}
+	return blocked, stopped, wifi
+}
+
 // cutOff is for a stop, suspend or delete that failed: the person must be offline even when
-// one way of doing it does not work. It tries all of them and says when the network may
-// still be open.
-func (e *Engine) cutOff(eng *store.Engineer, wifi bool) string {
-	if eng == nil {
+// one way of doing it does not work. What fails is repeated; the text says so.
+func (e *Engine) cutOff(engineer string) string {
+	p := eng(e, engineer)
+	if p == nil {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), stepTimeout)
-	defer cancel()
-	blocked := e.Backends.Network.Block(ctx, eng.Alloc)
-	stopped := e.Backends.Instances.Stop(ctx, eng.Alloc)
-	var off error
-	if wifi {
-		off = e.Backends.WiFi.Disable(ctx, backend.WiFiUser{ID: eng.ID, Name: eng.Name, VLAN: eng.Alloc.VLAN, Password: eng.WiFiPassword})
+	blocked, stopped, wifi := e.cut(p)
+	if blocked == nil && stopped == nil && wifi == nil {
+		return ""
 	}
-	if err := errors.Join(blocked, stopped, off); err != nil {
-		e.Logger.Error("not cut off completely", "engineer", eng.ID, "error", e.scrub(err.Error()))
-	}
+	e.closeLater(engineer, e.RetryEvery)
 	note := ""
-	if blocked != nil {
-		// the office allow-list does not go through the core
+	if blocked != nil { // the office allow-list does not go through the core
 		note = "; the network may still be open: this is repeated until it works"
-		e.blockLater(eng.ID, e.RetryEvery)
 	}
-	if off != nil {
+	if wifi != nil {
 		note += "; the Wi-Fi password may still work"
 	}
 	return note
 }
 
-// blockLater repeats a block that failed until it works or the person is not to be blocked
-// any more, the first time after the given pause. An operation that runs meanwhile does its own block.
-func (e *Engine) blockLater(engineer string, pause time.Duration) {
+// closeAfter makes sure that an operation that did not get to its end leaves no open network.
+func (e *Engine) closeAfter(k kind, engineer string) {
+	p := eng(e, engineer)
+	if !k.serves || p == nil {
+		return
+	}
+	err := e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+	if err == nil {
+		return
+	}
+	e.Logger.Error("the network could not be blocked", "engineer", engineer, "error", e.scrub(err.Error()))
+	e.closeLater(engineer, e.RetryEvery)
+	err = e.alone(func(ctx context.Context) error { return e.Backends.Instances.Stop(ctx, p.Alloc) })
+	if err != nil {
+		e.Logger.Error("nor could the instance be stopped", "engineer", engineer, "error", e.scrub(err.Error()))
+	}
+}
+
+// openings counts how often each network was opened. What is repeated later keeps the number
+// it began with, and gives way when a newer operation has opened the network since.
+type openings struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (o *openings) of(engineer string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.n[engineer]
+}
+
+func (o *openings) add(engineer string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.n == nil {
+		o.n = map[string]int{}
+	}
+	o.n[engineer]++
+}
+
+// closeLater repeats closing a network, the first time after the given pause, until it works
+// or a newer operation has opened it.
+func (e *Engine) closeLater(engineer string, pause time.Duration) {
+	opened := e.opened.of(engineer)
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
@@ -716,40 +784,29 @@ func (e *Engine) blockLater(engineer string, pause time.Duration) {
 			case <-e.ctx.Done():
 				return
 			}
-			ctx, unlock, err := e.locks.acquire(e.ctx, engineer)
+			_, unlock, err := e.locks.acquire(e.ctx, engineer)
 			if err != nil {
 				return
 			}
-			p := eng(e, engineer)
-			if p == nil || p.State == store.Online || p.State == store.SetupIncomplete {
-				unlock()
-				return
-			}
-			ctx, cancel := context.WithTimeout(ctx, stepTimeout)
-			err = e.Backends.Network.Block(ctx, p.Alloc)
-			cancel()
+			done := e.closeAgain(engineer, opened)
 			unlock()
-			if err == nil {
+			if done {
 				return
 			}
 		}
 	}()
 }
 
-// closeAfter makes sure that an operation that did not get to its end leaves no open network.
-func (e *Engine) closeAfter(k kind, engineer string) {
-	eng := e.Store.Get().Engineers[engineer]
-	if !k.serves || eng == nil {
-		return
+func (e *Engine) closeAgain(engineer string, opened int) (done bool) {
+	p := eng(e, engineer)
+	switch {
+	case p == nil || e.opened.of(engineer) != opened:
+		return true
+	case p.State == store.Online || p.State == store.SetupIncomplete:
+		return e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) }) == nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), stepTimeout)
-	defer cancel()
-	if err := e.Backends.Network.Block(ctx, eng.Alloc); err != nil {
-		e.Logger.Error("the network could not be blocked", "engineer", engineer, "error", e.scrub(err.Error()))
-		if err := e.Backends.Instances.Stop(ctx, eng.Alloc); err != nil {
-			e.Logger.Error("nor could the instance be stopped", "engineer", engineer, "error", e.scrub(err.Error()))
-		}
-	}
+	blocked, stopped, wifi := e.cut(p)
+	return blocked == nil && stopped == nil && wifi == nil
 }
 
 // finish logs the end of an operation and then writes it. After a crash in between, the
@@ -797,7 +854,7 @@ func (e *Engine) step(ctx context.Context, name, engineer string) (msg string, e
 	if eng == nil {
 		return "", refuse(http.StatusNotFound, "not_found", "the engineer is gone")
 	}
-	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	ctx, cancel := context.WithTimeout(ctx, e.StepTimeout)
 	defer cancel()
 	e.Hook("before step " + name)
 	defer func() {
@@ -868,7 +925,7 @@ func (e *Engine) step(ctx context.Context, name, engineer string) (msg string, e
 		if run.Process == "" {
 			return "", refuse(http.StatusConflict, "instance_down", "the instance is not running")
 		}
-		if err := e.openNetwork(ctx, a); err != nil {
+		if err := e.openNetwork(ctx, eng); err != nil {
 			return "", err
 		}
 		// a crash before this is written finds the operation running, and blocks

@@ -94,14 +94,15 @@ func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, lo
 	e := engine.New(engine.Options{BootID: strings.TrimSpace(string(boot)), Store: st, Log: officeLog, Config: cfg, Problems: problems,
 		Backends: parts, Live: reader, Now: time.Now, Logger: log})
 
-	admin, portal, err := listen(p.run)
-	if err != nil {
-		return err
-	}
+	// before the sockets: whatever fails after this, who must be blocked is
 	if err := e.Start(); err != nil {
 		return err
 	}
 	defer e.Close()
+	admin, portal, err := listen(p.run)
+	if err != nil {
+		return err
+	}
 	servers := []*http.Server{
 		server(onlyOwner(api.Admin(e)), log),
 		server(api.Portal(e, idtoken.New(cfg.Issuer, cfg.ClientID, filepath.Join(p.state, "used-tokens.json"), time.Now)), log),

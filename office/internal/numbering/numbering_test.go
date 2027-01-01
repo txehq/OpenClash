@@ -128,6 +128,10 @@ func TestLaterFakeIPClashIsReported(t *testing.T) {
 			t.Errorf("slot %d: %s", a.Slot, got)
 		}
 	}
+	vpn := live.Snapshot{Nets: []live.Net{{Prefix: pfx("198.19.8.0/24"), Where: "the route on tun0", Dev: "tun0"}}}
+	if got := fmt.Sprint(Check(c, vpn, taken)); !strings.Contains(got, "of instance 11 overlaps 198.19.8.0/24, used by the route on tun0") {
+		t.Errorf("a later route: %s", got)
+	}
 	c.MaxEngineers = 0 // lowered: who is there is still checked
 	if got := fmt.Sprint(Check(c, snap, taken)); !strings.Contains(got, "of instance 11 overlaps") {
 		t.Errorf("above the limit: %s", got)

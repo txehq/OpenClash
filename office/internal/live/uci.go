@@ -108,6 +108,7 @@ var fakeIPLine = regexp.MustCompile(`(?m)^[^#\n]*?\bfake-ip-range['"]?[ \t]*:[ \
 
 var (
 	commentLine = regexp.MustCompile(`(?m)^[ \t]*#.*$`)
+	escapedKey  = regexp.MustCompile(`"([^"\\\n]*\\(?:[^"\\\n]|\\.)*)"[ \t]*:`)
 	fakeIPKey   = regexp.MustCompile(`fake-ip-range(?:[^6]|$)`)
 )
 
@@ -121,6 +122,12 @@ func profileFakeIP(path string) (string, error) {
 	// the key anywhere the pattern did not read it, such as twice in a line: do not guess
 	if len(fakeIPKey.FindAll(commentLine.ReplaceAll(b, nil), -1)) != len(fakeIPLine.FindAll(b, -1)) {
 		return "", errors.New("fake-ip-range is written in a way that is not understood")
+	}
+	for _, m := range escapedKey.FindAllSubmatch(b, -1) {
+		// YAML's \x, \u and \U are Go's; a key with any other escape is not this one
+		if k, err := strconv.Unquote(string(m[0][:len(m[1])+2])); err == nil && k == "fake-ip-range" {
+			return "", errors.New("fake-ip-range is written in a way that is not understood")
+		}
 	}
 	out := ""
 	for _, m := range fakeIPLine.FindAllSubmatch(b, -1) {
