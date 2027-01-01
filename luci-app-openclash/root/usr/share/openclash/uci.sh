@@ -26,7 +26,11 @@ uci_load() {
   DATA="$(/sbin/uci ${UCI_CONFIG_DIR:+-c $UCI_CONFIG_DIR} ${LOAD_STATE:+-P /var/state} -S -n export "$PACKAGE" 2>/dev/null)"
   RET="$?"
   if [ "$RET" = 0 ] && [ -n "$DATA" ]; then
-    DATA="$(printf '%s\n' "$DATA" | awk -v keep=1 '/^config /{ keep = ($2 != "proxies" && $2 != "proxy_groups" && $2 != "proxy_providers") } keep')"
+    # a value may span lines: "config" starts a section only where no quote is open (TXE-13766)
+    DATA="$(printf '%s\n' "$DATA" | awk -v keep=1 '
+      !open && /^config /{ keep = ($2 != "proxies" && $2 != "proxy_groups" && $2 != "proxy_providers") }
+      keep
+      { gsub(/\047\\\047\047/, ""); if (gsub(/\047/, "") % 2) open = !open }')"
   fi
   [ "$RET" != 0 -o -z "$DATA" ] || eval "$DATA"
   unset DATA

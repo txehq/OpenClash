@@ -4,7 +4,7 @@
 # of a provider file, of a file of share links and of an inline provider. curl and nft are
 # stand-ins that write down their arguments, so nothing is asked and no set is changed.
 # Only whole, valid names are looked up and only whole addresses are added; every other text is
-# left out. Prints PASS or FAIL per check, then DONE fails=<n>; exit 1 if there is any.
+# left out. Last, config_load on settings with values of several lines. Prints PASS or FAIL per check, then DONE fails=<n>; exit 1 if there is any.
 WATCHDOG=${WATCHDOG:-/usr/share/openclash/openclash_watchdog.sh}
 D=/tmp/server-names
 fails=0
@@ -84,6 +84,35 @@ check "n02 each name once for A and once for AAAA" 12 "$(wc -l < "$D/curl.log")"
 added=$(sed 's/.*localnetwork6*\]//; s/[] []//g' "$D/nft.log" | sort)
 check "n03 only whole addresses are added" "$(printf '%s\n' '{192.0.2.1}' '{192.0.2.77}' '{2001:db8::1}' '{2001:db8::77}' | sort)" "$added"
 check "n04 no failure is logged" "" "$(grep -E 'Error|Warning' "$D/log")"
+
+# config_load leaves the nodes out; a name of several lines is one value, not a new section
+mkdir "$D/uci"
+cat > "$D/uci/names" <<'E'
+config openclash 'config'
+	option note 'it'\''s
+config openclash'
+
+config proxies
+	option name 'a'\''b
+config other
+	option x '\''1'\'''
+
+config proxies
+	option name 'last'
+
+config openclash 'after'
+	option cn_port '9090'
+E
+got=$(
+   . /usr/share/openclash/uci.sh
+   UCI_CONFIG_DIR=$D/uci
+   config_load names
+   count() { echo "$1"; }
+   config_foreach count
+   config_get v config note; echo "$v"
+   config_get v after cn_port; echo "$v"
+)
+check "n05 a value of several lines is not a new section" "config after it's config openclash 9090" "$(echo $got)"
 rm -rf "$D"
 echo "DONE fails=$fails"
 [ "$fails" = 0 ]
