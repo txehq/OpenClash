@@ -128,6 +128,10 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
 - The table marks a packet that may go to the core with the engineer's mark, and one that may go to an
   office service, the portal or DHCP with one mark for all, `mark_base` + 0x20000. TCP and DNS are
   redirected to the core on the gateway address, other UDP goes to it by TPROXY.
+- While no core listens, such as just after a crash, TCP and DNS are refused and other UDP is dropped and counted. No
+  other service of the router gets them, also one that listens on every address. But a program on
+  exactly the TCP or DNS port of a core that is down gets what is meant for that core. The preflight reports one that
+  listens there before the engineer is added.
 - Each interface has three policy rules: the engineer's mark leads to the core, the other mark to the
   router's own routes, and everything else is `prohibit`. So without the table there is no route either.
   Three more rules (404 to 406) do the same for packets to the engineer's network from elsewhere. A policy
