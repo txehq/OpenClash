@@ -7,7 +7,7 @@ f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e luci-app-opencl
 798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f mihomo-linux-amd64-compatible-v1.19.35.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-compatible-v1.19.35.gz
 # OpenWrt packages OpenClash needs (bash dnsmasq-full curl ca-bundle ip-full ruby ruby-yaml kmod-tun
 # kmod-inet-diag unzip kmod-nft-tproxy luci-compat luci luci-base tcpdump and their dependencies,
-# 46 not in the image), with the SHA256sum of the 24.10.3 feed indexes on 2027-01-01. The
+# 48 not in the image), with the SHA256sum of the 24.10.3 feed indexes on 2027-01-01. The
 # packages feeds of a release are rebuilt in place, so a file can disappear: up.sh then fails
 # on it, and "up.sh --pkgs" prints these lines anew.
 2870a417f203aeaaba74df58e8d3e095ec75f6b614a398db532ca08fe99de29d bash_5.2.37-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/bash_5.2.37-r1_x86_64.ipk
@@ -15,8 +15,10 @@ f3f0d0514553aea8d542c62dc52ac26d1f79dbda24204280f1cb8ea7fff71e9e luci-app-opencl
 08c00e4326a565feba7be5fa6e7ed612f14485d96fd5a52c2a07cdcfbf7e3364 dnsmasq-full_2.93-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/dnsmasq-full_2.93-r1_x86_64.ipk
 b07c45215a6e75523df8e5c0ab3e3d8f94ad01356b93a7bc33609e7882f2faec ip-full_6.11.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/ip-full_6.11.0-r1_x86_64.ipk
 6a29d77f6d3e8fd391d296f980df2c73ab246e267e72284590c4b78c97429493 kmod-inet-diag_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-inet-diag_6.6.104-r1_x86_64.ipk
+61089c9a83cba8727d0ecd5e7ac4cb03f8f4f91192a979b18c4e02c8afcfe501 kmod-nf-conncount_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nf-conncount_6.6.104-r1_x86_64.ipk
 859ef94e14c78515e8645d0cf22564805e987bbcf0013ac12c5dea0f227a784d kmod-nf-conntrack-netlink_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nf-conntrack-netlink_6.6.104-r1_x86_64.ipk
 cea74bba2d3c349843301fc94ecc2952ff1112c6329b56cc24fa7efb1a159c64 kmod-nf-tproxy_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nf-tproxy_6.6.104-r1_x86_64.ipk
+d8f383175e4020434c7ae476047bb51b440bd7b8bf5c8eae9a19a886deb08db1 kmod-nft-connlimit_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nft-connlimit_6.6.104-r1_x86_64.ipk
 78d6411795d6ff53f64fc1804f9e95c5ef5a95e257a17f11c3df773d0facd2e2 kmod-nft-tproxy_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-nft-tproxy_6.6.104-r1_x86_64.ipk
 587f3c1006132027f7d58102f46a17288264e03bff49e9208d945b84a1605556 kmod-tun_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-tun_6.6.104-r1_x86_64.ipk
 179eabc6d5471f201b44ee8b3543ecf88027745124ccd63b85688023d94a87bc libbpf1_1.5.0-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libbpf1_1.5.0-r1_x86_64.ipk

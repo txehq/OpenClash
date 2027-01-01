@@ -93,6 +93,10 @@ func TestEveryClashIsRefusedWithItsReason(t *testing.T) {
 			t.Errorf("%s: %v", name, problems)
 		}
 	}
+	// the mark of passed packets belongs to everyone, so it is checked with the control instance
+	if _, p := Next(c, live.Snapshot{Marks: []live.Mark{{Value: 0x24000, Mask: 0xffffffff, Where: "a policy rule"}}}, nil, true); len(p) == 0 || !strings.Contains(p[0].Message, "0x24000") {
+		t.Errorf("pass mark: %v", p)
+	}
 	// a clash with another slot does not stop this one, and is still reported
 	snap := live.Snapshot{VLANs: []live.VLAN{{ID: 425, Where: "interface eth0.425"}}}
 	if a, p := Next(c, snap, nil, true); len(p) > 0 || a.Instance != 10 {
@@ -100,6 +104,16 @@ func TestEveryClashIsRefusedWithItsReason(t *testing.T) {
 	}
 	if p := Check(c, snap, nil); len(p) != 1 || p[0].Slot != 25 {
 		t.Errorf("check: %v", p)
+	}
+}
+
+// Everyone's marks are in one firewall table, which knows one mark base.
+func TestMarkBaseStaysWhileThereAreEngineers(t *testing.T) {
+	c := config.Default()
+	taken := fill(t, c, live.Snapshot{}, 1)
+	c.MarkBase = 0x8000
+	if _, p := Next(c, live.Snapshot{}, taken, false); len(p) == 0 || p[0].Field != "mark_base" || !strings.Contains(p[0].Message, "another mark_base") {
+		t.Errorf("%v", p)
 	}
 }
 
@@ -337,5 +351,56 @@ func TestConfigFile(t *testing.T) {
 		if _, p = load("config portal 'portal'\n\t" + k.text + "\n"); len(p) > 0 {
 			t.Errorf("the portal is off, %s: %v", k.text, p)
 		}
+	}
+}
+
+// Something of someone else in one of our places is named before anything is made.
+func TestThingsOfOthers(t *testing.T) {
+	c := config.Default()
+	control, first := plan(c, 0), plan(c, 1)
+	for what, k := range map[string]struct {
+		snap live.Snapshot
+		slot int
+	}{
+		"interface oceng1":     {live.Snapshot{Names: []string{"oceng1"}}, 1},
+		"inet oc_office":       {live.Snapshot{Foreign: []string{"the firewall table inet oc_office"}}, 0},
+		"route table 16385 of": {live.Snapshot{Tables: []live.Table{{ID: first.Table, Where: "route table 16385"}}}, 1},
+	} {
+		got := Check(c, k.snap, []Alloc{control, first})
+		if len(got) != 1 || got[0].Slot != k.slot || !strings.Contains(got[0].Message, what) {
+			t.Errorf("%s: %+v", what, got)
+		}
+	}
+	if got := Check(c, live.Snapshot{Names: []string{"oceng2"}}, []Alloc{control}); len(got) != 1 || got[0].Slot != 2 {
+		t.Errorf("a name that is needed later: %+v", got)
+	}
+}
+
+// The firewall closes the control instance's ports by port_base.
+func TestPortBaseStaysWhileThereIsAControlInstance(t *testing.T) {
+	c := config.Default()
+	control := plan(c, 0)
+	c.PortBase = 30000
+	if got := Check(c, live.Snapshot{}, []Alloc{control}); len(got) != 1 || got[0].Field != "port_base" {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A name that the firewall's neighbours could take for an engineer's, on a slot nobody can have.
+func TestInterfaceBeyondTheSlots(t *testing.T) {
+	c := config.Default()
+	control := plan(c, 0)
+	for _, name := range []string{"oceng99", "oceng-x", "oceng300"} {
+		_, got := Next(c, live.Snapshot{Names: []string{name}}, []Alloc{control}, false)
+		if len(got) != 1 || got[0].Slot != 0 || !strings.Contains(got[0].Message, name) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	snap := live.Snapshot{Notes: []string{"a policy rule"}}
+	if got := Check(c, snap, []Alloc{control}); len(got) != 1 || !got[0].Note {
+		t.Errorf("%+v", got)
+	}
+	if _, got := Next(c, snap, []Alloc{control}, false); len(got) != 0 {
+		t.Errorf("a note refuses an engineer: %+v", got)
 	}
 }

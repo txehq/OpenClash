@@ -5,6 +5,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -85,6 +86,28 @@ func TestTurnedOffDoesNothing(t *testing.T) {
 		if _, err := os.Stat(d); !os.IsNotExist(err) {
 			t.Errorf("%s was made", d)
 		}
+	}
+}
+
+// offNetwork is a network part that can be turned off as a whole.
+type offNetwork struct {
+	backend.Network
+	off int
+	err error
+}
+
+func (n *offNetwork) Off(context.Context) error { n.off++; return n.err }
+
+func TestTurnedOffRemovesTheNetworks(t *testing.T) {
+	n := &offNetwork{}
+	_, stop := start(t, "0", backend.Set{Network: n})
+	if err := stop(); err != nil || n.off != 1 {
+		t.Errorf("%v, called %d times", err, n.off)
+	}
+	n = &offNetwork{err: errors.New("busy")}
+	_, stop = start(t, "0", backend.Set{Network: n})
+	if err := stop(); err == nil {
+		t.Error("a failure was not reported")
 	}
 }
 

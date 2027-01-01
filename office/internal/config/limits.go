@@ -1,0 +1,61 @@
+package config
+
+import "fmt"
+
+// Limits is how much of the kernel's table of connections the engineers may use. A connection
+// through a core takes two entries: the engineer's, and the one the core opens.
+type Limits struct {
+	Each int // open connections of one engineer
+	All  int // entries of all engineers and their cores together
+}
+
+// Limits works the numbers out for a table of this size, as far as they are not set.
+//
+// All is half of the table: the other half is always free of engineers. Each is a sixteenth of that,
+// so that one engineer who takes all they can, with what the core opens for that, leaves three
+// quarters to the others; and at most 4,000, which no person's work needs.
+func (c Config) Limits(table int) Limits {
+	l := Limits{c.MaxConnections, c.MaxConnectionsAll}
+	if l.All == 0 {
+		l.All = table / 2
+	}
+	l.All = max(min(l.All, table*3/4), 1024)
+	if l.Each == 0 {
+		l.Each = min(l.All/16, 4000)
+	}
+	return l
+}
+
+// Core is the same as Each for what the engineer's core opens: more, so that it is the engineer's
+// new connection that is refused, and not one the core needs to serve it.
+func (l Limits) Core() int { return l.Each * 5 / 4 }
+
+// Open, Short and Spare are the parts of All: open connections, TCP connections that are new or were
+// closed in the last two minutes, and what is kept for DNS and the portal.
+func (l Limits) Open() int  { return l.All / 2 }
+func (l Limits) Short() int { return l.All * 7 / 16 }
+func (l Limits) Spare() int { return l.All / 16 }
+
+// perEngineer is what an engineer at work needs of All: 600 entries were measured for a page a
+// second all the time.
+const perEngineer = 1000
+
+// Notes says what is good to know about a table of connections of this size. 0: not known.
+func (c Config) Notes(table int) []Problem {
+	if table == 0 {
+		return nil
+	}
+	var out []Problem
+	note := func(field, format string, a ...any) {
+		out = append(out, Problem{Code: "connections", Field: field, Message: fmt.Sprintf(format, a...), Note: true})
+	}
+	l := c.Limits(table)
+	if c.MaxConnectionsAll > l.All {
+		note("max_connections_all", "max_connections_all is %d and the router's table has %d entries: %d are used, so that a quarter stays free of engineers", c.MaxConnectionsAll, table, l.All)
+	}
+	if need := c.MaxEngineers * perEngineer; l.All < need {
+		note("max_engineers", "the router's table of connections is small for %d engineers: it has %d entries and they may use %d. When many work at once, new connections of engineers are refused; nobody else is affected. An administrator can raise net.netfilter.nf_conntrack_max to %d, which takes up to %d MiB of memory",
+			c.MaxEngineers, table, l.All, 2*need, 2*need*400/(1<<20)+1)
+	}
+	return out
+}

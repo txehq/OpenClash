@@ -145,6 +145,17 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 		out = append(out, checkPool(t, snap)...)
 		out = append(out, checkOwn(t, snap)...)
 	}
+	for _, f := range snap.Foreign {
+		out = append(out, clash(0, "", "%s exists and was not made by the office network, which needs the name: remove or rename it", f))
+	}
+	for _, f := range snap.Notes {
+		out = append(out, config.Problem{Code: "foreign", Message: f, Note: true})
+	}
+	for _, name := range snap.Names { // those of the slots come below, with their slot
+		if s := int(live.OfficeSlot(name)); s == 0 || s > c.MaxEngineers && bySlot[s].Iface != name {
+			out = append(out, clash(0, "", "the interface %s exists and was not made by the office network, which uses names that begin with oceng: rename it", name))
+		}
+	}
 	out = append(out, checkMoved(c, taken)...)
 	out = append(out, checkPortal(c, snap, taken)...)
 	for slot := 0; slot <= c.MaxEngineers; slot++ {
@@ -186,6 +197,11 @@ func checkMoved(c config.Config, taken []Alloc) []config.Problem {
 	var out []config.Problem
 	for _, t := range taken {
 		if t.Slot == 0 {
+			// the firewall closes the control instance's ports by this setting
+			if now := plan(c, 0).Ports.HTTP; now != t.Ports.HTTP {
+				out = append(out, config.Problem{Code: "config", Field: "port_base",
+					Message: fmt.Sprintf("port_base was changed while the control instance exists: it keeps the ports from %d, and the firewall protects those from %d. Set it back", t.Ports.HTTP, now)})
+			}
 			continue
 		}
 		if now := plan(c, t.Slot).CIDR; now != t.CIDR {
@@ -245,6 +261,7 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 			out = append(out, clash(a.Slot, "instance", "OpenClash instance %d already exists and is not managed here", a.Instance))
 		}
 	}
+	out = append(out, checkNames(a, snap)...)
 	for _, v := range snap.VLANs {
 		if a.VLAN != 0 && v.ID == a.VLAN {
 			out = append(out, clash(a.Slot, "vlan_base", "VLAN %d is used by %s", a.VLAN, v.Where))
@@ -292,6 +309,9 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 		if a.CIDR.IsValid() && t.CIDR.IsValid() && t.CIDR.Overlaps(a.CIDR) {
 			out = append(out, clash(a.Slot, "cidr_base", "%s is used by %s", a.CIDR, who))
 		}
+		if t.Mark-uint32(t.Slot) != a.Mark-uint32(a.Slot) { // one firewall table knows one mark base
+			out = append(out, clash(a.Slot, "mark_base", "%s has mark %#x from another mark_base: it cannot change while there are engineers", who, t.Mark))
+		}
 		if t.Mark == a.Mark || t.Table == a.Table {
 			out = append(out, clash(a.Slot, "mark_base", "mark %#x is used by %s", a.Mark, who))
 		}
@@ -329,6 +349,12 @@ func checkOwn(a Alloc, snap live.Snapshot) []config.Problem {
 	if a.Slot == 0 {
 		return out
 	}
+	out = append(out, checkNames(a, snap)...)
+	for _, t := range snap.Tables { // ours are not among them
+		if t.ID == a.Table {
+			out = append(out, clash(a.Slot, "mark_base", "route table %d of this engineer is also used by %s", a.Table, t.Where))
+		}
+	}
 	for _, v := range snap.VLANs {
 		if v.ID == a.VLAN && v.Dev != a.Iface {
 			out = append(out, clash(a.Slot, "vlan_base", "VLAN %d of this engineer is also used by %s", a.VLAN, v.Where))
@@ -340,6 +366,14 @@ func checkOwn(a Alloc, snap live.Snapshot) []config.Problem {
 		}
 	}
 	return out
+}
+
+// checkNames finds an interface of someone else that is called like this engineer's.
+func checkNames(a Alloc, snap live.Snapshot) []config.Problem {
+	if a.Iface == "" || !slices.Contains(snap.Names, a.Iface) {
+		return nil
+	}
+	return []config.Problem{clash(a.Slot, "", "the interface %s exists and was not made by the office network, which needs the name: rename it", a.Iface)}
 }
 
 // Next allocates the lowest free slot, or the control instance when control is set. It
@@ -363,7 +397,7 @@ func Next(c config.Config, snap live.Snapshot, taken []Alloc, control bool) (All
 	}
 	var stop []config.Problem
 	for _, p := range Check(c, snap, taken) {
-		if p.Slot == 0 || p.Slot == slot {
+		if !p.Note && (p.Slot == 0 || p.Slot == slot) {
 			stop = append(stop, p)
 		}
 	}

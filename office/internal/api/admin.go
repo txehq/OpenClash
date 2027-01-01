@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -72,7 +73,8 @@ func Preflight(problems []config.Problem) any {
 	if problems == nil {
 		problems = []config.Problem{}
 	}
-	return map[string]any{"ok": len(problems) == 0, "problems": problems}
+	stops := slices.ContainsFunc(problems, func(p config.Problem) bool { return !p.Note })
+	return map[string]any{"ok": !stops, "problems": problems}
 }
 
 func viewOp(o *store.Op) opView {

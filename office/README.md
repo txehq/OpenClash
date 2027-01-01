@@ -108,7 +108,9 @@ Put `{"Gate.Close": "message"}` under `fail` in the world file to make that call
 go test -race ./...                                       # includes a SIGKILL at every step
 OC_STORM_SEEDS=2000 go test -run '^TestStorm$' ./internal/engine
 bash ci/build-package.sh out                              # the package, with the OpenWrt SDK
-bash tests/vm/run.sh out/openclash-office_*.ipk bin/oc-officed-fake
+CGO_ENABLED=0 go build -o bin/ ./cmd/oc-officed-fake ./tests/vm/netctl
+bash tests/vm/run.sh out/openclash-office_*.ipk bin/oc-officed-fake bin/netctl
+bash tests/vm/network.sh <luci-app-openclash.ipk> bin/netctl        # the engineers' networks
 ```
 
 `TestStorm` runs random requests for several engineers on a fake clock, while calls fail, hang,
@@ -119,7 +121,31 @@ wanted. Run it with many seeds after every change of the engine. A failure print
 `OC_STORM_SEEDS=7-7` runs only that one, `OC_STORM_TRACE=1` shows every event, and `-count=20`
 helps when it depends on the scheduler.
 
-The last one installs the package on an OpenWrt VM and compares the whole router before, during
+`tests/vm/run.sh` installs the package on an OpenWrt VM and compares the whole router before, during
 and after (`tests/vm/inside.sh`). It needs Docker and `/dev/kvm`. It uses the harness of
 `luci-app-openclash/tests/vm` with a state directory and container names of its own, so both can
 run on one host.
+
+`tests/vm/network.sh` tests the real network part (`internal/backend/router`) with two engineers'
+devices on tagged interfaces, which stand in for the access point, and real cores. Each scenario of
+`tests/vm/network/` has its own VM. Whether something left directly is read from a capture of the WAN
+port outside the router, not from what the client sees.
+
+| scenario | |
+|---|---|
+| reloads | fw4 reload and restart, network reload, WAN reconnect, under traffic |
+| core | no core yet, a core that dies |
+| dnsmasq | the router's own dnsmasq keeps its process and configuration, whatever an instance does |
+| isolation | other engineers, the office LAN and the router; TCP, UDP, ICMP, IPv6, forged packets; the table or all of fw4 missing |
+| beside-instance-1 | instance 1 stopped, as a catch-all and as the router's own proxy; strict source checks |
+| reboot | from the first packet after a reboot, without a daemon |
+| gateway-address | an engineer's gateway address from the LAN, WAN, VPN, a container network and another engineer; what a core may reach |
+| gate | closing ends open connections of that engineer only, offloaded ones too; a command that hangs; no table |
+| router | existing clients and services, refusals, DHCP, portal, removal |
+| limits | one device and then ten with as many connections as they can, TCP and UDP; the LAN and other engineers meanwhile |
+| offload | fw4's software offloading, a flow rule of someone else, a connection that becomes an office connection |
+| ways | the cores' ports from the LAN, a VPN and over IPv6; where a core can go, with several WANs, a VPN, a gateway in the LAN, internal networks behind the same gateway, and 10,000 routes |
+| owners | things of someone else with our names; every missing part is noticed; questions while a command hangs |
+
+The office check of `luci-app-openclash/tests/vm/office` has the operations `engineer-network` and
+`engineer-network-stays`, which use `netctl` too.

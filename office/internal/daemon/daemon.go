@@ -62,7 +62,9 @@ func Main(parts backend.Set, reader live.Reader) int {
 	var err error
 	switch {
 	case *teardown:
-		err = tearDown(ctx, p.state, parts)
+		if err = tearDown(ctx, p.state, parts); err == nil {
+			err = networksOff(ctx, parts)
+		}
 	case *preflight:
 		err = check(ctx, os.Stdout, p, parts, reader)
 	default:
@@ -97,7 +99,7 @@ func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, lo
 	}
 	if !cfg.Enabled {
 		log.Info("the office network is turned off")
-		return nil
+		return networksOff(ctx, parts)
 	}
 	for _, q := range problems {
 		log.Warn("configuration", "field", q.Field, "problem", q.Message)
@@ -120,6 +122,11 @@ func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, lo
 		return err
 	}
 	defer e.Close()
+	if n, ok := parts.Network.(interface {
+		Watch(context.Context, func(error))
+	}); ok {
+		go n.Watch(ctx, func(err error) { log.Error("network", "error", err.Error()) })
+	}
 	admin, portal, err := listen(p.run)
 	if err != nil {
 		return err
@@ -155,6 +162,17 @@ func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, lo
 		}
 		return nil
 	}
+}
+
+// networksOff removes what the engineers' networks have on the router, when the feature is turned
+// off or goes. It does not need the state, and changes nothing when there is nothing. The people
+// stay: turning it on again sets their networks up again.
+func networksOff(ctx context.Context, parts backend.Set) error {
+	n, ok := parts.Network.(interface{ Off(context.Context) error })
+	if !ok {
+		return nil
+	}
+	return n.Off(ctx)
 }
 
 func server(h http.Handler, log *slog.Logger) *http.Server {

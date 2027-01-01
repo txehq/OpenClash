@@ -525,6 +525,42 @@ a18_no_rewrite() {
    [ "$(uci -q get firewall.openclash.path)" = /var/etc/openclash.include ] && fw4 print >/dev/null 2>&1 && pass "a start repairs an include without a path" || fail "include without a path not repaired"
 }
 
+a19_external_firewall() { # TXE-13749: the rules to this core are someone else's
+   T=a19
+   local m t out excl
+   # left behind by a crash: the instance's own rule and routes do not stop its next start
+   set -- $(ids 13); m=$1; t=$2
+   /etc/init.d/openclash_13 stop >/dev/null 2>&1
+   ip rule add fwmark "$m" lookup "$t"; ip route add local default dev lo table "$t"; ip route add throw 192.0.2.0/24 table "$t"
+   : > /tmp/openclash_13.log; /etc/init.d/openclash_13 start >/dev/null 2>&1
+   started 13 && pass "13 starts over what a crash left" || fail "13 after a crash: $(grep 'Not Started' /tmp/openclash_13.log | tail -1)"
+   # one that an instance from 10 up does not bring itself
+   set -- $(ids 20); m=$1; t=$2
+   /etc/init.d/openclash_20 stop >/dev/null 2>&1
+   uci set openclash_20.config.external_firewall=1; uci commit openclash_20
+   ip rule add fwmark "$m" lookup "$t"; ip route add local default dev lo table "$t"
+   excl() { nft list set inet fw4 openclash_excl | grep -q '10.40.0.120'; }
+   : > /tmp/openclash_20.log; /etc/init.d/openclash_20 start >/dev/null 2>&1
+   started 20 || fail "20 with external_firewall: $(tail -2 /tmp/openclash_20.log)"
+   out=$(nft list table inet fw4 | grep -E 'oc20_|\[oc20\]')
+   [ -z "$out" ] && pass "20 runs and has nothing in the firewall" || fail "20 set rules: $(echo "$out" | head -3)"
+   excl && pass "instance 1 leaves its sources alone" || fail "instance 1 takes the sources of 20"
+   sleep 3; /etc/init.d/openclash_20 reload firewall >/dev/null 2>&1; fw4 -q reload; sleep 20
+   [ -z "$(nft list table inet fw4 | grep -E 'oc20_|\[oc20\]')" ] && excl && pass "the same after a firewall reload" || fail "a firewall reload brought rules of 20"
+   /etc/init.d/openclash_20 stop >/dev/null 2>&1
+   ip rule | grep -q "lookup $((t))" && ip route show table "$((t))" | grep -q '^local default' && pass "a stop leaves the rule and the route of someone else" || fail "a stop removed the policy rule or the route"
+   excl && pass "stopped, its sources are still not instance 1's" || fail "instance 1 took the sources of the stopped 20"
+   ip rule del fwmark "$m" lookup "$t"; ip route flush table "$t"
+   uci -q delete openclash_20.config.external_firewall; uci commit openclash_20
+   : > /tmp/openclash_20.log; /etc/init.d/openclash_20 start >/dev/null 2>&1; started 20
+   nft list chain inet fw4 dstnat | grep -q oc20_ && pass "without the option 20 brings its rules again" || fail "20 has no rules after the option went"
+   # 2 (fixed numbers) ignores it
+   uci set openclash_2.config.external_firewall=1; uci commit openclash_2
+   : > /tmp/openclash_2.log; /etc/init.d/openclash_2 restart >/dev/null 2>&1; started 2
+   nft list chain inet fw4 dstnat | grep -q oc2_ && pass "instance 2 ignores the option" || fail "instance 2 has no rules"
+   uci -q delete openclash_2.config.external_firewall; uci commit openclash_2
+}
+
 # ---------------------------------------------------------------------------------------
 # r01, r02: the firewall config over many reboots (part reboots); with a package before instance
 # numbers above 9 only 1 and 2 run

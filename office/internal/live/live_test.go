@@ -142,6 +142,37 @@ func TestParseMarks(t *testing.T) {
 	}
 }
 
+// The office network's own table and its rules in fw4 are not someone else's use of the marks.
+func TestOwnMarksAreNotAClash(t *testing.T) {
+	var s Snapshot
+	err := parseMarks(&s, `table inet fw4 {
+	chain input {
+		iifname "oceng*" meta mark 0x00024000 accept comment "oc-office: passed by table inet oc_office"
+		meta mark 0x00000162 accept comment "OpenClash"
+	}
+}
+table inet oc_office {
+	comment "made by openclash-office"
+	map to_mark {
+		type ifname : mark
+		elements = { "oceng1" : 0x00004001 }
+	}
+
+	chain output {
+		meta mark 0x00014000-0x000140fe ct direction original goto core
+	}
+}
+table inet other {
+	chain c {
+		meta mark 0x00000200 accept
+	}
+}
+`)
+	if err != nil || len(s.Marks) != 2 || s.Marks[0].Value != 0x162 || s.Marks[1].Value != 0x200 {
+		t.Errorf("%+v, %v", s.Marks, err)
+	}
+}
+
 // What this feature has put into the firewall would make every free slot look used.
 func TestOwnRulesAreSkipped(t *testing.T) {
 	var s Snapshot
@@ -152,6 +183,7 @@ func TestOwnRulesAreSkipped(t *testing.T) {
 	}
 }
 table inet oc_office {
+	comment "made by openclash-office"
 	set marks {
 		type mark
 		elements = { 0x00004001 }
@@ -378,5 +410,14 @@ func TestSnapshotOfThisMachine(t *testing.T) {
 	r.NFT = "/bin/false"
 	if _, err := r.Snapshot(context.Background()); err == nil {
 		t.Error("the firewall could not be read, and that was passed over")
+	}
+}
+
+// A table with our name and without our comment is someone else's, marks and all.
+func TestTableOfSomeoneElse(t *testing.T) {
+	var s Snapshot
+	err := parseMarks(&s, "table inet oc_office {\n\tchain c {\n\t\tmeta mark 0x00000200 accept\n\t}\n}\ntable inet oc_office_limits {\n\tcomment \"made by openclash-office: 1 each, 2 together\"\n\tchain c {\n\t\tmeta mark 0x00014001 accept\n\t}\n}\n")
+	if err != nil || len(s.Foreign) != 1 || s.Foreign[0] != "the firewall table inet oc_office" || len(s.Marks) != 1 || s.Marks[0].Value != 0x200 {
+		t.Errorf("%+v %v", s, err)
 	}
 }
