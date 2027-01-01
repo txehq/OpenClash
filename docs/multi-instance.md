@@ -283,8 +283,10 @@ The same command upgrades and rolls back. In order:
 2. **Keep.** The settings (`/etc/config/openclash`, the custom lists and overwrite modules),
    the boot link, `/etc/config/{firewall,dhcp,uhttpd,ucitrack}` and opkg's list of installed
    packages (which opkg cuts off when the disk fills up) are copied to `/etc/openclash.keep`, on
-   the disk. The installed version's own files, the data files and the dashboards are linked
-   there, which takes next to no space. Only root can enter the directory: the settings hold
+   the disk, with the installed version's own files, the data files and the dashboards (about
+   30 MB). They are copies, not hard links: a running core may write its geo files in place. They
+   don't raise the space needed by as much, as opkg deletes the installed files before it
+   unpacks the new ones. Only root can enter the directory: the settings hold
    subscription links and passwords. It is removed when the install is over.
 3. **Install.** The installed package's `prerm` and `postrm` are replaced with ones that do
    nothing, and `opkg install --force-reinstall` runs with `OC_HOT_INSTALL=1`, which makes the
@@ -304,6 +306,9 @@ settings and boot link, and nobody has to do anything for it:
   watchdogs (if the guard is killed too, the next run or the next boot does);
 - the power fails: the next boot does, before OpenClash starts
   (`/etc/uci-defaults/00_openclash_keep`, removed afterwards).
+
+A copy never replaces newer settings: if the router was repaired by hand before the next boot or
+the next run, and its settings are newer than the copy, they stay and the copy is removed.
 
 Then run the install again. The exception is a disk with too little room for both versions (step 1
 prints what it needs): then the data files and dashboards are kept in `/tmp`, the installed

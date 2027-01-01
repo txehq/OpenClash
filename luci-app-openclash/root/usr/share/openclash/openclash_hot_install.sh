@@ -81,19 +81,14 @@ put() {
    fi
    mv -f "$2.oc_new" "$2" && cmp -s "$1" "$2"
 }
-# link <from> <to>: a hard link, or a copy where there can be none
-link() {
-   mkdir -p "${2%/*}"
-   ln "$1" "$2" 2>/dev/null || { cp -p "$1" "$2" 2>/dev/null && cmp -s "$1" "$2"; }
-}
-# put_data <from> <to>: the same as put for a data file: no space for a second copy of it is needed
+# copy <from> <to>: into $KEEP. Never a hard link: a core writes its geo files and rule providers in
+# place, and that would change the kept file too
+copy() { mkdir -p "${2%/*}" && cp -p "$1" "$2" 2>/dev/null && cmp -s "$1" "$2"; }
+# put_data <from> <to>: put for a file that may be kept in /tmp, from where there are no links
 put_data() {
-   cmp -s "$1" "$2" && return 0
-   mkdir -p "${2%/*}"
-   rm -f "$2.oc_new"
-   if ln "$1" "$2.oc_new" 2>/dev/null; then mv -f "$2.oc_new" "$2"
-   else rm -f "$2"; cp -p "$1" "$2" 2>/dev/null; fi
-   cmp -s "$1" "$2"
+   put "$1" "$2" && return 0
+   rm -f "$2"
+   cp -p "$1" "$2" 2>/dev/null && cmp -s "$1" "$2"
 }
 
 # the boot link, also when its target is gone for the moment
@@ -210,7 +205,7 @@ src() {
 
 # room: what the install needs at its worst moment, and where the data files go meanwhile
 room() {
-   local f s new kept="" copies=0 data=0 linked=0 code=0 freed disk_need tmp_need disk tmp mem
+   local f s new kept="" copies=0 data=0 code=0 freed disk_need tmp_need disk tmp mem
    new=$(echo "$NEW_FILES" | awk 'NF { n += int(($1 + 4095) / 4096) * 4 } END { print n + 0 }')
    if [ "$SOURCE" = keep ]; then
       copies=0; kept=$(home_files | sed "s#^#$HOME_DIR/#")
@@ -218,22 +213,21 @@ room() {
       copies=$({ src settings; for f in $(home_files); do is_setting "$f" && src "home/$f"; done; ls "$STATUS" /etc/config/firewall /etc/config/dhcp /etc/config/uhttpd /etc/config/ucitrack 2>/dev/null; } | kb_of)
       kept=$({ for f in $(home_files); do is_setting "$f" || src "home/$f"; done; s=$(src ui) && find "$s" -type f; })
       data=$(echo "$kept" | kb_of)
-      linked=$(echo "$kept" | on_upper | kb_of)
       code=$(code_files | kb_of)
    fi
-   # deleting a file that $KEEP links to frees nothing
-   freed=$(code_files | on_upper | kb_of 1)
-   [ "$SOURCE" = live ] && { linked=$((linked + freed)); freed=0; }
+   # opkg deletes the installed files before it unpacks the new ones. A file with a second link frees nothing
+   freed=$(on_upper < "$INFO/$PKG.list" 2>/dev/null | kb_of 1)
    disk=$(free_kb /etc) tmp=$(free_kb /tmp) mem=$(mem_kb)
-   disk_need=$((new + copies + data + code - linked - freed + DISK_SPARE)) tmp_need=$TMP_SPARE
-   [ "$disk_need" -lt "$DISK_SPARE" ] && disk_need=$DISK_SPARE
+   disk_need=$((new + copies + data + code - freed + DISK_SPARE)) tmp_need=$TMP_SPARE
+   # before opkg deletes anything there is the copy and the installed version
+   [ "$disk_need" -lt "$((copies + data + code + DISK_SPARE))" ] && disk_need=$((copies + data + code + DISK_SPARE))
    DATA_AT=disk
    if [ "$disk" -lt "$disk_need" ] && [ "$data" -gt 0 ]; then
-      # the data files and dashboards to /tmp instead, and no links to the code: then deleting them
-      # does free the space, but the installed version cannot be put back
+      # the data files and dashboards to /tmp instead, and no copy of the code: then the installed
+      # version cannot be put back
       DATA_AT=tmp
-      disk_need=$((disk_need - data - code))
-      [ "$disk_need" -lt "$DISK_SPARE" ] && disk_need=$DISK_SPARE
+      disk_need=$((new + copies - freed + DISK_SPARE))
+      [ "$disk_need" -lt "$((copies + DISK_SPARE))" ] && disk_need=$((copies + DISK_SPARE))
       tmp_need=$((tmp_need + data))
    fi
    say "space (kB): disk $disk free, $disk_need needed; /tmp $tmp free, $tmp_need needed; memory $mem available, $((MEM_SPARE + tmp_need - TMP_SPARE)) needed"
@@ -277,11 +271,11 @@ keep() {
       if is_setting "$f"; then
          mkdir -p "$KEEP.new/home/${f%/*}" && cp -p "$s" "$KEEP.new/home/$f" && cmp -s "$s" "$KEEP.new/home/$f" || return 1
       else
-         link "$s" "$data/home/$f" || return 1
+         copy "$s" "$data/home/$f" || return 1
       fi
    done
    if s=$(src ui) && { [ -d "$s/metacubexd" ] || [ -d "$s/zashboard" ] || [ -d "$s/yacd" ] || [ -d "$s/dashboard" ]; }; then
-      mkdir -p "$data/ui" && { cp -al "$s/." "$data/ui/" 2>/dev/null || { rm -rf "$data/ui"; mkdir -p "$data/ui"; cp -a "$s/." "$data/ui/"; }; } || return 1
+      mkdir -p "$data/ui" && cp -a "$s/." "$data/ui/" && [ "$(tree_sum "$s")" = "$(tree_sum "$data/ui")" ] || return 1
    fi
    # what opkg knows of the installed version
    mkdir "$KEEP.new/info" || return 1
@@ -293,11 +287,12 @@ keep() {
    if replaced; then
       for s in "$KEEP/info/$PKG".*rm*; do if [ -f "$s" ]; then cp -p "$s" "$KEEP.new/info/" || return 1; fi; done
    fi
-   # and its files, as links: with them roll_back can put the whole version back
+   # and its files: with them roll_back can put the whole version back
    if [ "$DATA_AT" = disk ] && [ "$SOURCE" = live ] && [ -f "$INFO/$PKG.list" ] && ! replaced; then
-      for f in $(code_files); do link "$f" "$KEEP.new/files$f" || return 1; done
-      cp -p "$0" "$KEEP.new/hot_install.sh" && cmp -s "$0" "$KEEP.new/hot_install.sh" || return 1
+      for f in $(code_files); do copy "$f" "$KEEP.new/files$f" || return 1; done
    fi
+   # for the next boot
+   cp -p "$0" "$KEEP.new/hot_install.sh" && cmp -s "$0" "$KEEP.new/hot_install.sh" || return 1
    # an install that was cut short may have taken the boot link away: then the switch in the
    # settings says what the user wants
    if boots || { [ "$SOURCE" = tmp ] && [ "$(uci -q -c "$KEEP.new" get settings.config.enable)" = 1 ]; } || { [ "$SOURCE" = restored ] && [ -f "$KEEP/boots" ]; }; then
@@ -355,6 +350,10 @@ restore() {
       if cp -al "$KEEP/data/ui/." "$UI.oc_new/" 2>/dev/null; then
          [ -e "$UI" ] && mv "$UI" "$UI.oc_old"
          mv "$UI.oc_new" "$UI" || drc=1
+      elif [ "$1" = all ] && [ ! -L "$KEEP/data" ]; then
+         # no space even for directories: the kept ones themselves, $KEEP is not needed after this
+         rm -rf "$UI.oc_new" "$UI"
+         mv "$KEEP/data/ui" "$UI" || drc=1
       else
          rm -rf "$UI.oc_new" "$UI"
          mkdir -p "$UI" && cp -a "$KEEP/data/ui/." "$UI/" 2>/dev/null || drc=1
@@ -375,7 +374,7 @@ restore() {
 }
 
 # roll_back: the version that was installed, whole: its files, the settings, and what opkg knows of it.
-# Every step is a link or a small copy, and nothing is removed from $KEEP: it can be cut off and run again
+# It goes on without free space, with links to the kept files, and can be cut off and run again
 roll_back() {
    local f
    [ -f "$KEEP/complete" ] && [ -d "$KEEP/files" ] && [ -s "$KEEP/info/$PKG.list" ] || return 1
@@ -399,37 +398,56 @@ guard() { # <pid> [plain]
    while kill -0 "$1" 2>/dev/null || pidof opkg >/dev/null; do sleep 1; done
    lock || return 1
    recover
-   if [ ! -f "$KEEP/complete" ]; then :
-   elif installed_whole; then { [ -f "$KEEP/restored" ] || restore; } && forget
+   if settled; then :
    elif roll_back; then
       forget
-      [ -z "$2" ] || { /etc/init.d/openclash enabled && /etc/init.d/openclash start; }
-   else cmp -s "$KEEP/settings" "$CONF" || return 1
+      [ -z "$2" ] || { /etc/init.d/openclash enabled && /etc/init.d/openclash start 9>&-; }
+   # with the package's default settings in place they are better left paused
+   else restore failed || return 1
    fi
    watchdogs CONT
+}
+# settled: there is nothing to roll back, and $KEEP is gone. Either it was never complete, or the new
+# version is whole, or someone has repaired the router since: then the settings are newer than the copy
+settled() {
+   if [ ! -f "$KEEP/complete" ]; then forget
+   elif ! interrupted && settings_ok "$CONF" && [ "$CONF" -nt "$KEEP/complete" ]; then
+      undo_scripts; repair_configs; repair_status; forget
+   elif installed_whole; then { [ -f "$KEEP/restored" ] || restore; } && forget
+   else return 1; fi
 }
 # installed_whole: opkg had finished with the new version, and so had its uci-defaults
 installed_whole() {
    ! interrupted && status_ok || return 1
    [ -f "$KEEP/restored" ] || [ "$(installed_version)" != "$(sed -n 's/^Version: //p' "$KEEP/info/$PKG.control" 2>/dev/null)" ]
 }
+# watch_over: starts both, before "keep" writes anything. The braces: a hook that was cut off is a syntax
+# error and does nothing
 watch_over() { # <pid> [plain]
-   [ -f "$KEEP/hot_install.sh" ] || return 0
-   printf '# put there by openclash_hot_install.sh: see "guard" in it\nfor d in %s %s.new %s.old; do\n   [ -f "$d/complete" ] && [ -f "$d/hot_install.sh" ] && { sh "$d/hot_install.sh" --boot; break; }\ndone\ntrue\n' "$KEEP" "$KEEP" "$KEEP" > "$KEEP/hook" &&
-      put "$KEEP/hook" "$HOOK" || return 1
+   local hook
+   hook=$(umask 077; mktemp /tmp/openclash_hook.XXXXXX) || return 1
+   cat > "$hook" <<EOF
+# put there by openclash_hot_install.sh: see "guard" in it
+{
+for d in $KEEP $KEEP.new $KEEP.old; do
+   if [ -f "\$d/complete" ] && [ -f "\$d/hot_install.sh" ]; then sh "\$d/hot_install.sh" --boot; break; fi
+done
+[ -n "\$(ls $KEEP/complete $KEEP.new/complete $KEEP.old/complete 2>/dev/null)" ] || rm -rf $KEEP $KEEP.new $KEEP.old
+true
+}
+EOF
+   put "$hook" "$HOOK" || { rm -f "$hook" "$HOOK"; return 1; }
+   rm -f "$hook"
    sync
-   setsid sh "$KEEP/hot_install.sh" --guard "$@" </dev/null >/dev/null 2>&1 9>&- &
+   setsid sh "$0" --guard "$@" </dev/null >/dev/null 2>&1 9>&- &
 }
 after_boot() {
    local links=1
    recover
-   [ -f "$KEEP/complete" ] || return 0
+   # the boot goes on when this fails
    boots || links=0
-   if installed_whole; then
-      { [ -f "$KEEP/restored" ] || restore; } && forget
-      return
-   fi
-   roll_back && forget || return 1
+   settled && return 0
+   roll_back && forget || { restore failed; return 1; }
    # the boot has read the list of links already
    [ "$links" = 1 ] || { boots && (sleep 20; /etc/init.d/openclash start) </dev/null >/dev/null 2>&1 & }
 }
@@ -542,11 +560,11 @@ install() {
    before=$(running) files_before=$(stamps)
    say "running cores (instance:pid):${before:- none}"
    say "open files (path:inode):${files_before:- none}"
+   watch_over $$ || die "refused, nothing was changed: $HOOK could not be written"
    keep || { rm -rf "$KEEP.new" "$KEEP_TMP.new"; die "refused, nothing was changed: the settings could not be copied to $KEEP"; }
 
    trap '' INT TERM
    echo "$NEW_FILES" | awk 'NF { print $2 }' > "$KEEP/new_files"
-   watch_over $$ || { forget; die "refused, nothing was changed: $HOOK could not be written"; }
    trap 'watchdogs CONT' EXIT
    watchdogs STOP
    if [ -f "$INFO/$PKG.control" ]; then
@@ -614,7 +632,7 @@ undo_scripts() {
 case "$1" in
    --check) IPK=$2; check; say "$VERSION can be installed" ;;
    # plain opkg, prerm of the installed package: refuse the upgrade or keep the settings
-   --keep) NEW_FILES=""; pick_source; room && keep && watch_over "$(pidof opkg | awk '{ print $1 }')" plain || exit 1 ;;
+   --keep) NEW_FILES=""; pick_source; room; p=$(pidof opkg | awk '{ print $1 }'); watch_over "${p:-$$}" plain && keep || exit 1 ;;
    --guard) guard "$2" "$3" ;;
    --boot) after_boot ;;
    # plain opkg, uci-defaults of the new package. opkg writes its list of packages after that: $KEEP stays until it has ended

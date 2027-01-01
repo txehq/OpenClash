@@ -89,7 +89,7 @@ define Package/$(PKG_NAME)/preinst
 	grep -qs 'openclash_hot_install.sh --keep' /usr/lib/opkg/info/luci-app-openclash.prerm-pkg /usr/lib/opkg/info/luci-app-openclash.prerm && [ -f /etc/openclash.keep/complete ] && ours=1
 	refuse() {
 		echo "luci-app-openclash: upgrade refused, nothing was deleted: $$1" >&2
-		[ -n "$$ours" ] && [ -f /etc/openclash.keep/hot_install.sh ] && exit 1
+		[ -n "$$ours" ] && [ -d /etc/openclash.keep/files ] && exit 1
 		rm -rf /tmp/openclash.bak /tmp/openclash /tmp/openclash_ui /tmp/pac /tmp/openclash_instances.bak
 		(while pidof opkg >/dev/null; do sleep 1; done
 		echo "$$files" > $$list.oc_new && [ "$$(cat $$list.oc_new)" = "$$files" ] && mv -f $$list.oc_new $$list || rm -f $$list.oc_new

@@ -8,7 +8,8 @@ allow "process uhttpd/*" "the released version restarts the web servers (prepare
 prepare() { hot_install "$RELEASE" && instance2_add && next_version "$PACKAGE" /work/next.ipk; }
 op() {
    put_package /work/next.ipk /tmp/next.ipk
-   on_router 300 'sums() { (cd /etc && find config openclash openclash_2 -type f ! -name "cache.db*" ! -path "*/history/*" -exec sha256sum {} + | sort -k 2; ls rc.d | grep openclash); }
+   # not config/firewall: the old postrm moves a section in it. The office compares its content
+   on_router 300 'sums() { (cd /etc && find config openclash openclash_2 -type f ! -path config/firewall ! -name "cache.db*" ! -path "*/history/*" -exec sha256sum {} + | sort -k 2; ls rc.d | grep openclash); }
       sums > /tmp/was
       opkg install /tmp/next.ipk || exit 1
       sums > /tmp/now; cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; grep -vxFf /tmp/now /tmp/was; exit 1; }

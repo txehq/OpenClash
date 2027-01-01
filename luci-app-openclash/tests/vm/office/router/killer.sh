@@ -29,6 +29,7 @@ kill_session() {
       [ "$p" = "$1" ] && { s=${s%/stat}; kill -9 "${s#/proc/}" 2>/dev/null; }
    done
 }
+guards() { pgrep -f 'sh .* --guard'; } # there is no pkill here
 ms() { awk '{ print int($1 * 1000) }' /proc/uptime; }
 phase() {
    if [ ! -f /etc/openclash.keep/complete ]; then echo "before the settings were kept, or after the end"
@@ -51,7 +52,7 @@ t0=$(ms); sh $HOT /tmp/next.ipk > /tmp/killer.log 2>&1 || { cat /tmp/killer.log;
 took=$(($(ms) - t0))
 echo "one upgrade takes $took ms"
 compare "after a complete upgrade" || exit 1
-bad=0 i=0 cut=0 alone=0
+bad=0 i=0 cut=0 alone=0 both=0
 while [ "$i" -lt "$N" ]; do
    i=$((i + 1)) ok=1
    ipk=/tmp/this.ipk; [ "$(version | grep -c _p99)" = 0 ] && ipk=/tmp/next.ipk
@@ -64,13 +65,13 @@ while [ "$i" -lt "$N" ]; do
    while [ "$(ms)" -lt $((t0 + at)) ]; do :; done
    sid=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{ print $4 }')
    if [ "$sid" = "$pid" ]; then
-      [ $((i % 2)) = 1 ] && pkill -9 -f /etc/openclash.keep/hot_install.sh
+      [ $((i % 2)) = 1 ] && g=$(guards) && kill -9 $g 2>/dev/null && both=$((both + 1))
       kill_session "$sid"; kill_session "$sid"; cut=$((cut + 1)); was=$(phase)
-      [ $((i % 2)) = 1 ] && pkill -9 -f /etc/openclash.keep/hot_install.sh
+      [ $((i % 2)) = 1 ] && kill -9 $(guards) 2>/dev/null
    else was="it had ended"; fi
    wait "$pid" 2>/dev/null
    if [ $((i % 2)) = 0 ] && [ "$sid" = "$pid" ]; then
-      s=0; while [ -n "$(pgrep -f /etc/openclash.keep/hot_install.sh)" ] && [ "$s" -lt 60 ]; do sleep 1; s=$((s + 1)); done
+      s=0; while [ -n "$(guards)" ] && [ "$s" -lt 60 ]; do sleep 1; s=$((s + 1)); done
       was="$was; the guard took $s s, $(version)"
       compare "left alone" || ok=0
       alone=$((alone + 1))
@@ -81,5 +82,5 @@ while [ "$i" -lt "$N" ]; do
    compare "run again" || ok=0
    if [ "$ok" = 1 ]; then echo "ok   kill $i at $at ms: $was"; else bad=$((bad + 1)); echo "BAD  kill $i at $at ms: $was"; fi
 done
-echo "killed $cut of $N runs, $alone of them left alone, $bad ended differently"
-[ "$bad" = 0 ] && [ "$cut" -ge $((N * 2 / 3)) ]
+echo "killed $cut of $N runs, $alone of them left alone, $both with the guard, $bad ended differently"
+[ "$bad" = 0 ] && [ "$both" -ge $((N / 4)) ] && [ "$cut" -ge $((N * 2 / 3)) ]
