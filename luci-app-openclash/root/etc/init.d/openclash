@@ -349,7 +349,7 @@ change_dnsmasq() {
    uci -q commit dhcp
    # instances 2..9 restart dnsmasq only when they changed something in it (TXE-13739)
    if [ -z "$OC_SFX" ] || [ "$1" = "1" ] || [ "$(dnsmasq_state)" != "$masq_state" ]; then
-      /etc/init.d/dnsmasq restart
+      /etc/init.d/dnsmasq restart || return
    fi
    dnsmasq_done
 } >/dev/null 2>&1
@@ -464,7 +464,7 @@ EOF
       fi
    fi
 
-   /etc/init.d/dnsmasq restart
+   /etc/init.d/dnsmasq restart && dnsmasq_done
 
 } >/dev/null 2>&1
 
@@ -1407,17 +1407,19 @@ set_firewall()
 # one firewall include per instance, firewall.openclash for instance 1, firewall.openclash_N for N;
 # the legacy ucitrack entry stays instance 1 only, instance N has /usr/share/ucitrack/luci-app-openclash_N.json
 # One instance at a time: instances starting together lost each other's options, and with an
-# include that has no path fw4 fails as a whole, so the router boots without a firewall (TXE-13739)
+# include that has no path fw4 fails as a whole, so the router boots without a firewall (TXE-13739).
+# The section is written only when it is not right: OpenWrt 24.10 has no /etc/config/ucitrack, and
+# its missing entry made every start of instance 1 delete and write the section anew
 mkdir -p /tmp/lock
 exec 885>/tmp/lock/openclash_firewall_uci.lock
 flock -x 885
-if [ -z "$(uci -q get firewall.$OC_SERVICE.path)" ] || { [ -z "$OC_SFX" ] && [ -z "$(uci -q get ucitrack.@openclash[-1].init)" ]; }; then
-   if [ -z "$OC_SFX" ]; then
-      uci -q delete ucitrack.@openclash[-1]
-      uci -q add ucitrack openclash
-      uci -q set ucitrack.@openclash[-1].init=openclash
-      uci -q commit ucitrack
-   fi
+if [ -z "$OC_SFX" ] && [ -f /etc/config/ucitrack ] && [ -z "$(uci -q get ucitrack.@openclash[-1].init)" ]; then
+   uci -q delete ucitrack.@openclash[-1]
+   uci -q add ucitrack openclash
+   uci -q set ucitrack.@openclash[-1].init=openclash
+   uci -q commit ucitrack
+fi
+if [ "$(uci -q get firewall.$OC_SERVICE.type)" != "script" ] || [ "$(uci -q get firewall.$OC_SERVICE.path)" != "/var/etc/openclash${OC_SFX}.include" ]; then
    uci -q delete firewall.$OC_SERVICE
    uci -q set firewall.$OC_SERVICE=include
    uci -q set firewall.$OC_SERVICE.type=script

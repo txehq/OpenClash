@@ -12,6 +12,7 @@
 #   stock     hot install over stock, a plain reinstall, a reboot: instance 1 as it was
 #   scale     instances 1 and 10..41 started at once, a reboot, some restarted and removed under
 #             open connections (an 8 vCPU, 4 GiB VM)
+#   reboots   REBOOTS (8) reboots with instances 1, 2 and 10, the firewall config checked each time
 #   update    an in-app update with instances 2, 10, 13, 20 and 21
 #   p1        the same from v0.48.002_p1 with instances 1 and 2
 set -uo pipefail
@@ -200,7 +201,7 @@ part_above9() {
    prep; hot_install
    a9 900 a01_default_limit a02_mixed a03_numbers a04_luci
    clients clients-of-seven 1 2 9 10 13 20 21
-   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2
+   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2 a18_no_rewrite
    clients clients-after-refusals 1 2 9 10 13 20 21
    a9 600 a08_remove_two
    clients clients-without-2 1 9 10 13 20 21
@@ -259,6 +260,24 @@ part_scale() {
       && result PASS open-connections "$OUT" || result FAIL open-connections "$OUT"
    many_clients clients-after-middle stable 5 60 "1,$(seq -s, 10 19),$(seq -s, 21 35),$(seq -s, 37 41)"
    a9 400 s05_fw4_reload
+}
+
+# REBOOTS reboots, each followed by a check of the whole firewall config
+part_reboots() {
+   prep; hot_install
+   a9 400 r01_setup
+   local k i boot ok=0 n=${REBOOTS:-8}
+   for k in $(seq 1 "$n"); do
+      boot=$(vm "cat /proc/sys/kernel/random/boot_id")
+      vm "sync; reboot" >/dev/null 2>&1
+      for i in $(seq 1 90); do sleep 2; [ "$(vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || echo "$boot")" != "$boot" ] && { boot=""; break; }; done
+      [ -z "$boot" ] || { echo "REBOOT $k: FAIL the VM did not reboot"; break; }
+      OUT=$(vm "$A9 r02_boot" 2>&1); echo "REBOOT $k: $(grep -E '^(PASS|FAIL)' <<< "$OUT" | head -1)"
+      grep -q '^PASS r02' <<< "$OUT" && ok=$((ok + 1))
+      # the next one starts from a whole config
+      grep -q '^PASS r02' <<< "$OUT" || vm "uci show firewall | grep openclash; uci set firewall.openclash=include; uci set firewall.openclash.type=script; uci set firewall.openclash.path=/var/etc/openclash.include; uci commit firewall"
+   done
+   [ "$ok" = "$n" ] && result PASS reboots "$ok of $n reboots with the whole firewall config" || result FAIL reboots "$ok of $n reboots with the whole firewall config"
 }
 
 part_update() {

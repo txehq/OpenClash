@@ -498,11 +498,61 @@ a17_dnsmasq_of_2() {
    nslookup www.apple.com 127.0.0.1 >/dev/null 2>&1 && fail "resolves without a resolv file: no test"
    /etc/init.d/openclash_2 stop >/dev/null 2>&1; sleep 2
    grep -q nameserver "$r" && nslookup www.apple.com 127.0.0.1 >/dev/null 2>&1 && pass "a stop of 2 repairs an empty resolv file" || fail "a stop of 2 leaves the empty resolv file"
+   [ ! -e /tmp/lock/openclash_2.dnsmasq ] && pass "no change is left marked as unfinished" || fail "a finished change is still marked as unfinished: the next start restarts dnsmasq for nothing"
    grep -q nameserver "$r" || /etc/init.d/network reload
    rm -rf /tmp/a17.bin
    : > /tmp/openclash.log; : > /tmp/openclash_2.log
    /etc/init.d/openclash start >/dev/null 2>&1; started 1 || fail "start of 1"
    /etc/init.d/openclash_2 start >/dev/null 2>&1; started 2 || fail "start of 2"
+}
+
+# ---------------------------------------------------------------------------------------
+# a18: a start does not write /etc/config/firewall again when its include is there: fw4 reading the
+# half-written section, or a second writer, leaves the router without a firewall
+a18_no_rewrite() {
+   T=a18
+   local n before bad=""
+   stamp() { ls -li --full-time /etc/config/firewall 2>/dev/null || { ls -li /etc/config/firewall; date -r /etc/config/firewall +%s; }; }
+   sleep 1
+   for n in 1 2 10; do
+      before=$(stamp); sleep 1
+      : > "/tmp/openclash$(sfx "$n").log"; "/etc/init.d/openclash$(sfx "$n")" restart >/dev/null 2>&1; started "$n" || fail "restart of $n"
+      [ "$(stamp)" = "$before" ] || bad="$bad $n"
+   done
+   [ -z "$bad" ] && pass "starts of 1, 2 and 10 leave /etc/config/firewall alone" || fail "a start rewrote /etc/config/firewall: instance$bad"
+   uci delete firewall.openclash.path; uci commit firewall
+   : > /tmp/openclash.log; /etc/init.d/openclash restart >/dev/null 2>&1; started 1 || fail "restart of 1"
+   [ "$(uci -q get firewall.openclash.path)" = /var/etc/openclash.include ] && fw4 print >/dev/null 2>&1 && pass "a start repairs an include without a path" || fail "include without a path not repaired"
+}
+
+# ---------------------------------------------------------------------------------------
+# r01, r02: the firewall config over many reboots (part reboots); with a package before instance
+# numbers above 9 only 1 and 2 run
+r01_setup() {
+   T=r01
+   local n list=2
+   if sh "$RS" settings >/dev/null 2>&1; then settings limit 20; list="2 10"; fi
+   for n in $list; do
+      [ -f "/etc/config/openclash_$n" ] || sh "$RS" add "$n" >/dev/null 2>&1 || fail "add $n"
+      configure "$n"; "/etc/init.d/openclash_$n" start >/dev/null 2>&1; started "$n" || fail "start $n"
+   done
+   sleep 5
+   uci show firewall > /etc/r.before
+   fw4 print >/dev/null 2>&1 && [ "$(grep -c "openclash.*\.path=" /etc/r.before)" = "$(existing | wc -l)" ] && pass "instances $(echo $(existing)) run, firewall config complete: $(wc -l < /etc/r.before) lines" || fail "setup: $(grep openclash /etc/r.before)"
+}
+r02_boot() { # after one reboot
+   T=r02
+   local i=0 out bad=""
+   # until the starts are over: a core each, or on a package with the boot link fault no more starts
+   while [ "$i" -lt 90 ]; do
+      if ps w | grep -qE '[o]penclash(_[0-9]+)? (boot|start|restart|reload)'; then i2=0; else i2=$((${i2:-0} + 1)); [ "$i2" -ge 4 ] && [ "$(cut -d. -f1 /proc/uptime)" -gt 25 ] && break; fi
+      sleep 1; i=$((i + 1))
+   done
+   uci show firewall > /tmp/r.after
+   cmp -s /etc/r.before /tmp/r.after || bad="config: $(changed /etc/r.before /tmp/r.after | tr '\n' ' ')"
+   fw4 print >/dev/null 2>&1 || bad="$bad; fw4 does not render"
+   nft list chain inet fw4 input >/dev/null 2>&1 || bad="$bad; no firewall loaded"
+   [ -z "$bad" ] && pass "firewall config unchanged, fw4 renders and is loaded; services: $(services | tr '\n' ' ')." || fail "$bad"
 }
 
 # ---------------------------------------------------------------------------------------
@@ -620,7 +670,8 @@ s05_fw4_reload() { # as when WAN comes up: until every instance has all its rule
    lines_of_all() { nft list table inet fw4 | awk '{ while (match($0, /oc[0-9]+_|\[oc[0-9]+\]/)) { k = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", k); c[k]++; $0 = substr($0, RSTART + RLENGTH) } } /openclash_mangle|openclash_excl/ { c[1]++ } END { for (k in c) print k ":" c[k] }' | sort -n; }
    before=$(lines_of_all); pids=$(pidof clash)
    t0=$(date +%s)
-   fw4 -q reload >/dev/null 2>&1
+   fw4 -q reload >/dev/null 2>&1 || fail "fw4 reload failed"
+   [ "$(lines_of_all)" != "$before" ] || fail "the reload wiped no rules: no test"
    echo "fw4 reload returned after $(($(date +%s) - t0)) s"
    while [ "$i" -lt 200 ]; do now=$(lines_of_all); [ "$now" = "$before" ] && break; sleep 1; i=$(($(date +%s) - t0)); done
    [ "$now" = "$before" ] && [ "$(pidof clash)" = "$pids" ] && pass "every instance has all its rules $(($(date +%s) - t0)) s after a full fw4 reload, same cores" || fail "after $i s: $(echo $now)"
@@ -687,4 +738,4 @@ u03_boot() { # after the reboot: 21 has no boot link, so it stays down; the othe
 }
 
 for t in "$@"; do "$t"; done
-case "$1" in [asu][0-9]*) echo "DONE failures=$FAILS" ;; esac
+case "$1" in [arsu][0-9]*) echo "DONE failures=$FAILS" ;; esac

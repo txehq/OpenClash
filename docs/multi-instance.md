@@ -342,6 +342,11 @@ those from 10 up reload in the background (their cores keep running), so the las
 all others. Until its rules are back, an instance's clients are not proxied. A `stop` or
 `remove` waits for a reload of that instance that is under way.
 
+Instances from 10 up add their rules in a few nft transactions, one instance at a time. Measured
+on the test VM (8 vCPUs) with instances 1 and 10 to 41: started at once, all work after about
+80 s; after a reboot, about 65 s after the kernel starts. The 33 cores and the system use about
+430 MiB. The cores use little memory there because their configs are small; large rule sets need more.
+
 After a plain package upgrade, and after an update in the app, enabled instances from 10 up
 start one after another, those below 10 at the same time as before.
 

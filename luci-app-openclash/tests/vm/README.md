@@ -85,6 +85,7 @@ Five more containers on the same setup, in parallel; `above9.sh <package> <part.
 | stock | hot install over stock, plain reinstall, reboot: instance 1 as before, the limit 9; then instances 2 to 9 started together five times: no firewall include is lost |
 | p1 | stock to v0.48.002_p1 (pinned) with instances 1 and 2, then the same three steps with this package, and one procd service per instance after the reboot |
 | update | the updater of the installed package installs a later version (this package with another version number, served by `release/curl-stub.sh`) with instances 2, 10, 13, 20 and 21: same settings, files, boot links and numbers; a disabled instance stays off; then a reboot |
+| reboots (only when named) | `REBOOTS` reboots (8) with instances 1, 2 and 10, each followed by a comparison of the whole firewall config; several VMs at once with different `OC_VM_PREFIX` |
 | scale | instances 1 and 10 to 41 (8 vCPUs, 4 GiB VM): started at once, a reboot, three restarted and two removed while every client holds an open stream, a full fw4 reload. Each client has its own exit (`inside/scale-clients.py`). Prints times and memory |
 
 To look at the dashboards in a browser: `run.sh --keep <package>` prints container a's port

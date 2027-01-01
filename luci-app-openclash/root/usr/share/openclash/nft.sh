@@ -183,19 +183,22 @@ oc_nft_run()
 # each ran alone: the init script adds rules for sets that exist only with some settings
 oc_nft_flush()
 {
-   local m="$OC_NFT_QUEUE.batch" out bad line
+   local m="$OC_NFT_QUEUE.batch" out bad line n
    [ -n "$OC_NFT_QUEUE" ] && [ -s "$OC_NFT_QUEUE" ] || return 0
    oc_nft_map < "$OC_NFT_QUEUE" > "$m"
    : > "$OC_NFT_QUEUE"
    while [ -s "$m" ]; do
       out=$(oc_nft_run -f "$m" 2>&1) && break
-      bad=$(echo "$out" | sed -n "s|^$m:\([1-9][0-9]*\):[^ ]* Error:.*|\1d|p" | sort -u)
-      if [ -z "$bad" ]; then
+      bad=$(echo "$out" | sed -n "s|^$m:\\([1-9][0-9]*\\):[^ ]* Error:.*|\\1d|p" | sort -u)
+      # a syntax error can be reported on a later line than its own
+      case "$out" in *"syntax error"*) bad="" ;; esac
+      n=$(wc -l < "$m")
+      [ -z "$bad" ] || sed -i "$bad" "$m"
+      if [ "$(wc -l < "$m")" -ge "$n" ]; then
          # no line to blame: one by one
          while read -r line; do oc_nft_run "$line" < /dev/null; done < "$m"
          break
       fi
-      sed -i "$bad" "$m"
    done
    rm -f "$m"
 }
