@@ -14,7 +14,8 @@
 //   - The daemon makes one call of a method for an instance at a time, and starts no other while
 //     one hangs. So a call that ignores ctx costs that engineer their network: a read counts as
 //     unknown, after one that changes something nothing else is done for them, and while
-//     Gate.Set hangs on closing nothing but stopping the core cuts them off.
+//     Gate.Set hangs on closing nothing but stopping the core cuts them off. Gate.Set is counted
+//     for each access on its own (see Gate).
 //   - Calls that change something for one engineer come one after another. Those of Gate are the
 //     exception: they come at any time and must not wait for any other call. Closing can come
 //     while opening still runs.
@@ -26,9 +27,11 @@
 //     may open, or stay open, because the daemon is not there to close it (see Network).
 //
 // On its start the daemon takes over what it finds. An engineer stays open without any call
-// that changes something when the boot is the same, Gate.IsOpen and Network.Inspect
+// that changes something when the boot is the same, Gate.State and Network.Inspect
 // say so, Instances.Inspect gives the process and configuration recorded when the network was opened,
-// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked. So
+// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked, but for
+// one case: when a reload was cut off and only the configuration differs, the working profile is
+// loaded again with the network open. So
 // these must look at the router, not at what the part remembers, and give an error when in doubt.
 package backend
 
@@ -52,22 +55,49 @@ type Running struct {
 	// the same boot, such as the process id with its start time.
 	Process string
 	// Config is a fingerprint of the configuration this process has loaded: numbers, profile
-	// and settings, without the rules of package rules and without proxy choices.
+	// and settings, without the rules of package rules and without proxy choices. It is empty
+	// when that is not known for certain, such as after a Load that was cut off.
 	Config string
 }
+
+// Version names one of the two profiles an instance can have on disk. A reload goes: Prepare the
+// new one, Load it, check it, then Keep it, or Load the working one again. Until Load nothing
+// changes for the engineer, and with Load the core keeps running and the gate stays open.
+type Version string
+
+const (
+	// Working is the last profile that passed every check. Only Keep replaces it.
+	Working Version = "working"
+	// New is what Prepare has made last. Nothing uses it but a call that names it.
+	New Version = "new"
+)
+
+// ErrRestart is the answer of Load when the running core cannot take the profile in place. Load has
+// then changed nothing. The daemon closes the gate and calls Restart.
+var ErrRestart = errors.New("the core has to restart for this")
 
 // Instances controls OpenClash instances 10 and up. The numbers in the allocation are the
 // daemon's decision: ports, mark, route table and fake-IP pool are written as given.
 //
 // A core that is started again without the daemon, by procd or by hand, must come up with the
-// configuration and rules last applied, or not at all. No instance starts by itself at boot.
+// working profile and the rules last applied, or not at all. No instance starts by itself at boot.
 type Instances interface {
 	// Ensure creates the instance, stopped, or corrects its settings.
 	Ensure(ctx context.Context, a numbering.Alloc) error
-	// Start returns once the core answers. A healthy core keeps its process.
+	// Start returns once the core answers on the working profile. A healthy core that has loaded
+	// it keeps its process; one that has loaded another is restarted. The gate is closed.
 	Start(ctx context.Context, a numbering.Alloc) error
-	// Reload restarts the core on the current profile.
-	Reload(ctx context.Context, a numbering.Alloc) error
+	// Load puts a profile into the running core while the engineer's traffic passes. The process
+	// stays the same, and so do the connections as far as the core allows. The company and
+	// personal rules go in together with the profile, in one step: there is no moment without
+	// them, and the rejected ranges (see Rules) hold all the time. Node choices stay where the
+	// profile still has the group and the node.
+	// New connections may fail for a moment; the daemon allows 10 seconds for it.
+	// Return nil only when the core answers and has loaded exactly this. After an error the
+	// daemon asks Inspect what is loaded. Return ErrRestart rather than restart anything.
+	Load(ctx context.Context, a numbering.Alloc, v Version, s rules.Set) error
+	// Restart starts the core again on a profile, whether it runs or not. The gate is closed.
+	Restart(ctx context.Context, a numbering.Alloc, v Version) error
 	Stop(ctx context.Context, a numbering.Alloc) error
 	// Healthy is a quick check: nil when the core runs and answers.
 	Healthy(ctx context.Context, a numbering.Alloc) error
@@ -77,18 +107,39 @@ type Instances interface {
 	Remove(ctx context.Context, a numbering.Alloc) error
 }
 
-// Gate says whether an engineer's traffic may pass, and nothing else: one element in a set of the
+// Access is what an engineer's network may reach. A higher one allows more.
+type Access int
+
+const (
+	// Blocked is nothing at all: suspended, being deleted, or not set up yet.
+	Blocked Access = iota
+	// PortalOnly is the portal, with the DHCP and DNS it needs, and no internet or office service:
+	// stopped, starting, or something is wrong, and the person can see what.
+	PortalOnly
+	// Open adds the engineer's own instance and the office allow-list.
+	Open
+)
+
+func (a Access) String() string { return [...]string{"blocked", "portal only", "open"}[a] }
+
+// Gate says what an engineer's traffic may reach, and nothing else: one element in a set of the
 // feature's firewall table, for example. It is the only thing that cuts a person off at once, so
 // it is small, local and fast, and needs nothing of the other parts.
 type Gate interface {
-	// Set opens or closes the gate. Closing ends all internet and office traffic of the network
-	// and its connections. Opening lets the network reach its own instance and the office
-	// allow-list. current must be asked after every wait, under the same lock as the write: when
-	// it says false, something newer was decided, and Set must change nothing and return
-	// ErrStale. current is quick and never waits.
-	Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error
-	// IsOpen looks at the router. It changes nothing.
-	IsOpen(ctx context.Context, a numbering.Alloc) (bool, error)
+	// Set changes the access. Going down ends at once what is no longer allowed, open connections
+	// too: to PortalOnly those to the internet and the office, to Blocked all. For a network that
+	// does not exist, Blocked and PortalOnly succeed and change nothing.
+	//
+	// A call for another access can come while one for the same gate still runs or hangs, one of
+	// each at most. It must not wait for that one, but for the gate's own lock, and nobody may hold
+	// that lock while they wait for something: a suspend blocks also while the call of a stop hangs.
+	//
+	// current must be asked after every wait, under the same lock as the write: when it says
+	// false, something newer was decided, and Set must change nothing and return ErrStale. current
+	// is quick and never waits.
+	Set(ctx context.Context, a numbering.Alloc, access Access, current func() bool) error
+	// State looks at the router. It changes nothing. A network that does not exist is Blocked.
+	State(ctx context.Context, a numbering.Alloc) (Access, error)
 }
 
 // ErrStale is the answer of Gate.Set when current says false.
@@ -98,8 +149,8 @@ var ErrStale = errors.New("something newer was decided for this gate")
 // instance's core sends itself leaves from the router, not from the engineer's interface:
 // the filter must keep that away from private networks as well (see Rules).
 //
-// Blocked and open are states of the kernel, not of a program. While the daemon is down:
-//   - a blocked network stays blocked and an open one stays as limited as it was. No timer,
+// The access is a state of the kernel, not of a program. While the daemon is down:
+//   - a blocked network stays blocked, and another one stays as limited as it was. No timer,
 //     lease or helper process is needed to keep the filter in force;
 //   - an open network leads only into its own instance and to the allow-list. When the core
 //     dies or is replaced there is no internet, never another way out;
@@ -107,7 +158,7 @@ var ErrStale = errors.New("something newer was decided for this gate")
 //     table is removed all the same, the networks have no forwarding left;
 //   - after a boot no engineer network exists or forwards anything until the daemon opens it.
 type Network interface {
-	// Ensure creates the VLAN interface, DHCP and filter. The gate of a new network is closed;
+	// Ensure creates the VLAN interface, DHCP and filter. The gate of a new network is Blocked;
 	// that of one that exists stays as it is.
 	Ensure(ctx context.Context, a numbering.Alloc) error
 	// Inspect reports whether interface, addresses and filter are complete and exactly as Ensure
@@ -145,10 +196,16 @@ type WiFi interface {
 
 // Profiles turns a subscription link into an instance's profile.
 type Profiles interface {
-	// Import fetches the link, takes proxies, groups and rules from it and stores the
-	// result for the instance. On failure the last working profile stays.
-	Import(ctx context.Context, a numbering.Alloc, link secret.Text) error
-	// ExitIP returns the address the internet sees for the running instance.
+	// Prepare fetches the link, takes proxies, groups and rules from it, has a core test the
+	// result without running it, and stores it as New. It touches neither the running core nor
+	// the working profile, and the gate may be open. After an error New must not be used.
+	Prepare(ctx context.Context, a numbering.Alloc, link secret.Text) error
+	// Keep makes New the working profile, in one step that a crash cannot cut in half. The daemon
+	// calls it once the checks have passed, and for the first profile of an instance before the
+	// first start. When it has been done already, it succeeds.
+	Keep(ctx context.Context, a numbering.Alloc) error
+	// ExitIP returns the address the internet sees for the running instance. It asks by name
+	// through the core, so it fails when the core's DNS or its exit does not work.
 	ExitIP(ctx context.Context, a numbering.Alloc) (string, error)
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -145,6 +146,19 @@ func (e *Engine) Health(ctx context.Context, eng *store.Engineer) string {
 		return store.Unhealthy
 	}
 	return store.Online
+}
+
+// SameExit names everyone else online with this engineer's exit address, which should be their own.
+// It is for administrators only.
+func (e *Engine) SameExit(p *store.Engineer) []string {
+	names := []string{}
+	for _, o := range e.Store.Get().Engineers {
+		if o.ID != p.ID && p.ExitIP != "" && o.ExitIP == p.ExitIP && o.State == store.Online && p.State == store.Online {
+			names = append(names, o.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func (e *Engine) healthy(ctx context.Context, limit time.Duration, p *store.Engineer) error {

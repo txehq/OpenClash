@@ -248,6 +248,40 @@ func (r *rig) noSecrets() {
 	}
 }
 
+// Administrators see who shares an exit address, for as long as it is so. The portal never names
+// another engineer.
+func TestSameExit(t *testing.T) {
+	r := newRig(t)
+	ids := map[string]string{}
+	for _, n := range []string{"alex", "blake", "casey"} {
+		ids[n] = r.add(n)
+	}
+	same := func(name, want string) {
+		t.Helper()
+		got := r.want(r.send(r.admin, "GET", "/v1/engineers/"+ids[name], ""), 200, "")
+		if fmt.Sprint(got.body["same_exit"]) != want || got.body["state"] != "online" {
+			t.Errorf("%s: %s, want %s", name, got.raw, want)
+		}
+	}
+	same("alex", "[]")
+	err := r.st.Update(func(s *store.State) error {
+		s.Engineers[ids["blake"]].ExitIP = s.Engineers[ids["alex"]].ExitIP
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	same("alex", "[blake]")
+	same("blake", "[alex]")
+	same("casey", "[]")
+	me := r.want(r.send(r.portal, "GET", "/v1/me", "", r.session("alex")...), 200, "")
+	if strings.Contains(me.raw, "blake") || strings.Contains(me.raw, "same_exit") {
+		t.Errorf("the portal says %s", me.raw)
+	}
+	r.done(r.send(r.admin, "POST", "/v1/engineers/"+ids["blake"]+"/stop", ""))
+	same("alex", "[]")
+}
+
 // TestPortalRoutes goes through every portal route and every code of the design.
 func TestPortalRoutes(t *testing.T) {
 	r := newRig(t)
