@@ -6,14 +6,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+
+	"github.com/txehq/OpenClash/office/internal/store"
 )
 
 // algorithms are the only signatures accepted, whatever the issuer announces. Shared-key
@@ -43,17 +48,31 @@ type Verifier struct {
 	issuer, clientID string
 	client           *http.Client
 	now              func() time.Time
-	started          time.Time
+	file             string // used is kept here, so that a restart does not forget it
 
 	mu      sync.Mutex
 	keys    oidc.KeySet
 	fetched time.Time
-	used    map[[32]byte]time.Time // tokens already exchanged, until they expire
+	used    map[string]time.Time // hashes of the tokens already exchanged, and their expiry
+	broken  error                // file could not be read
 }
 
-func New(issuer, clientID string, now func() time.Time) *Verifier {
-	return &Verifier{issuer: issuer, clientID: clientID, now: now, started: now().Truncate(time.Second),
-		client: &http.Client{Timeout: 10 * time.Second}, used: map[[32]byte]time.Time{}}
+// keepUsed is how long a used token is remembered after it expired: a router without a
+// battery may start with a clock that is behind.
+const keepUsed = 7 * 24 * time.Hour
+
+// New makes a verifier that remembers used tokens in file.
+func New(issuer, clientID, file string, now func() time.Time) *Verifier {
+	v := &Verifier{issuer: issuer, clientID: clientID, file: file, now: now,
+		client: &http.Client{Timeout: 10 * time.Second}, used: map[string]time.Time{}}
+	b, err := os.ReadFile(file)
+	if err == nil {
+		err = json.Unmarshal(b, &v.used)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		v.broken = err
+	}
+	return v
 }
 
 // keySet remembers whether verifying failed because the keys could not be fetched.
@@ -145,6 +164,9 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 	if v.issuer == "" || v.clientID == "" {
 		return Claims{}, fmt.Errorf("%w: issuer and client_id are not set", ErrUnavailable)
 	}
+	if v.broken != nil { // without the list a used token could pass again
+		return Claims{}, fmt.Errorf("%w: the list of used tokens cannot be read: %v", ErrUnavailable, v.broken)
+	}
 	if nonce == "" {
 		return invalid("no nonce was given")
 	}
@@ -173,10 +195,6 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 	if err := tok.Claims(&c); err != nil {
 		return invalid("the claims cannot be read")
 	}
-	// used is empty after a restart; a token from before it may have been used already
-	if tok.IssuedAt.Before(v.started) {
-		return invalid("it was issued before this service started")
-	}
 	if tok.Subject == "" {
 		return invalid("it has no subject")
 	}
@@ -184,11 +202,12 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 		return invalid("it was issued to another client")
 	}
 	// the nonce, not the text of the token: that can be re-encoded without breaking it
-	key := sha256.Sum256([]byte(tok.Issuer + "\x00" + tok.Subject + "\x00" + tok.Nonce))
+	sum := sha256.Sum256([]byte(tok.Issuer + "\x00" + tok.Subject + "\x00" + tok.Nonce))
+	key := hex.EncodeToString(sum[:])
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	for k, exp := range v.used {
-		if exp.Before(v.now()) {
+		if exp.Add(keepUsed).Before(v.now()) {
 			delete(v.used, k)
 		}
 	}
@@ -196,5 +215,12 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 		return invalid("it was used before")
 	}
 	v.used[key] = tok.Expiry
+	b, err := json.Marshal(v.used)
+	if err == nil {
+		err = store.WriteFile(v.file, b, func(string) {})
+	}
+	if err != nil {
+		return Claims{}, fmt.Errorf("%w: the list of used tokens cannot be written: %v", ErrUnavailable, err)
+	}
 	return Claims{tok.Issuer, tok.Subject, c.Email, c.EmailVerified}, nil
 }

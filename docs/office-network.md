@@ -118,8 +118,8 @@ have undone the earlier ones.
 - An administrator enters a work email. At the first sign-in a verified email that matches binds
   the profile to the issuer and subject of the token. From then on only these count.
 - The portal passes the ID token to `oc-officed`, which checks signature, algorithm (RS256 or
-  ES256), issuer, audience, expiry and nonce, and accepts each token once, and none from before its own
-  start. It answers with a
+  ES256), issuer, audience, expiry and nonce, and accepts each token once, also across
+  restarts. It answers with a
   random session handle. Each later call carries the handle, and the daemon finds the engineer
   from it. The portal never names an engineer, so a portal that was taken over cannot pick
   another person.
@@ -189,7 +189,7 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
   files, release the slot. A failed step leaves the person blocked and the slot reserved until a
   retry succeeds. The sign-in account and shared settings are never deleted.
 - When blocking the traffic fails, the core is still stopped and, for suspend and delete, the
-  Wi-Fi password still turned off.
+  Wi-Fi password still turned off. The block is repeated every minute until it works.
 - These three do not wait for an operation that is running for the person: they cancel it.
 - What stays after a deletion is a log for 90 days: who, by whom, when, the action and its result.
   No link, password, rule or profile.

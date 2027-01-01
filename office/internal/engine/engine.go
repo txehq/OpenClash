@@ -73,6 +73,7 @@ type Engine struct {
 	admit  sync.Mutex // held while an operation is decided and written
 	locks  locks
 	heavy  chan struct{}
+	access sync.Mutex // held from setting an office allow-list until it is the stored one
 
 	// RetryEvery is the pause before a failed reconciliation runs again.
 	RetryEvery time.Duration
@@ -127,7 +128,10 @@ func (e *Engine) Start() error {
 		if e.ctx.Err() != nil || len(e.Backends.Missing()) > 0 {
 			return
 		}
-		if err := e.storedAccess(e.ctx); err != nil {
+		e.access.Lock()
+		err := e.storedAccess(e.ctx)
+		e.access.Unlock()
+		if err != nil {
 			e.Logger.Error("the office allow-list could not be set", "error", e.scrub(err.Error()))
 		}
 		for id, eng := range e.Store.Get().Engineers {
@@ -666,10 +670,48 @@ func (e *Engine) cutOff(eng *store.Engineer, wifi bool) string {
 	if err := errors.Join(blocked, stopped, off); err != nil {
 		e.Logger.Error("not cut off completely", "engineer", eng.ID, "error", e.scrub(err.Error()))
 	}
-	if blocked != nil && stopped != nil {
-		return "; the network may still be open: retry"
+	note := ""
+	if blocked != nil {
+		// the office allow-list does not go through the core
+		note = "; the network may still be open: this is repeated until it works"
+		e.blockLater(eng.ID)
 	}
-	return ""
+	if off != nil {
+		note += "; the Wi-Fi password may still work"
+	}
+	return note
+}
+
+// blockLater repeats a block that failed until it works or the person is not to be blocked
+// any more. An operation that runs meanwhile does its own block.
+func (e *Engine) blockLater(engineer string) {
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		for {
+			select {
+			case <-time.After(e.RetryEvery):
+			case <-e.ctx.Done():
+				return
+			}
+			ctx, unlock, err := e.locks.acquire(e.ctx, engineer)
+			if err != nil {
+				return
+			}
+			p := eng(e, engineer)
+			if p == nil || p.State == store.Online || p.State == store.SetupIncomplete {
+				unlock()
+				return
+			}
+			ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+			err = e.Backends.Network.Block(ctx, p.Alloc)
+			cancel()
+			unlock()
+			if err == nil {
+				return
+			}
+		}
+	}()
 }
 
 // closeAfter makes sure that an operation that did not get to its end leaves no open network.

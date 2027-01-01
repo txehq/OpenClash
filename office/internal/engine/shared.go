@@ -85,6 +85,10 @@ func stale() error {
 // runShared runs the steps of a shared operation two at a time and goes on after a
 // failure. A "select" step comes first and alone.
 func (e *Engine) runShared(op *store.Op) {
+	if op.Kind == officeAccess {
+		e.access.Lock()
+		defer e.access.Unlock()
+	}
 	var mu sync.Mutex
 	failed := false
 	one := func(i int) (ok bool) {

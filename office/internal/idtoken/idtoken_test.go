@@ -16,6 +16,8 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -154,7 +156,7 @@ func TestVerify(t *testing.T) {
 		"empty":                    {"", "n1", "malformed"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			v := New(iss.URL, "office", func() time.Time { return now })
+			v := New(iss.URL, "office", filepath.Join(t.TempDir(), "used.json"), func() time.Time { return now })
 			got, err := v.Verify(context.Background(), c.token, c.nonce)
 			if strings.HasPrefix(name, "good") || strings.HasPrefix(name, "unverified") {
 				if err != nil || got.Subject != "s1" || got.Issuer != iss.URL || got.EmailVerified != strings.HasPrefix(name, "good") {
@@ -175,7 +177,7 @@ func TestVerify(t *testing.T) {
 	}
 
 	t.Run("a token works once", func(t *testing.T) {
-		v := New(iss.URL, "office", func() time.Time { return now })
+		v := New(iss.URL, "office", filepath.Join(t.TempDir(), "used.json"), func() time.Time { return now })
 		if _, err := v.Verify(context.Background(), good, "n1"); err != nil {
 			t.Fatal(err)
 		}
@@ -184,14 +186,27 @@ func TestVerify(t *testing.T) {
 		}
 	})
 	t.Run("not again after a restart", func(t *testing.T) {
-		v := New(iss.URL, "office", func() time.Time { return now.Add(time.Minute) })
-		if _, err := v.Verify(context.Background(), good, "n1"); !errors.Is(err, ErrInvalid) {
-			t.Errorf("a token from before the start was accepted: %v", err)
+		file := filepath.Join(t.TempDir(), "used.json")
+		clock := func() time.Time { return now }
+		if _, err := New(iss.URL, "office", file, clock).Verify(context.Background(), good, "n1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(iss.URL, "office", file, clock).Verify(context.Background(), good, "n1"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("a token used before the restart was accepted: %v", err)
+		}
+		if b, _ := os.ReadFile(file); strings.Contains(string(b), "n1") || strings.Contains(string(b), "s1") {
+			t.Errorf("the file holds more than hashes: %s", b)
+		}
+		if err := os.WriteFile(file, []byte("{broken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(iss.URL, "office", file, clock).Verify(context.Background(), good, "n1"); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("accepted without the list of used tokens: %v", err)
 		}
 	})
 	t.Run("issuer down", func(t *testing.T) {
 		clock := now
-		v := New(iss.URL, "office", func() time.Time { return clock })
+		v := New(iss.URL, "office", filepath.Join(t.TempDir(), "used.json"), func() time.Time { return clock })
 		iss.down = true
 		defer func() { iss.down = false }()
 		if _, err := v.Verify(context.Background(), good, "n1"); !errors.Is(err, ErrUnavailable) {
@@ -203,7 +218,7 @@ func TestVerify(t *testing.T) {
 		}
 	})
 	t.Run("not configured", func(t *testing.T) {
-		if _, err := New("", "", time.Now).Verify(context.Background(), good, "n1"); !errors.Is(err, ErrUnavailable) {
+		if _, err := New("", "", filepath.Join(t.TempDir(), "used.json"), time.Now).Verify(context.Background(), good, "n1"); !errors.Is(err, ErrUnavailable) {
 			t.Error(err)
 		}
 	})

@@ -914,15 +914,18 @@ func TestNoSecretGetsOut(t *testing.T) {
 
 // When the firewall cannot be changed, a stop, suspend or delete still cuts the person off
 // by every other means: a stopped core has no way to the internet.
+// The office allow-list does not go through the core, so the block is repeated until it works.
 func TestFailedBlockStillCutsOff(t *testing.T) {
 	for _, kind := range []string{"stop", "suspend", "delete"} {
 		r := open(t, t.TempDir(), true)
+		r.e.RetryEvery = 30 * time.Millisecond
 		id := r.create("Alex", false)
 		a := r.st.Get().Engineers[id].Alloc
 		r.fail("Network.Block", "nft does not answer")
 		op := r.do(id, kind)
 		o := r.wait(op)
-		if o.State != store.Blocked && o.State != store.Failed || !strings.Contains(o.Steps[0].Message, "nft does not answer") {
+		if o.State != store.Blocked && o.State != store.Failed || !strings.Contains(o.Steps[0].Message, "nft does not answer") ||
+			!strings.Contains(o.Steps[0].Message, "may still be open") {
 			t.Errorf("%s: %+v", kind, o)
 		}
 		r.router.Edit(func(w *fake.World) {
@@ -933,7 +936,15 @@ func TestFailedBlockStillCutsOff(t *testing.T) {
 				t.Errorf("%s: Wi-Fi enabled = %v", kind, w.WiFi[id].Enabled)
 			}
 		})
+		if !r.openNet(id) {
+			t.Fatalf("%s: the test needs a network that is still open", kind)
+		}
 		r.fail("Network.Block", "")
+		for end := time.Now().Add(3 * time.Second); r.openNet(id); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: the block is not repeated", kind)
+			}
+		}
 		if _, err := r.e.Retry(id, "admin"); err != nil {
 			t.Fatal(err)
 		}

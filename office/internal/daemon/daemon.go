@@ -99,7 +99,7 @@ func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, lo
 	defer e.Close()
 	servers := []*http.Server{
 		server(onlyOwner(api.Admin(e)), log),
-		server(api.Portal(e, idtoken.New(cfg.Issuer, cfg.ClientID, time.Now)), log),
+		server(api.Portal(e, idtoken.New(cfg.Issuer, cfg.ClientID, filepath.Join(p.state, "used-tokens.json"), time.Now)), log),
 	}
 	failed := make(chan error, len(servers))
 	go func() { failed <- servers[0].Serve(admin) }()
