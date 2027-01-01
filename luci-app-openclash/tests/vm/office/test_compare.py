@@ -445,6 +445,13 @@ class Rules(Case):
         self.differs("broken tcp past Clash: 2x from +1.0 s to +2.0 s: x", "broken tcp past Clash: 1x from +20.0 s to +20.0 s: x",
                      probes={"tcp past Clash": probe(breaks=[(21, "x"), (22, "x"), (40, "x")])})
 
+    def test_end_waits_for_a_silent_probe(self):
+        from probes import may_end
+        self.assertTrue(may_end(100, 100.1, [100, 99.9]))
+        self.assertFalse(may_end(100, 100.1, [100, 99.5]))
+        self.assertFalse(may_end(100, 109.9, [109.8, 99.5]))
+        self.assertTrue(may_end(100, 110.1, [110, 99.5]))
+
     def test_every_gap_is_reported(self):
         self.differs("gap tcp past Clash: 2.0", "gap tcp past Clash: 3.0", probes={"tcp past Clash": probe(gaps=[(22, 24), (30, 33)])})
 

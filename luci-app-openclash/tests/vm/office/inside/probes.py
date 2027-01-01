@@ -184,8 +184,15 @@ class Probe(threading.Thread):
                 self.rx.append(now())
 
 
+def may_end(asked, t, last):
+    """may the probes stop, asked to at <asked>? last: each one's last answer. One that is silent at that
+    moment gets up to 10 s, which tells a moment without an answer from traffic that does not come back"""
+    return t - asked > 10 or all(t - x < 0.3 for x in last)
+
+
 def main(client, out):
-    stop = lambda: os.path.exists(out + ".stop")
+    ended, asked = threading.Event(), None
+    stop = ended.is_set
     mine = {}
     for name, (c, kind, host, port, detail) in PROBES.items():
         if c == client:
@@ -193,9 +200,12 @@ def main(client, out):
     for p in mine.values():
         p.start()
     open(out + ".started", "w").close()
-    while not stop():
+    while asked is None or not may_end(asked, now(), [p.rx[-1] if p.rx else 0 for p in mine.values()]):
         time.sleep(0.2)
+        if asked is None and os.path.exists(out + ".stop"):
+            asked = now()
     end = now()
+    ended.set()
     with open(out + ".tmp", "w") as f:
         json.dump({n: {"kind": p.kind, "start": p.start_at, "end": end, "sent": p.sent, "rx": p.rx,
                        "breaks": p.breaks, "answers": p.answers} for n, p in mine.items()}, f)

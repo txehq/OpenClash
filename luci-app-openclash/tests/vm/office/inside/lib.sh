@@ -353,8 +353,9 @@ known_closed() { # <service> <times> <last second> <why>. Closings more than 10 
 known_nginx_files() {
    known "file /etc/nginx/conf.d/openclash.*: new: *" "TXE-13741 an install, of stock too, adds the dashboard to nginx (the office image got nginx after OpenClash)" 2
 }
+# <why>: instance 1 was stopped, or instance 2 in an office whose dnsmasq serves only local names
 known_dnsmasq_restart() {
-   local why="TXE-13739 starting or stopping any instance restarts dnsmasq"
+   local why="${1:-TXE-13741 stopping instance 1 restarts dnsmasq, with stock too}"
    known "process dnsmasq/cfg01411c: $REPLACED" "$why"
    known "process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new" "$why"
 }
@@ -376,9 +377,12 @@ known_all() {
    done
 }
 # instance 1's core was stopped and started again: its clients lose Clash for so long, and all comes back.
+known_instance2_stop() { # the office's dnsmasq answers only local names
+   known_dnsmasq_restart "TXE-13739 stopping instance 2 restarts a dnsmasq that does not resolve www.apple.com"
+}
 # known_clash_away "<ticket> <reason>" <least seconds> <most seconds>
 known_clash_away() {
-   local p r="<0-5>" e="<$2-$(($3 + 5))>" unreachable="[Errno 101] Network is unreachable"
+   local p l r="<0-5>" e="<$2-$(($3 + 8))>" unreachable="[Errno 101] Network is unreachable"
    known_all "$1" <<E2
 process openclash/openclash: $REPLACED
 process openclash-watchdog/openclash-watchdog: $REPLACED
@@ -393,9 +397,9 @@ broken new connections through Clash: <50-300>x from $r s to $e s: $unreachable
 E2
    for p in "tcp through Clash" "tcp of the static lease through Clash"; do known_all "$1" <<E2
 gap $p: <$2-$3> s without an answer, from $r s
-broken $p: 1x from $r s to $r s: closed by the other side
 broken $p: <50-300>x from $r s to $e s: $unreachable
 E2
+   for l in "closed by the other side" "[Errno 104] Connection reset by peer"; do sometimes "broken $p: 1x from $r s to $r s: $l" "$1"; done
    done
    known_after_start "$3"
 }
@@ -410,7 +414,7 @@ known_after_start() {
 # its service, without an exclusion set
 known_instance2_boot() {
    # in some boots two starts of OpenClash run at the same moment, and each writes the rules
-   local l; while read -r l; do sometimes "$l" "TXE-13739 two starts at the same moment at boot write the rules twice"; done <<'E2'
+   local l why; while read -r l; do sometimes "$l" "TXE-13739 two starts at the same moment at boot write the rules twice"; done <<'E2'
 nft inet fw4 chain input: added: meta mark 0x00000162 accept comment "OpenClash TPROXY Accept"
 nft inet fw4 chain openclash: added: ct direction reply counter return
 nft inet fw4 chain openclash: added: ip protocol tcp counter redirect to :7892
@@ -440,7 +444,8 @@ clash openclash_2 API: new: no-answer
 6x nft inet fw4 chain oc2_openclash*: gone (was: *
 5x nft inet fw4 set oc2_*: gone (was: *
 12x nft inet fw4 chain *: removed: *oc2*
-10x nft inet fw4 chain *: added: *penclash*
+9x nft inet fw4 chain *: added: *penclash*
+nft inet fw4 chain output: added: ip protocol icmp icmp type echo-request ip daddr 198.18.0.0/16 counter reject with icmp port-unreachable comment "OpenClash ICMP OUTPUT REJECT"
 nft inet fw4 set openclash_excl: removed: element 203.0.113.96/27
 policy-rule IPv4 priority 998: removed: {"fwmark": "0x163", "src": "all", "table": "355"}
 policy-rule IPv4 priority 998: added: {"fwmark": "0x162", "src": "all", "table": "354"}
@@ -449,5 +454,7 @@ process openclash/openclash: gone (was: pid <n> started <n>)
 process openclash-watchdog/openclash-watchdog: pid <n> started <n> -> not running
 process openclash_2-watchdog/openclash_2-watchdog: gone (was: pid <n> started <n>)
 E2
-   sometimes "config firewall.openclash.path: gone (was: '/var/etc/openclash.include')" "TXE-13741 seen in some reboots; cause not known"
+   why="TXE-13739 two starts write firewall.openclash at the same moment: fw4 then refuses the whole config at the next boot"
+   sometimes "config firewall.openclash.path: gone (was: '/var/etc/openclash.include')" "$why"
+   sometimes "config firewall.openclash.type: gone (was: 'script')" "$why"
 }

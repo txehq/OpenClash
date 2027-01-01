@@ -1,7 +1,7 @@
 # instance 2 restarted, then its source ranges applied again
 proves instance-restarted ranges-applied
 instance2_restart_allow "instance 2 is restarted"
-known_dnsmasq_restart
+known_instance2_stop
 prepare() { hot_install "$PACKAGE" && instance2_add; }
 op() {
    instance2_restart
