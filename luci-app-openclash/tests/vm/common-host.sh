@@ -10,6 +10,9 @@ BASE_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089
 APK_IMAGE=alpine:edge@sha256:2dea97a48e36f00d50cb2bb9dda99384da355affd1e2041e85dcf20321d9cc83
 IMAGE=oc-vm-host:$(sha256sum "$VMD/inside/provision.sh" | cut -c1-12)
 LABEL="oc-vm=$OCVM_DIR"
+# container names start with the state directory's name (default oc-vm), so that setups in
+# different directories run side by side
+OC_VM_PREFIX=${OC_VM_PREFIX:-$(basename "$OCVM_DIR")}
 # each VM: OC_VM_CPUS vCPUs and OC_VM_MEM MiB; its container is capped at 3/4 of the vCPUs
 # and the VM's memory plus 512 MiB
 OC_VM_CPUS=${OC_VM_CPUS:-2}

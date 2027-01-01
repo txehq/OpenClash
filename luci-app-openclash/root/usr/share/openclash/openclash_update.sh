@@ -345,7 +345,7 @@ openclash_service_running() {
 
 stop_openclash_before_install() {
    local n
-   for n in 2 3 4 5 6 7 8 9; do
+   for n in $(oc_instance_list | sed 1d); do
       [ -f "/etc/config/openclash_$n" ] && [ -e "/etc/init.d/openclash_$n" ] && /etc/init.d/openclash_$n stop >/dev/null 2>&1
    done
    if ! openclash_service_running; then
@@ -463,11 +463,18 @@ if [ "$(uci -q get openclash.config.enable)" = "1" ]; then
       restart_flag=1
    fi
 fi
-for n in 2 3 4 5 6 7 8 9; do
-   if [ -f "/etc/config/openclash_$n" ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ]; then
+for n in $(oc_instance_list | sed 1d); do
+   if [ "$n" -le 9 ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ]; then
       (/etc/init.d/openclash_$n restart >/dev/null 2>&1 &)
    fi
 done
+# those from 10 up may be many: one after another, after the same chain of the new package's
+# uci-defaults, and only what that left down
+(flock -x 886
+for n in $(oc_instance_list); do
+   [ "$n" -ge 10 ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ] && ! oc_core_running "$n" && \
+      /etc/init.d/openclash_$n restart 886>&-
+done) >/dev/null 2>&1 886>/tmp/lock/openclash_start_extra.lock &
 dec_job_counter_and_restart "$restart_flag"
 del_update_lock
 EOF

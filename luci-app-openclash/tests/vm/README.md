@@ -8,6 +8,7 @@ directory builds that setup from nothing, on remote-dev or any Linux host with D
 ```
 bash luci-app-openclash/tests/vm/up.sh                 # build the setup (idempotent; --rebuild for a new stock image)
 bash luci-app-openclash/tests/vm/run.sh <package.ipk>  # all tests; exit 0 only if every check passed
+bash luci-app-openclash/tests/vm/above9.sh <package.ipk>  # instance numbers above 9 (TXE-13739), same exit rule
 bash luci-app-openclash/tests/vm/down.sh               # remove exactly what up.sh and run.sh made
 ```
 
@@ -71,7 +72,23 @@ A run takes about 25 minutes, set by part a: on stock, `updater-source.sh`'s upd
 real `opkg update` per case, which fails behind the test exits, and retries it. `up.sh` on a
 clean host takes about 2 minutes.
 
+Container names start with the name of `$OCVM_DIR`, so setups in different directories do not
+remove each other's containers. Two runs at once on one setup need a different `OC_VM_PREFIX` each.
+
+## above9.sh
+
+Five more containers on the same setup, in parallel; `above9.sh <package> <part...>` runs some:
+
+| part | checks |
+|---|---|
+| above9 | hot install over stock, then `multi-instance/run-above9.sh` with instances 1, 2, 9, 10, 13, 20 and 21 running together (2 GiB VM): numbers, LuCI, refusals, settings, no catch-all, a full fw4 reload, a stop during it, one procd service per instance (again after the reboot), dnsmasq left alone, removal of 2. Between them a client of each instance asks DNS and fetches a page: the fake-ip must be of its own instance's range and the page come through its own exit. Last a plain reinstall (backup and restore) and a reboot, each with every number unchanged |
+| stock | hot install over stock, plain reinstall, reboot: instance 1 as before, the limit 9; then instances 2 to 9 started together five times: no firewall include is lost |
+| p1 | stock to v0.48.002_p1 (pinned) with instances 1 and 2, then the same three steps with this package, and one procd service per instance after the reboot |
+| update | the updater of the installed package installs a later version (this package with another version number, served by `release/curl-stub.sh`) with instances 2, 10, 13, 20 and 21: same settings, files, boot links and numbers; a disabled instance stays off; then a reboot |
+| reboots (only when named) | `REBOOTS` reboots (8) with instances 1, 2 and 10, each followed by a comparison of the whole firewall config; several VMs at once with different `OC_VM_PREFIX` |
+| scale | instances 1 and 10 to 41 (8 vCPUs, 4 GiB VM): started at once, a reboot, three restarted and two removed while every client holds an open stream, a full fw4 reload. Each client has its own exit (`inside/scale-clients.py`). Prints times and memory |
+
 To look at the dashboards in a browser: `run.sh --keep <package>` prints container a's port
 (`127.0.0.1:<port>` on remote-dev); `ssh -N -L 19090:127.0.0.1:<port> remote-dev`, then open
 `http://127.0.0.1:19090/ui/metacubexd/` and `/ui/zashboard/` (backend `127.0.0.1:19090`, secret
-from `uci get openclash.config.dashboard_password` on the VM). Then `docker rm -f oc-vm-a oc-vm-b oc-vm-c`.
+from `uci get openclash.config.dashboard_password` on the VM). Then `docker rm -f` the three containers it named.

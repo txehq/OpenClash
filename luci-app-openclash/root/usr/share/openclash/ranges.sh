@@ -8,7 +8,7 @@
 #
 # What is live-applied, and what a start or a firewall reload generates (set_firewall calls
 # apply-ranges at its end, so both go through the same code):
-# - instance N (2..9) and an instance 1 with source CIDRs guard their prerouting rules with
+# - instance N (from 2) and an instance 1 with source CIDRs guard their prerouting rules with
 #   the set <pfx>openclash_src (and openclash_src6); its elements are the UCI list.
 # - instance 1 without source CIDRs serves every source. While another instance exists
 #   (/etc/config/openclash_N), it gets the sets openclash_excl and openclash_excl6 and, as
@@ -55,11 +55,7 @@ oc_v6() { for c in "$@"; do case "$c" in *:*) echo "$c" ;; esac; done; }
 
 # instances that exist: 1 and every N with a UCI file
 oc_ranges_instances() {
-   local n
-   echo 1
-   for n in 2 3 4 5 6 7 8 9; do
-      [ -f "/etc/config/openclash_$n" ] && echo "$n"
-   done
+   oc_instance_list
 }
 
 oc_others_exist() {
@@ -78,14 +74,17 @@ oc_inst_up() {
 }
 
 # instance 1 serves every source (no guard set) and is up, or is setting up its firewall
-# (OC_RANGES_INST1_START=1 from its set_firewall, before it adds its rules)
+# (OC_RANGES_INST1_START=1 from its set_firewall, before it adds its rules). Its core runs then:
+# an apply-ranges of another instance in that moment must not delete the exclusion sets its
+# rules are about to name, or those rules fail and it serves nobody (TXE-13739)
 oc_inst1_catch_all() {
    oc_has_set openclash_src && return 1
-   [ "$OC_RANGES_INST1_START" = 1 ] || oc_inst_up 1
+   [ "$OC_RANGES_INST1_START" = 1 ] || oc_inst_up 1 || \
+      { [ -z "$(oc_cidrs 1)" ] && [ ! -e /tmp/lock/openclash.stopped ] && [ -n "$(oc_core_pids 1)" ]; }
 }
 
-# what the live source sets of the up instances 2..9 hold, one element per line
-# instance n (2..9) rebuilds its rules: its core runs, but its source set is gone (revert_firewall
+# what the live source sets of the up instances but 1 hold, one element per line
+# instance n (not 1) rebuilds its rules: its core runs, but its source set is gone (revert_firewall
 # of a reload or of a fw4 reload, until set_firewall adds it again), and it is not stopping for
 # good (its stop writes /tmp/lock/openclash_n.stopped before its rules go, its next start
 # removes it). Its UCI sources stay excluded from instance 1 meanwhile: its core still serves
@@ -227,7 +226,7 @@ oc_guard_rules() { # <instance> <guard: src|excl>
    for c in dstnat mangle_prerouting forward input; do
       oc_rnft -a list chain inet fw4 "$c" 2>/dev/null | awk -v c="$c" -v n="$1" -v re="$re" "$OC_GUARD_AWK"'
          /# handle/ && !/^[ \t]*chain / {
-            if (n == 1) { if ($0 !~ /[Oo]pen[Cc]lash/ || $0 ~ /\[oc[2-9]\]|oc[2-9]_/) next }
+            if (n == 1) { if ($0 !~ /[Oo]pen[Cc]lash/ || $0 ~ /\[oc[0-9]+\]|oc[0-9]+_/) next }
             else if (index($0, "[oc" n "]") == 0 && index($0, "oc" n "_") == 0) next
             h = $0; sub(/.*# handle /, "", h)
             t = $0; sub(/ # handle.*/, "", t); sub(/^[ \t]+/, "", t)
@@ -323,7 +322,7 @@ oc_apply_ranges_batch() {
 }
 
 apply_ranges() {
-   local batch rc=0 n errs elems=1
+   local batch rc=0 n errs elems=1 up=""
    [ -n "$OC_RANGES_NFT" ] && command -v fw4 >/dev/null 2>&1 || return 0
    oc_rnft list table inet fw4 >/dev/null 2>&1 || return 0
    exec 886>"/tmp/lock/openclash_ranges.lock" 2>/dev/null
@@ -331,13 +330,14 @@ apply_ranges() {
    # lists that fail the overlap check of a start (for an up instance) leave the elements of
    # the source sets alone; instance 1's exclusions still follow what the up instances serve
    for n in $(oc_ranges_instances); do
-      oc_inst_up "$n" || continue
-      errs=$(lua /usr/share/openclash/openclash_instance.lua check "$n" 2>&1 | grep -i 'source\|serves every') || continue
-      [ -n "$errs" ] || continue
+      oc_inst_up "$n" && up="$up $n"
+   done
+   [ -n "$up" ] && errs=$(lua /usr/share/openclash/openclash_instance.lua check $up 2>&1 | grep -i 'source\|serves every')
+   if [ -n "$errs" ]; then
       echo "$errs" >&2
       elems=0
       rc=1
-   done
+   fi
    [ "$elems" = 0 ] && echo "apply-ranges: source CIDRs refused, the source sets keep their elements" >&2
    batch="/tmp/openclash_ranges.$$.nft"
    OC_RANGES_ELEMS=$elems oc_apply_ranges_batch > "$batch"

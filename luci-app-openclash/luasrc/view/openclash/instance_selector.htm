@@ -89,7 +89,7 @@
 			document.getElementById('oc-instance-remove').classList.toggle('oc-hidden', current === 1);
 			document.getElementById('oc-instance-add').disabled = !data.next_free;
 			// the server falls back to instance 1 for a cookie naming a removed instance
-			var m = document.cookie.match(/(?:^|;\s*)oc_instance=(\d)/);
+			var m = document.cookie.match(/(?:^|;\s*)oc_instance=(\d+)/);
 			if (m && Number(m[1]) !== current) setCookie(current);
 		}
 
