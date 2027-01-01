@@ -7,11 +7,20 @@
 [ "$(df -kP /etc | awk 'END { print $(NF-2) + 0 }')" -ge 512 ] || { echo "luci-app-openclash: the disk is full, nothing was set up" >&2; exit 1; }
 
 #what the preinst kept on the disk before the postrm of stock or v0.48.002_p1 deleted everything. Looked at
-#before anything here writes the settings: ones written long after that copy are the user's, and stay. The
-#touch: if this is cut short, what it has written by then is not
+#before anything here writes the settings: what was changed long after that copy is the user's, and stays. Not
+#while the settings are the package's own, whatever their date: then that copy is the only one. The touch: if
+#this is cut short, what it has written by then is not the user's
+oc_legacy_stale() {
+	local f
+	grep -qs "^config openclash 'config'" /etc/config/openclash && ! cmp -s /etc/config/openclash /usr/share/openclash/res/default.uci || return 1
+	for f in $(find /etc/config/openclash* /etc/openclash/custom /etc/openclash/overwrite /etc/openclash/config /etc/openclash_[1-9]*/custom /etc/openclash_[1-9]*/overwrite /etc/openclash_[1-9]*/config -type f 2>/dev/null | tr ' ' '?'); do
+		[ "$(date -r "$f" +%s)" -gt "$(($(date -r /etc/openclash.legacy/complete +%s) + 600))" ] && return 0
+	done
+	return 1
+}
 OC_LEGACY=""
 if [ "$OC_HOT_INSTALL" != "1" ] && [ ! -f "/etc/openclash.keep/complete" ] && [ -f "/etc/openclash.legacy/complete" ]; then
-	if grep -qs "^config openclash 'config'" /etc/config/openclash && [ "$(date -r /etc/config/openclash +%s)" -gt "$(($(date -r /etc/openclash.legacy/complete +%s) + 600))" ]; then
+	if oc_legacy_stale; then
 		echo "luci-app-openclash: the settings are newer than those kept by an unfinished upgrade, which are now in /etc/openclash.legacy.old" >&2
 		rm -rf /etc/openclash.legacy.old && mv /etc/openclash.legacy /etc/openclash.legacy.old
 	else
@@ -32,8 +41,8 @@ oc_put() {
 }
 #oc_put_all <dir> <dir>: every file below the first, the links too
 oc_put_all() {
-	(cd "$1" && find . -type d) | while read -r f; do mkdir -p "$2/$f"; done
-	(cd "$1" && find . -type l) | while read -r f; do cp -af "$1/$f" "$2/$f"; done
+	(cd "$1" && find . -type d) | while read -r f; do mkdir -p "$2/$f" || exit 1; done || return 1
+	(cd "$1" && find . -type l) | while read -r f; do cp -af "$1/$f" "$2/$f" || exit 1; done || return 1
 	(cd "$1" && find . -type f) | while read -r f; do oc_put "$1/$f" "$2/${f#./}" || exit 1; done
 }
 
@@ -354,6 +363,13 @@ fi
 
 #extra instances copied aside by preinst/prerm (TXE-12019, docs/multi-instance.md)
 [ -d /tmp/openclash_instances.bak ] && sh /usr/share/openclash/openclash_instance.sh restore >/dev/null 2>&1
+#an instance without its service or its boot link is not back: the kept copy stays, and this runs again
+for d in ${OC_LEGACY:+"$OC_LEGACY"/[1-9]*/}; do
+	n=$(basename "$d")
+	[ "$n" != 1 ] && [ -f "${d}uci" ] || continue
+	[ -f "/etc/config/openclash_$n" ] && [ -x "/etc/init.d/openclash_$n" ] && { [ ! -f "${d}enabled" ] || "/etc/init.d/openclash_$n" enabled; } ||
+		{ echo "luci-app-openclash: instance $n could not be put back, its settings are in ${d%/}" >&2; exit 1; }
+done
 #everything is back
 sync
 [ -z "$OC_LEGACY" ] || { rm -f "$OC_LEGACY/complete"; rm -rf "$OC_LEGACY"; }

@@ -449,7 +449,10 @@ Then run the install again.
 killed just then, with any package, can leave it cut off, and then opkg installs nothing. When the helper's
 own opkg was killed, the kept copy comes back. Otherwise the helper makes the missing entries anew, from
 the files opkg has for each package (`/usr/lib/opkg/info`) and the list of the firmware
-(`/rom/usr/lib/opkg/status`), and says which. So on a router where opkg says "Missing new line
+(`/rom/usr/lib/opkg/status`), and says which. They lose three notes: when the package was installed,
+whether you or the firmware installed it, and whether it was held back from upgrades (`opkg flag hold`;
+set that again). While another opkg is at work the helper waits for it, for up to a minute, and then
+refuses. So on a router where opkg says "Missing new line
 character at end of file", run the helper, with `--check` too.
 
 **Instances above 9** stay when the new package knows them. One that knows only 1 to 9 (v0.48.002_p1)
@@ -474,8 +477,7 @@ settings (the first install over stock adds `/etc/nginx/conf.d/openclash.conf`),
 
 It is an explicit opt-in, not what `opkg install` does, because only the
 installed package's scripts decide what an upgrade stops: the new package cannot
-reach them, and a reinstall of the same version (0.48.002 over 0.48.002) looks
-like a removal to package scripts. Plain opkg keeps upstream's behaviour.
+reach them. Plain opkg stops the cores, as upstream's package does.
 
 The running cores keep the code and rules they were started with; the new code
 applies at each instance's next start, restart or firewall reload. Run the
@@ -487,8 +489,8 @@ debug ring buffer in `/tmp/shm`, a sparse file mapped into memory. When it touch
 that has no memory yet and `/tmp` is full, the kernel sends it SIGBUS, and the death of process
 1 is a kernel panic (`Attempted to kill init! exitcode=0x00000007`). Adding and removing 150
 services on stock OpenWrt 24.10.3 with 0 kB left in `/tmp`, and no package being installed, is
-enough; with 4 MB left nothing happens. The old installer filled `/tmp` with its backups. The
-helper keeps its copies on the disk and refuses with less than 8 MB left in `/tmp`.
+enough; with 4 MB left nothing happened. v0.48.002_p1's hot install filled `/tmp` with its backups and
+left them there, with every core running. The helper keeps its copies on the disk and refuses with less than 8 MB left in `/tmp`.
 
 **Rolling back to upstream's package** with the helper exits 0 and keeps the cores running, but
 upstream's own `uci-defaults` restarts uhttpd and reloads nginx, which closes the open
@@ -507,12 +509,12 @@ upstream 0.48.002 or from v0.48.002_p1:
 | too little disk space | refused | refused, and OpenClash is started again | refused, and OpenClash is started again |
 | too little space in `/tmp` | refused | refused when the old scripts' copy is incomplete, but those scripts fill `/tmp` first, which can restart the router | settings are kept on the disk |
 | killed or power cut half-way | the installed version comes back by itself | OpenClash is off, but all settings are on the disk, in `/etc/openclash.legacy`: run the helper, which finishes the install with them | the installed version comes back by itself |
-| `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked, and the settings are only in `/tmp` meanwhile | a removal for the package scripts: not checked, and the settings are only in `/tmp` meanwhile |
+| `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked, and the settings are only in `/tmp` meanwhile | treated like an upgrade: refused without space, and the installed version comes back by itself |
 
 `/etc/openclash.legacy` is made by the new package's `preinst`: copies of the settings and homes of all
 instances, only for root, with links to the cores. It is removed when the install is complete. An
-upgrade that has no room for it is refused. If the settings have been changed long after it was made,
-they stay, and it becomes `/etc/openclash.legacy.old`: it holds subscription links and passwords, so
+upgrade that has no room for it is refused. If the settings, custom lists, overwrites or profiles of any
+instance have been changed more than ten minutes after it was made, what is there stays, and it becomes `/etc/openclash.legacy.old`: it holds subscription links and passwords, so
 delete it when you don't need it.
 
 So use the helper from the new package, above all for the first upgrade. The in-app updater of
@@ -524,7 +526,8 @@ The in-app updater installs this fork's own releases, never upstream's package: 
 [releases.md](releases.md).
 
 Since TXE-13744 a plain opkg upgrade keeps the settings in `/etc/openclash.keep`, and `postrm`
-deletes nothing. What follows is for a reinstall, and for an upgrade from an earlier version.
+deletes nothing; the same goes for `--force-reinstall`. What follows is for an upgrade from an earlier
+version.
 
 An opkg upgrade or reinstall runs the package's `postrm`, which deletes every
 file of the app, extra instances included. As upstream does for instance 1,

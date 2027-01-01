@@ -37,11 +37,18 @@ fi
 
 f=/usr/share/openclash/openclash_update.sh
 db() { echo "$(grep -c '^Package: ' "$STATUS") $(tail -n 1 "$STATUS")"; }
-entries > /tmp/was; whole=$(db) cut=0 n=0
+entries > /tmp/was; whole=$(db) cut=0 n=0 busy=0
 while [ "$n" -lt 20 ] && [ "$cut" -lt 5 ]; do
    n=$((n + 1)) inode=$(ls -i "$f")
    setsid sh /tmp/oc-hot.sh /tmp/next.ipk > /tmp/o 2>&1 < /dev/null &
-   while [ "$(ls -i "$f" 2>/dev/null)" = "$inode" ]; do :; done
+   hot=$!
+   while [ "$(ls -i "$f" 2>/dev/null)" = "$inode" ] && kill -0 "$hot" 2>/dev/null; do :; done
+   if [ "$(ls -i "$f" 2>/dev/null)" = "$inode" ]; then
+      # the guard of the last round may still hold the lock
+      grep -q "another install is running" /tmp/o || { cat /tmp/o; fail "the install ended before it replaced anything"; }
+      busy=$((busy + 1)); [ "$busy" -lt 10 ] || fail "another install is running, for ever"
+      n=$((n - 1)); sleep 1; continue
+   fi
    # in short steps, until the list is cut short
    killall -STOP opkg 2>/dev/null
    while [ "$(db)" = "$whole" ] && killall -CONT opkg 2>/dev/null && killall -STOP opkg 2>/dev/null; do :; done

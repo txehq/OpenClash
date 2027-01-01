@@ -50,7 +50,8 @@ note_package() {
 
 # known_away <times> <latest second it begins> <least s> <most s>: instance 1's clients without Clash
 known_away() {
-   local w="TXE-13741 plain opkg stops the core, and it starts again" b="from <0-$2> s" e="<1-$(($2 + $4 + 15))>" d="dns answers to the probe dns through AdGuard Home, mosdns and Clash" p
+   # after the second time the single failures of known_after_start may follow without a pause
+   local w="TXE-13741 plain opkg stops the core, and it starts again" b="from <0-$2> s" e="<1-$(($2 + $4 + 15 + ($1 - 1) * 70))>" d="dns answers to the probe dns through AdGuard Home, mosdns and Clash" p
    known "$d: rcode 2, $b" "$w" "1-$1"
    known "$d: rcode 0 198.18.<0-1>, from <5-$(($2 + $4))> s" "$w" "0-$1"
    known "gap udp through Clash: <$3-$4> s without an answer, $b" "$w" "$1"
@@ -76,6 +77,24 @@ E
    known_away "${2:-1}" "${3:-8}" 13 30
    known_after_start 25
    [ "$1" != two ] || instance2_restart_allow "plain opkg restarts the instances"
+}
+# When two instances start again, the one that is ready first comes first in the firewall.
+# rules_moved: allows that, and rules_keep before with rules_same after the operation show that the rules
+# are the same but for their order. rules_same proves "same-rules"
+rules_moved() {
+   local p
+   for p in forward input output srcnat dstnat "mangle_*" "nat_*"; do allow "nft inet fw4 chain $p: *" "the same rules in another order"; done
+   for p in 354 355; do
+      allow "policy-rule IPv4 priority 99*: *\"table\": \"$p\"*" "the same rule in another place"
+      allow "policy-rule IPv4 priority 99*: gone*\"table\": \"$p\"*" "the same rule in another place"
+   done
+}
+RULES='{ nft list table inet fw4 | sed "s/counter packets [0-9]* bytes [0-9]*/counter/"; ip rule | sed "s/^[0-9]*://"; } | sort'
+rules_keep() { on_router 60 "$RULES > /root/rules"; }
+rules_same() {
+   prove same-rules on_router 60 "$RULES > /root/rules.now
+      cmp /root/rules /root/rules.now || { grep -vxFf /root/rules /root/rules.now; echo ---; grep -vxFf /root/rules.now /root/rules; exit 1; }
+      echo \"the same \$(wc -l < /root/rules) firewall and policy rules\"; rm /root/rules /root/rules.now"
 }
 # known_old_postrm <latest second>: the postrm of stock and of v0.48.002_p1 reloads nginx
 known_old_postrm() {

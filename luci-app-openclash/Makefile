@@ -78,15 +78,19 @@ define Package/$(PKG_NAME)/preinst
 #! /bin/sh
 	# TXE-13744: openclash_hot_install.sh has checked the space and kept the settings
 	[ "$$OC_HOT_INSTALL" = 1 ] && exit 0
+	# --force-reinstall is a removal and an installation: here, in the prerm and in the postrm it is treated
+	# as the upgrade that it is for the user. Not when it finishes an upgrade that was cut short: then the
+	# settings are in /etc/openclash.legacy
+	for p in $$(pidof opkg); do tr '\0' '\n' < /proc/$$p/cmdline 2>/dev/null | grep -q '^--force[-_]reinstall$$' && [ ! -f /etc/openclash.legacy/complete ] && PKG_UPGRADE=1; done
 	# refuse <reason>: an upgrade with plain opkg stops here, before the installed version's postrm
 	# deletes the settings. Its prerm may have stopped OpenClash already: start it again after opkg.
 	# opkg takes the files that both versions have out of the installed one's list, and leaves it so
 	list=/usr/lib/opkg/info/luci-app-openclash.list
 	files=$$(cat $$list 2>/dev/null)
 	# ours: the prerm of this version or a later one has just kept everything on the disk, and its
-	# guard puts that back when opkg ends without having installed
+	# guard puts that back when opkg ends without having installed. Copies in /tmp are older than that
 	ours=""
-	grep -qs 'openclash_hot_install.sh --keep' /usr/lib/opkg/info/luci-app-openclash.prerm-pkg /usr/lib/opkg/info/luci-app-openclash.prerm && [ -f /etc/openclash.keep/complete ] && ours=1
+	[ -f /etc/openclash.keep/plain ] && [ -f /etc/openclash.keep/complete ] && ours=1 && rm -rf /tmp/openclash.bak /tmp/openclash /tmp/openclash_ui /tmp/pac /tmp/openclash_instances.bak
 	refuse() {
 		echo "luci-app-openclash: upgrade refused, nothing was deleted: $$1" >&2
 		[ -n "$$ours" ] && [ -d /etc/openclash.keep/files ] && exit 1
@@ -107,13 +111,20 @@ define Package/$(PKG_NAME)/preinst
 		free=$$(df -kP /etc | awk 'END { print $$(NF-2) + 0 }')
 		# legacy: the copy that is made below, of all but the cores
 		legacy=/etc/openclash.legacy copies=0
-		# settings that were written long after an earlier copy are the user's
-		[ -f $$legacy/complete ] && grep -q "^config openclash 'config'" /etc/config/openclash && [ "$$(date -r /etc/config/openclash +%s)" -gt "$$(($$(date -r $$legacy/complete +%s) + 600))" ] && rm -rf $$legacy.old && mv $$legacy $$legacy.old
+		# what was changed long after an earlier copy is the user's. Not while the settings are the package's
+		# own, whatever their date: then that copy is the only one
+		if [ -f $$legacy/complete ] && grep -q "^config openclash 'config'" /etc/config/openclash && ! cmp -s /etc/config/openclash /usr/share/openclash/res/default.uci; then
+			for f in $$(find /etc/config/openclash* /etc/openclash/custom /etc/openclash/overwrite /etc/openclash/config /etc/openclash_[1-9]*/custom /etc/openclash_[1-9]*/overwrite /etc/openclash_[1-9]*/config -type f 2>/dev/null | tr ' ' '?'); do
+				[ "$$(date -r "$$f" +%s)" -gt "$$(($$(date -r $$legacy/complete +%s) + 600))" ] || continue
+				rm -rf $$legacy.old && mv $$legacy $$legacy.old
+				break
+			done
+		fi
 		[ -n "$$ours" ] || [ -f $$legacy/complete ] || copies=$$({ du -sk /etc/openclash /etc/openclash_[1-9]*; du -sk /etc/openclash/core /etc/openclash_[1-9]*/core | sed 's/^/-/'; } 2>/dev/null | awk '{ n += $$1 } END { print n + 0 }')
 		[ "$$((free + $${had:-0}))" -ge "$$(($${need:-0} + copies + 4096))" ] && [ "$$free" -ge "$$((copies + 1024))" ] || refuse "not enough space on the disk: $$free kB free"
-		# the prerm of this version has kept them on the disk
-		[ -n "$$ours" ] && exit 0
 	fi
+	# the prerm of this version has kept them on the disk
+	[ -n "$$ours" ] && exit 0
 #!/bin/sh
 	# the extra instances (TXE-12019): postrm deletes them, uci-defaults restores this copy
 	if [ ! -d "/tmp/openclash_instances.bak" ]; then
@@ -178,15 +189,19 @@ endef
 
 define Package/$(PKG_NAME)/prerm
 #! /bin/sh
+	# as in the preinst
+	for p in $$(pidof opkg); do tr '\0' '\n' < /proc/$$p/cmdline 2>/dev/null | grep -q '^--force[-_]reinstall$$' && [ ! -f /etc/openclash.legacy/complete ] && PKG_UPGRADE=1; done
 	# TXE-13744: an upgrade with plain opkg keeps the settings on the disk, and postrm deletes
 	# nothing. Without room for that it is refused
 	if [ "$$PKG_UPGRADE" = 1 ] && [ -f /usr/share/openclash/openclash_hot_install.sh ]; then
 		sh /usr/share/openclash/openclash_hot_install.sh --keep && exit 0
 		list=/usr/lib/opkg/info/luci-app-openclash.list
 		files=$$(cat $$list 2>/dev/null)
+		# default_prerm of OpenWrt removes the boot link in a reinstall, even after this has refused
+		on=""; /etc/init.d/openclash enabled && on=1
 		(while pidof opkg >/dev/null; do sleep 1; done
 		echo "$$files" > $$list.oc_new && [ "$$(cat $$list.oc_new)" = "$$files" ] && mv -f $$list.oc_new $$list || rm -f $$list.oc_new
-		/etc/init.d/openclash enabled && /etc/init.d/openclash start) </dev/null >/dev/null 2>&1 &
+		[ -n "$$on" ] && /etc/init.d/openclash enable && /etc/init.d/openclash start)</dev/null >/dev/null 2>&1 &
 		exit 1
 	fi
 #!/bin/sh
@@ -216,6 +231,8 @@ endef
 
 define Package/$(PKG_NAME)/postrm
 #!/bin/sh
+	# as in the preinst
+	for p in $$(pidof opkg); do tr '\0' '\n' < /proc/$$p/cmdline 2>/dev/null | grep -q '^--force[-_]reinstall$$' && [ ! -f /etc/openclash.legacy/complete ] && PKG_UPGRADE=1; done
 	# TXE-13744: an upgrade: uci-defaults of the new version puts the settings back
 	[ "$$PKG_UPGRADE" = 1 ] && [ -f /etc/openclash.keep/complete ] && exit 0
 	rm -rf /etc/openclash.keep /etc/uci-defaults/00_openclash_keep /etc/openclash.legacy.old
@@ -270,7 +287,9 @@ define Package/$(PKG_NAME)/install
 	$(CP) $(PKG_BUILD_DIR)/root/* $(1)/
 	$(CP) $(PKG_BUILD_DIR)/luasrc/* $(1)/usr/lib/lua/luci/
 	# TXE-13744: what openclash_hot_install.sh compares an install with: every file that nothing changes later
-	(cd $(1) && find . -type f ! -path './etc/openclash/*' ! -path './etc/config/*' ! -path './etc/uci-defaults/*' ! -path './usr/share/openclash/ui/*' ! -path './usr/share/openclash/backup/*' ! -path './www/luci-static/resources/openclash/pac/*' ! -name files.md5 -exec md5sum {} + | sort -k 2 > usr/share/openclash/files.md5)
+	(cd $(1) && find . -type f ! -path './etc/openclash/*' ! -path './etc/config/*' ! -path './etc/uci-defaults/*' ! -path './usr/share/openclash/ui/*' ! -path './usr/share/openclash/backup/*' ! -path './www/luci-static/resources/openclash/pac/*' ! -name files.md5 ! -name openclash_hot_install.sh -exec md5sum {} + | sort -k 2 > usr/share/openclash/files.md5)
+	# always the last line: without it the list is cut off
+	(cd $(1) && md5sum ./usr/share/openclash/openclash_hot_install.sh >> usr/share/openclash/files.md5)
 endef
 
 $(eval $(call BuildPackage,$(PKG_NAME)))
