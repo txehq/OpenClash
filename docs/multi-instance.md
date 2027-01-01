@@ -405,7 +405,8 @@ The same command upgrades and rolls back. In order:
 1. **Check.** The package is read to its end, then the free space on the disk, in `/tmp` and
    in memory is compared with what the install needs at its worst moment, and opkg is asked
    with `--noaction`. If anything is missing it prints `refused, nothing was changed: ...` and
-   exits 1. `--check <ipk>` does only this.
+   exits 1. `--check <ipk>` does only this. While the router is still booting, or an instance is
+   starting or stopping, the install waits for that, for up to 90 seconds.
 2. **Keep.** The settings (`/etc/config/openclash`, the custom lists and overwrite modules),
    the boot link, `/etc/config/{firewall,dhcp,uhttpd,ucitrack}` and opkg's list of installed
    packages (which opkg cuts off when the disk fills up) are copied to `/etc/openclash.keep`, on
@@ -508,11 +509,12 @@ upstream 0.48.002 or from v0.48.002_p1:
 | cores keep running | yes | no | no |
 | too little disk space | refused | refused, and OpenClash is started again | refused, and OpenClash is started again |
 | too little space in `/tmp` | refused | refused when the old scripts' copy is incomplete, but those scripts fill `/tmp` first, which can restart the router | settings are kept on the disk |
-| killed or power cut half-way | the installed version comes back by itself | OpenClash is off, but all settings are on the disk, in `/etc/openclash.legacy`: run the helper, which finishes the install with them | the installed version comes back by itself |
+| killed or power cut half-way | the installed version comes back by itself | all settings are on the disk, in `/etc/openclash.legacy`. Cut late, the next boot finishes the install; cut early, OpenClash stays off: run the helper, which finishes it | the installed version comes back by itself |
 | `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked, and the settings are only in `/tmp` meanwhile | treated like an upgrade: refused without space, and the installed version comes back by itself |
 
 `/etc/openclash.legacy` is made by the new package's `preinst`: copies of the settings and homes of all
-instances, only for root, with links to the cores. It is removed when the install is complete. An
+instances, only for root, with links to the cores. It is removed when the install is complete. So while it is there, some settings may
+be missing even when OpenClash runs: run the helper, which puts back all of them and starts OpenClash anew. An
 upgrade that has no room for it is refused. If the settings, custom lists, overwrites or profiles of any
 instance have been changed more than ten minutes after it was made, what is there stays, and it becomes `/etc/openclash.legacy.old`: it holds subscription links and passwords, so
 delete it when you don't need it.

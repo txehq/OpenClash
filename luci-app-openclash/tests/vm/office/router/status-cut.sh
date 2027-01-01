@@ -36,6 +36,7 @@ if [ "$1" = rebuilt ]; then
 fi
 
 f=/usr/share/openclash/openclash_update.sh
+at() { echo "$1 at $(cut -d' ' -f1 /proc/uptime) s"; }
 db() { echo "$(grep -c '^Package: ' "$STATUS") $(tail -n 1 "$STATUS")"; }
 entries > /tmp/was; whole=$(db) cut=0 n=0 busy=0
 while [ "$n" -lt 20 ] && [ "$cut" -lt 5 ]; do
@@ -49,12 +50,21 @@ while [ "$n" -lt 20 ] && [ "$cut" -lt 5 ]; do
       busy=$((busy + 1)); [ "$busy" -lt 10 ] || fail "another install is running, for ever"
       n=$((n - 1)); sleep 1; continue
    fi
-   # in short steps, until the list is cut short
-   killall -STOP opkg 2>/dev/null
-   while [ "$(db)" = "$whole" ] && killall -CONT opkg 2>/dev/null && killall -STOP opkg 2>/dev/null; do :; done
+   # opkg runs the package's setup, which ends with this file gone, and then writes its list: in short steps
+   # from there, until the list is cut short
+   while [ -e /etc/uci-defaults/luci-openclash ] && kill -0 "$hot" 2>/dev/null; do :; done
+   # kill is built into the shell, a killall would take longer than opkg takes to write the list. The steps
+   # grow, as opkg may not get to run in one that is too short
+   p=$(pidof opkg) steps=0; kill -STOP $p 2>/dev/null
+   while [ "$(db)" = "$whole" ] && kill -CONT $p 2>/dev/null; do
+      steps=$((steps + 1)) j=0; while [ "$j" -lt $((2 + steps / 100)) ]; do j=$((j + 1)); done
+      kill -STOP $p 2>/dev/null || break
+   done
    now=$(db); [ -n "$(pidof opkg)" ] && [ "$now" != "$whole" ] && { cut=$((cut + 1)); echo "killed with ${now%% *} of ${whole%% *} packages in the list"; }
    kill -9 $(pgrep -f "^sh /tmp/oc-hot.sh /tmp/next.ipk") $(pidof opkg) 2>/dev/null
+   at "round $n: killed after $steps steps"
    i=0; while [ -e /etc/openclash.keep ] && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+   at "recovered"
    [ "$(db)" = "$whole" ] || fail "now $(db), was $whole"
    same
    # a run that got to its end before the kill

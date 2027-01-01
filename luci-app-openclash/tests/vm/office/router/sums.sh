@@ -9,7 +9,7 @@ cd /etc || exit 1
 ls rc.d | grep openclash
 [ "$1" != settings ] || exit 0
 grep -v '^/etc/openclash/\|^/etc/config/\|^/etc/uci-defaults/' /usr/lib/opkg/info/luci-app-openclash.list | sort | tr '\n' '\0' | xargs -0 md5sum 2>/dev/null
-opkg status luci-app-openclash | grep '^Version'
+opkg status luci-app-openclash | grep '^Version\|^Status'
 grep -c '^Package:' /usr/lib/opkg/status
 ls -d /etc/openclash.keep* /etc/uci-defaults/*openclash* 2>/dev/null
 true

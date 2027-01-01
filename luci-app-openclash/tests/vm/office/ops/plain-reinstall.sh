@@ -12,7 +12,8 @@ op() {
    on_router 120 'sh /tmp/office-sums.sh > /tmp/was
       n=$(($(df -kP /etc | awk "END { print \$(NF-2) }") - 16384)); dd if=/dev/zero of=/fill bs=1k count=$n 2>/dev/null
       rc=0; opkg install --force-reinstall /tmp/this.ipk > /tmp/o 2>&1 || rc=$?; cat /tmp/o; rm /fill
-      sleep 3; sh /tmp/office-sums.sh > /tmp/now; cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; echo ---; grep -vxFf /tmp/now /tmp/was; exit 1; }
+      # opkg itself notes the removal before it asks the package
+      sleep 3; sh /tmp/office-sums.sh | sed "s/^Status: deinstall /Status: install /" > /tmp/now; cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; echo ---; grep -vxFf /tmp/now /tmp/was; exit 1; }
       grep -q "not enough space on the disk" /tmp/o || exit 1
       echo "rc=$rc, $(grep "not enough space" /tmp/o | cut -c1-120)" > /tmp/office-evidence'
    prove refused evidence

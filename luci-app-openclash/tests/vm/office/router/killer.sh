@@ -95,7 +95,9 @@ while [ "$i" -lt "$N" ]; do
       # the guard, as soon as it has begun, then the boot, each a little later than the last time
       # (versions without these marks: it begins within a second)
       s=$(($(ms) + 2500)); [ -f $KEEP/started ] || [ -f $KEEP/mark.started ] || s=$(($(ms) + 300)); while [ -f $KEEP/complete ] && [ ! -f $KEEP/rolling_back ] && [ "$(ms)" -lt "$s" ]; do :; done
-      until_ms $(($(ms) + i * 1500 / N)); kill -9 $(guards) 2>/dev/null; was="$was; guard killed: $(phase)"
+      # with everything the guard has started, as a power cut does: an rm of its own beside that of the boot
+      # leaves empty directories
+      until_ms $(($(ms) + i * 1500 / N)); for g in $(guards); do kill_session "$g"; done; kill -9 $(guards) 2>/dev/null; was="$was; guard killed: $(phase)"
       [ -f $KEEP/complete ] && again=$((again + 1))
       if [ -f $HOOK ]; then
          setsid sh -c "( . $HOOK ) && rm -f $HOOK" > /dev/null 2>&1 < /dev/null &

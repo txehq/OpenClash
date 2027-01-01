@@ -23,10 +23,11 @@ E2
    for i in $(seq 1 600); do cut=$(vm "cat /tmp/office-cut 2>/dev/null" 2>/dev/null) && [ -n "$cut" ] && break; sleep 0.1; done
    [ -n "$cut" ] || { echo "opkg never got there"; return 1; }
    from=$(mono)
+   sleep "${CUT_AFTER:-0}"
    kill -9 "$(cat "$IMG.pid")"; sleep 1; rm -f "$IMG.pid"
    proven install-cut "$cut; power cut"
    boot "$IMG"
-   install_with /work/next.ipk on_router 120 'echo "after the boot: $(ls -d /etc/config/openclash /etc/openclash.legacy /etc/init.d/openclash 2>/dev/null | tr "\n" " ")"; sh /root/oc-next.sh /root/next.ipk'
+   install_with /work/next.ipk on_router 120 'echo "after the boot: $(ls -d /etc/config/openclash /etc/openclash.legacy /etc/init.d/openclash 2>/dev/null | tr "\n" " ")"; ls -la --full-time /etc/uci-defaults /etc/openclash.legacy /etc/openclash.legacy/* /etc/config/openclash* 2>&1; date; sh /root/oc-next.sh /root/next.ipk'
    on_router 60 'sh /root/office-sums.sh settings > /root/now
       cmp /root/was /root/now || { grep -vxFf /root/was /root/now; echo ---; grep -vxFf /root/now /root/was; exit 1; }
       ls -d /etc/openclash.legacy /etc/openclash.keep /etc/uci-defaults/*openclash* 2>/dev/null && { echo "left over"; exit 1; }

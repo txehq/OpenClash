@@ -180,12 +180,16 @@ same() {
    [ -z "$down" ] && [ -n "$before" ] && [ "$now" = "$before" ] && result PASS "$check" "$what: instances $* run, every number as before" \
       || result FAIL "$check" "$what: not up:${down:- none}; $(diff <(echo "$before") <(echo "$now") | head -4 | tr '\n' ' ')"
 }
-# the package's own scripts stop, back up, delete, restore and start every instance
+# the package's own scripts keep or restore the settings and start every instance again: instance 1 during
+# the install, the others one after another after it, so their old cores run on for a while (TXE-13744)
 plain_install() { # <check> <n...>
-   local check=$1 before pids p; shift; before=$(numbers); pids=$(vm "$A9 pids")
+   local check=$1 before pids p i; shift; before=$(numbers); pids=$(vm "$A9 pids")
    step "$check" plain 900 "opkg install --force-reinstall /tmp/oc-hot.ipk; echo opkg=\$?"
    grep -qx opkg=0 <<< "$OUT" || { result FAIL "$check" "opkg failed"; return; }
-   for p in $pids; do vm "kill -0 $p" 2>/dev/null && { result FAIL "$check" "core $p was not stopped"; return; }; done
+   for p in $pids; do
+      for i in $(seq 1 90); do vm "kill -0 $p" 2>/dev/null || continue 2; sleep 2; done
+      result FAIL "$check" "core $p was not replaced within 180 s"; return
+   done
    same "$check" "$before" "plain reinstall (backup and restore)" "$@"
 }
 reboot_vm() { # <check> <n...>

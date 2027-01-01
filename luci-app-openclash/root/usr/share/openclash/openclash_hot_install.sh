@@ -360,7 +360,12 @@ keep() {
       [ -s "/etc/config/$f" ] || continue
       cp -p "/etc/config/$f" "$KEEP.new/etc/$f" && cmp -s "/etc/config/$f" "$KEEP.new/etc/$f" || return 1
    done
-   if status_ok; then cp -p "$STATUS" "$KEEP.new/opkg-status" && cmp -s "$STATUS" "$KEEP.new/opkg-status" || return 1; fi
+   if status_ok; then
+      cp -p "$STATUS" "$KEEP.new/opkg-status" && cmp -s "$STATUS" "$KEEP.new/opkg-status" || return 1
+      # plain opkg --force-reinstall has noted the removal already
+      sed -i "/^Package: $PKG\$/,/^\$/s/^Status: deinstall /Status: install /" "$KEEP.new/opkg-status" &&
+         [ "$(wc -l < "$STATUS")" = "$(wc -l < "$KEEP.new/opkg-status")" ] || return 1
+   fi
    data="$KEEP.new/data"
    rm -rf "$KEEP_TMP.new"
    [ "$DATA_AT" = tmp ] && data="$KEEP_TMP.new"
@@ -686,8 +691,8 @@ check() {
    noaction
 }
 
-# finish_legacy: plain opkg was cut short while it replaced stock or v0.48.002_p1. Nothing runs any more,
-# and $LEGACY has all settings: the new package's uci-defaults puts them back
+# finish_legacy: plain opkg was cut short while it replaced stock or v0.48.002_p1. What runs, if anything,
+# may run with half of the settings. $LEGACY has all: the new package's uci-defaults puts them back
 finish_legacy() {
    local new disk rc
    say "an install with plain opkg was cut short: it is finished, with the settings kept in $LEGACY"
@@ -699,10 +704,23 @@ finish_legacy() {
    opkg install --force-downgrade --force-reinstall "$IPK" > "$LOG" 2>&1 9>&-
    rc=$?
    cat "$LOG"
-   interrupted || ! whole || [ -e "$LEGACY" ] || [ "$(installed_version)" != "$VERSION" ] || { say "done, no core was running"; exit 0; }
+   interrupted || ! whole || [ -e "$LEGACY" ] || [ "$(installed_version)" != "$VERSION" ] || { say "done, OpenClash was started anew"; exit 0; }
    die "FAILED (opkg: $rc, see $LOG). The settings are in $LEGACY: free some space and run this again"
 }
 
+# starting: a service script of an instance is at work, or the boot has not come to its end
+starting() { pgrep -f '/etc/rc\.common /etc/(init\.d/openclash(_[0-9]+)? (boot|start|stop|restart|reload)|rc\.d/S)' >/dev/null; }
+# still: waits for that, up to 90 s, and not longer: something else may hang in the boot
+still() {
+   local i=0 quiet=0
+   starting || return 0
+   say "waiting until OpenClash and the boot have finished starting"
+   while [ "$quiet" -lt 2 ] && [ "$i" -lt 90 ]; do
+      sleep 1; i=$((i + 1))
+      if starting; then quiet=0; else quiet=$((quiet + 1)); fi
+   done
+   [ "$quiet" = 2 ] || say "they have not after $i s, going on"
+}
 install() {
    local before after files_before files_after rc wrong f
    trap '' HUP # the ssh session it was started from may end
@@ -710,13 +728,16 @@ install() {
    lock || die "refused, nothing was changed: another install is running"
    if [ -f "$LEGACY/complete" ]; then
       # settings written long after that are the user's. Aside, not deleted: OpenClash itself may have
-      # written them
-      if [ -f "$KEEP/complete" ] || ! interrupted || legacy_stale; then
+      # written them. Otherwise the setup has not ended, even when its script is gone: after a power cut
+      # that may have been an empty file, which the boot ran and deleted
+      if [ -f "$KEEP/complete" ] || legacy_stale; then
          say "the settings are newer than those kept by an unfinished upgrade, which are now in $LEGACY.old"
          rm -rf "$LEGACY.old" && mv "$LEGACY" "$LEGACY.old"
       else finish_legacy; fi
    fi
    check
+   # just after a boot OpenClash may be about to start: the package would start a second core beside that one
+   still
    before=$(running) files_before=$(stamps)
    say "running cores (instance:pid):${before:- none}"
    say "open files (path:inode):${files_before:- none}"

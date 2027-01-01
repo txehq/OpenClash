@@ -372,7 +372,7 @@ for d in ${OC_LEGACY:+"$OC_LEGACY"/[1-9]*/}; do
 done
 #everything is back
 sync
-[ -z "$OC_LEGACY" ] || { rm -f "$OC_LEGACY/complete"; rm -rf "$OC_LEGACY"; }
+[ -z "$OC_LEGACY" ] || { rm -f "$OC_LEGACY/complete"; rm -rf "$OC_LEGACY"; sync; }
 #a hot install (openclash_hot_install.sh) leaves the running instances alone: they keep their
 #core and rules, the new code applies at their next start
 if [ "$OC_HOT_INSTALL" != "1" ]; then
