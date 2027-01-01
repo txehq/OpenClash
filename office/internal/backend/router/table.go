@@ -48,7 +48,8 @@ const private = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/
 //     engineer's packet.
 //   - A tproxy rule ties a packet to a socket. One of OpenClash instance 1 can do that between
 //     prerouting and after_mangle. For UDP our own tproxy follows and wins; what else carries a
-//     foreign mark then is dropped.
+//     foreign mark then is dropped. Without a core that listens a tproxy rule does not match, and
+//     the packet would go on to a service of the router on the port it was sent to: it is dropped.
 //   - What a core sends leaves only where nothing but a default route leads, and only by one
 //     (uplinks.go). So an office host with a public address is as far away for a core as one with a
 //     private address, also when its network is behind the same gateway as the internet.
@@ -148,11 +149,14 @@ table inet oc_office {
 		iifgroup != GROUP accept
 		meta mark PASS accept
 		udp dport != 53 tproxy ip to 127.0.0.1:iifname map @to_tproxy meta mark set iifname map @to_mark accept
+		udp dport != 53 counter drop comment "no core listens"
 		iifname . meta mark != @own counter drop comment "taken by a rule of someone else"
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
 		iifgroup != GROUP goto elsewhere
+		iifname . meta mark @own meta l4proto tcp ct status & dnat != dnat counter drop comment "not redirected to the core"
+		iifname . meta mark @own udp dport 53 counter drop comment "not redirected to the core"
 		iifname . meta mark @own meta mark set PASS counter accept comment "to the core"
 		meta mark PASS udp dport 67 accept
 		meta mark PASS tcp dport { PORT_TLS, PORT_HTTP } counter accept comment "portal: page"

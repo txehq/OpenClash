@@ -36,16 +36,17 @@ const limitsTable = "oc_office_limits"
 // lasts for two minutes without a packet; after that the connection is looked up once more, and the
 // kernel does not count the same one twice.
 //
-// The sets keep their elements when the rules are loaded again. "together" is cut into 64 parts by the
-// number of the connection, because a count is as slow as it is long.
+// The sets keep their elements when the rules are loaded again. The kernel walks
+// the whole list of a count for a new connection, so each count is cut into parts by the number of the
+// connection (parts). It spreads them evenly, but not exactly: the first is refused a little below a limit.
 const limitRules = `table inet oc_office_limits {
-	set each { type ifname; size 255; flags dynamic; }
+	set each { typeof iifname . ct id; size 16384; flags dynamic; }
 	set each_new { type ifname; size 255; flags dynamic; }
-	set each_core { type mark; size 255; flags dynamic; }
+	set each_core { typeof meta mark . ct id; size 16384; flags dynamic; }
 	set each_core_new { type mark; size 255; flags dynamic; }
 	set each_spare { type ifname; size 255; flags dynamic; }
 	set each_spare_new { type ifname; size 255; flags dynamic; }
-	set together { typeof ct id; size 64; flags dynamic; }
+	set together { typeof ct id; size 256; flags dynamic; }
 	set short { typeof ct id; size SHORT; flags dynamic,timeout; }
 	set spare { typeof ct id; size SPARE; flags dynamic,timeout; }
 	set counted { typeof ct id; size COUNTED; flags dynamic,timeout; }
@@ -55,7 +56,7 @@ const limitRules = `table inet oc_office_limits {
 		iifgroup != GROUP accept
 		ct status confirmed goto known
 		meta l4proto tcp add @each_new { iifname limit rate over EACH_RATE/minute burst EACH_BURST packets } goto full
-		add @each { iifname ct count over EACH_OPEN } goto full
+		add @each { iifname . ct id & EACH_MASK ct count over EACH_PART } goto full
 		goto room
 	}
 	chain cores {
@@ -64,28 +65,28 @@ const limitRules = `table inet oc_office_limits {
 		ct direction reply accept
 		ct status confirmed goto known_core
 		meta l4proto tcp add @each_core_new { meta mark limit rate over CORE_RATE/minute burst CORE_BURST packets } goto full
-		add @each_core { meta mark ct count over CORE_OPEN } goto full
+		add @each_core { meta mark . ct id & CORE_MASK ct count over CORE_PART } goto full
 		goto room
 	}
 	chain known {
 		meta l4proto tcp ct expiration <= 2m update @short { ct id timeout 125s }
 		ct id @counted update @counted { ct id timeout 125s } accept
-		add @each { iifname ct count over EACH_OPEN }
+		add @each { iifname . ct id & EACH_MASK ct count over EACH_PART }
 		goto again
 	}
 	chain known_core {
 		meta l4proto tcp ct expiration <= 2m update @short { ct id timeout 125s }
 		ct id @counted update @counted { ct id timeout 125s } accept
-		add @each_core { meta mark ct count over CORE_OPEN }
+		add @each_core { meta mark . ct id & CORE_MASK ct count over CORE_PART }
 		goto again
 	}
 	chain again {
-		add @together { ct id & 0x3f ct count over PART }
+		add @together { ct id & ALL_MASK ct count over ALL_PART }
 		update @counted { ct id timeout 125s }
 		accept
 	}
 	chain room {
-		add @together { ct id & 0x3f ct count over PART } goto full
+		add @together { ct id & ALL_MASK ct count over ALL_PART } goto full
 		add @counted { ct id timeout 125s }
 		meta l4proto != tcp accept
 		add @short { ct id timeout 125s } accept
@@ -107,14 +108,26 @@ const limitRules = `table inet oc_office_limits {
 }
 `
 
+// parts says into how many parts a count is cut, a power of two: so many that one has less than twice
+// size connections, but from least to 64 times least.
+func parts(count, size, least int) int {
+	n := least
+	for n < 64*least && count/n >= 2*size {
+		n *= 2
+	}
+	return n
+}
+
 // limitsScript makes the table. fresh throws the counts away, which changed numbers need.
 func limitsScript(mark uint32, l config.Limits, fresh bool) string {
+	// each engineer's in parts of 512 and more, everybody's together in 64 to 256 parts
+	each, core, all := parts(l.Each, 512, 1), parts(l.Core(), 512, 1), min(parts(l.Open(), 256, 64), 256)
 	r := strings.NewReplacer(
 		"CORES", fmt.Sprintf("%#x-%#x", mark|coreBit|1, mark|coreBit+maxSlot),
 		"GROUP", fmt.Sprint(linkGroup), "COUNTED", fmt.Sprint(l.All),
-		"SHORT", fmt.Sprint(l.Short()), "SPARE", fmt.Sprint(l.Spare()), "PART", fmt.Sprint(l.Open()/64),
-		"EACH_OPEN", fmt.Sprint(l.Each), "EACH_BURST", fmt.Sprint(l.Each/2), "EACH_RATE", fmt.Sprint(l.Each/4),
-		"CORE_OPEN", fmt.Sprint(l.Core()), "CORE_BURST", fmt.Sprint(l.Core()/2), "CORE_RATE", fmt.Sprint(l.Core()/4),
+		"SHORT", fmt.Sprint(l.Short()), "SPARE", fmt.Sprint(l.Spare()), "ALL_PART", fmt.Sprint(l.Open()/all), "ALL_MASK", fmt.Sprintf("%#x", all-1),
+		"EACH_PART", fmt.Sprint(l.Each/each), "EACH_MASK", fmt.Sprintf("%#x", each-1), "EACH_BURST", fmt.Sprint(l.Burst()), "EACH_RATE", fmt.Sprint(l.Each/4),
+		"CORE_PART", fmt.Sprint(l.Core()/core), "CORE_MASK", fmt.Sprintf("%#x", core-1), "CORE_BURST", fmt.Sprint(l.CoreBurst()), "CORE_RATE", fmt.Sprint(l.Core()/4),
 	)
 	head := "add table inet " + limitsTable + " { comment \"" + limitsComment(l) + "\"; }\n"
 	if fresh {
@@ -214,13 +227,14 @@ func (n *Network) ensureTables(ctx context.Context, a alloc, p Portal) error {
 	return nil
 }
 
-// forgetCounts removes the counters of an engineer who is removed.
+// forgetCounts removes what counts the new connections of an engineer who is removed. The kernel itself
+// removes a count of open ones when the last has ended.
 func (n *Network) forgetCounts(ctx context.Context, a alloc) error {
 	if l, err := n.listed(ctx, limitsTable); err != nil || !ourTable(l) {
 		return err
 	}
-	for set, key := range map[string]string{"each": a.Iface, "each_new": a.Iface, "each_spare": a.Iface, "each_spare_new": a.Iface,
-		"each_core": fmt.Sprintf("%#x", a.Mark|coreBit), "each_core_new": fmt.Sprintf("%#x", a.Mark|coreBit)} {
+	for set, key := range map[string]string{"each_new": a.Iface, "each_spare_new": a.Iface,
+		"each_core_new": fmt.Sprintf("%#x", a.Mark|coreBit)} {
 		if _, err := n.run(ctx, "", "nft", "delete", "element", "inet", limitsTable, set, "{ "+key+" }"); err != nil && !isAbsent(err) {
 			return err
 		}

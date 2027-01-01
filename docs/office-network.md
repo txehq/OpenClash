@@ -128,6 +128,10 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
 - The table marks a packet that may go to the core with the engineer's mark, and one that may go to an
   office service, the portal or DHCP with one mark for all, `mark_base` + 0x20000. TCP and DNS are
   redirected to the core on the gateway address, other UDP goes to it by TPROXY.
+- While no core listens, such as just after a crash, TCP and DNS are refused and other UDP is dropped and counted. No
+  other service of the router gets them, also one that listens on every address. But a program on
+  exactly the TCP or DNS port of a core that is down gets what is meant for that core. The preflight reports one that
+  listens there before the engineer is added.
 - Each interface has three policy rules: the engineer's mark leads to the core, the other mark to the
   router's own routes, and everything else is `prohibit`. So without the table there is no route either.
   Three more rules (404 to 406) do the same for packets to the engineer's network from elsewhere. A policy
@@ -225,17 +229,21 @@ core takes two or three entries. One device that opens hundreds a second fills t
 minute, and then nobody gets a new one. So engineers have limits, in a table of their own
 (`inet oc_office_limits`), worked out from the router's limit when networks are made:
 
-| | of the router's table | 65,536 | 262,144 and more |
+| | of the router's table | 65,536 | 262,144 |
 |---|---|---|---|
-| all engineers, with what their cores open | half | 32,768 | half |
-| one engineer, open TCP and UDP | 1/32, at most 4,000 | 2,048 | 4,000 |
-| what one engineer's core opens | a quarter more than that | 2,560 | 5,000 |
-| new TCP connections of one engineer | a quarter of the limit a minute, and half of it at once | 512 a minute | 1,000 a minute |
+| all engineers, with what their cores open | half | 32,768 | 131,072 |
+| one engineer, open TCP and UDP | 1/32 | 2,048 | 8,192 |
+| what one engineer's core opens | 9/4 of that | 4,608 | 18,432 |
+| new TCP connections of one engineer, for long | a quarter of the limit a minute | 8.5 a second | 34 a second |
+| and at once | half of the limit, at most 1,024 | 1,024 | 1,024 |
 
 - Half stays free of engineers, whatever they do and however many there are. At most three quarters can be
   given to them by `max_connections_all`.
 - Busy people need far less than 2,048: 600 entries each were measured with a page a second all the time.
-  4,000 for everyone is too many on a table of 65,536, where four engineers would fill their half.
+- A core may open more than twice what its engineer may, because each UDP flow through a SOCKS5 server takes two
+  connections. So three or four engineers who take all they can fill what may be open for engineers. Then new connections of other
+  engineers are refused too; nobody else is affected.
+- A closed TCP connection counts for two minutes. That is why the number for long is so much lower than the number at once.
 - Above a limit new connections are refused (TCP reset, UDP dropped), and open ones stay. DNS and the portal
   have a small share of their own, so they work at the limit.
 - The half for all is divided: open connections, TCP connections that are new or were just closed, and DNS
@@ -247,11 +255,15 @@ minute, and then nobody gets a new one. So engineers have limits, in a table of 
   daemon. When the limits themselves change, or the table was deleted, the counters are made anew: the kernel
   keeps the old number in each. An open connection is then counted with its next packet and never
   refused. One that is open and silent is not counted until it sends something, and TCP connections that were closed in the last
-  two minutes are not counted any more. A deleted engineer's counters go with them.
+  two minutes are not counted any more. A deleted engineer's counters go when the last connection has ended.
 - After an engineer was at the limit, the kernel forgets ended connections eight at a time, so a few attempts can still be refused.
 - Both tables are loaded in one step: there is no moment with the rules and without the limits.
-- Cost, measured on four virtual CPUs: 0.1% while three devices at their limit try 2,100 new connections
-  a second.
+- The kernel walks a whole list for each new connection, so the lists are cut into parts of about 512. An
+  engineer is refused at about the limit, not exactly there: some new connections a little below it, and under
+  heavy load up to 4% more were open.
+- Measured on four virtual CPUs and a table of 262,144: about 1% while a device at its limit tries 700 new
+  connections a second. With sixteen engineers who together tried 4,800 UDP flows a second and filled their half,
+  115,000 entries were in the table and no connection from the LAN failed.
 
 ### What is ours
 

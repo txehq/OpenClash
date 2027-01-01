@@ -11,9 +11,9 @@ type Limits struct {
 
 // Limits works the numbers out for a table of this size, as far as they are not set.
 //
-// All is half of the table: the other half is always free of engineers. Each is a sixteenth of that,
-// so that one engineer who takes all they can, with what the core opens for that, leaves three
-// quarters to the others; and at most 4,000, which no person's work needs.
+// All is half of the table: the other half is always free of engineers. Each is a sixteenth of that:
+// one engineer who takes all they can leaves more than half of what may be open to the others, also when the
+// core opens two connections for each of theirs.
 func (c Config) Limits(table int) Limits {
 	l := Limits{c.MaxConnections, c.MaxConnectionsAll}
 	if l.All == 0 {
@@ -21,14 +21,24 @@ func (c Config) Limits(table int) Limits {
 	}
 	l.All = max(min(l.All, table*3/4), 1024)
 	if l.Each == 0 {
-		l.Each = min(l.All/16, 4000)
+		l.Each = l.All / 16
 	}
 	return l
 }
 
 // Core is the same as Each for what the engineer's core opens: more, so that it is the engineer's
-// new connection that is refused, and not one the core needs to serve it.
-func (l Limits) Core() int { return l.Each * 5 / 4 }
+// new connection that is refused, and not one the core needs to serve it. Through a SOCKS5 server
+// each UDP flow takes two, and a core has some of its own, such as DNS.
+func (l Limits) Core() int { return l.Each * 9 / 4 }
+
+// burst is how many of a limit may be new TCP connections at the same moment, before their number a minute
+// counts. Nobody's work needs more, and letting in thousands from many engineers at once would keep the
+// processor busy that receives everybody's packets.
+func burst(limit int) int { return min(limit/2, 1024) }
+
+// Burst and CoreBurst go with Each and Core.
+func (l Limits) Burst() int     { return burst(l.Each) }
+func (l Limits) CoreBurst() int { return 9 * burst(l.Each) / 4 }
 
 // Open, Short and Spare are the parts of All: open connections, TCP connections that are new or were
 // closed in the last two minutes, and what is kept for DNS and the portal.
