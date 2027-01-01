@@ -116,15 +116,15 @@ type person struct {
 	id, name string
 	instance int
 	faulty   bool
-	cut      bool      // a stop, suspend or delete was accepted, and no start or resume since
-	cutAt    time.Time // when, or when the daemon started
-	barred   bool      // it was a suspend or delete, so the portal is closed too
-	trouble  time.Time // the last fault of a call that closes the network
-	opened   int       // event at which the network was last opened
-	reason   int       // event that last gave a reason to close it
-	crashed  time.Time // when the core last broke by itself
-	openAt   time.Time // when the network was last opened
-	paused   time.Time // until then the core refuses connections, because it applies a profile
+	cut      bool                    // a stop, suspend or delete was accepted, and no start or resume since
+	cutAt    time.Time               // when, or when the daemon started
+	barred   bool                    // it was a suspend or delete, so the portal is closed too
+	trouble  [backend.Open]time.Time // the last fault of a call that closes the network, by what it leaves
+	opened   int                     // event at which the network was last opened
+	reason   int                     // event that last gave a reason to close it
+	crashed  time.Time               // when the core last broke by itself
+	openAt   time.Time               // when the network was last opened
+	paused   time.Time               // until then the core refuses connections, because it applies a profile
 }
 
 type watched struct {
@@ -242,8 +242,11 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 	faulty := p != nil && p.faulty || sharedCall(instance) && s.shared
 	s.now++
 	me := s.now
-	s.inflight[me] = fmt.Sprintf("%s %d since %.3f", call, instance, time.Since(s.begun).Seconds())
 	key := fmt.Sprint(call, " ", instance)
+	if call == closeCall { // one that blocks must not wait for one that leaves the portal
+		key += " " + fake.AccessOf(ctx).String()
+	}
+	s.inflight[me] = fmt.Sprintf("%s, since %.3f", key, time.Since(s.begun).Seconds())
 	d.out[key]++
 	out := d.out[key]
 	s.mu.Unlock()
@@ -270,7 +273,7 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 			}
 		}
 		if p != nil && call == closeCall {
-			p.trouble = time.Now()
+			p.trouble[fake.AccessOf(ctx)] = time.Now()
 		}
 	}
 	trouble()
@@ -803,21 +806,27 @@ func (s *storm) check() {
 	for _, w := range s.ops {
 		ops = append(ops, *w)
 	}
-	troubled := map[int]bool{}
+	// a call that closes and has not returned excuses only itself, not one for the other position
+	troubled := map[string]bool{}
 	for _, c := range s.inflight {
-		if name, rest, _ := strings.Cut(c, " "); name == closeCall {
-			n, _, _ := strings.Cut(rest, " ")
-			i, _ := strconv.Atoi(n)
-			troubled[i] = true
+		key, _, _ := strings.Cut(c, ",")
+		troubled[key] = true
+	}
+	closing := func(p person) (hangs bool, trouble time.Time) {
+		to := backend.PortalOnly
+		if p.barred {
+			to = backend.Blocked
 		}
+		return troubled[fmt.Sprint(closeCall, " ", p.instance, " ", to)], p.trouble[to]
 	}
 	s.mu.Unlock()
 	for _, p := range people {
 		since := p.cutAt
-		if p.trouble.After(since) {
-			since = p.trouble
+		hangs, trouble := closing(p)
+		if trouble.After(since) {
+			since = trouble
 		}
-		if p.cut && ready && !troubled[p.instance] && time.Since(since) > gateBound {
+		if p.cut && ready && !hangs && time.Since(since) > gateBound {
 			open, portal := s.reach(p.id)
 			if open {
 				s.wrong("still open", "%s was stopped, suspended or deleted %v ago and is still online; closing could have worked for %v",
@@ -832,12 +841,13 @@ func (s *storm) check() {
 		for _, p := range people {
 			eng := state.Engineers[p.id]
 			since := p.crashed
-			for _, t := range []time.Time{p.trouble, d.at} {
+			hangs, trouble := closing(p)
+			for _, t := range []time.Time{trouble, d.at} {
 				if t.After(since) {
 					since = t
 				}
 			}
-			if eng == nil || p.faulty || s.shared || troubled[p.instance] || time.Since(since) < crashBound {
+			if eng == nil || p.faulty || s.shared || hangs || time.Since(since) < crashBound {
 				continue
 			}
 			n, i := w.Nets[eng.Alloc.CIDR.String()], w.Instances[p.instance]

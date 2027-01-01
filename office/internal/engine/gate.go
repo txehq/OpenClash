@@ -19,31 +19,32 @@ const (
 var errNewer = errors.New("something newer was decided")
 
 // gate is the switch of one engineer, with three positions: open, portal only, blocked. Closing
-// is going down to one of the last two, and never goes up. It knows nothing of states, operations or other parts, but
-// that nothing opens while nobody knows which office allow-list is in force.
+// is going down to one of the last two, and never goes up. It knows nothing of states, operations
+// or other parts, but that nothing opens while nobody knows which office allow-list is in force.
 //
 // Every decision to close or open gives it a new epoch. Whoever wants to open must name the
 // epoch they started from, and the router's part asks again in its own lock whether that
 // decision is still the last one. So work that was overtaken cannot open the gate, however late
 // its call takes effect. Its lock is never held during a call.
 //
-// Closing is a decision, not a call: close returns at once, and one goroutine repeats the call
-// until it has worked or a newer decision is to open. There is never a second call that closes.
-// One that hangs serves each later decision for the same position as well, when it takes effect at
-// last. After one for a lower position it must change nothing: it might go up by then.
+// Closing is a decision, not a call: close returns at once, and one goroutine for each of the two
+// closed positions repeats the call until it has worked or something else was decided. There is never
+// a second call for the same position. One that hangs serves each later decision for its position as
+// well, when it takes effect at last. It holds up no decision for the other position, and after one
+// it changes nothing: it might go up by then.
 type gate struct {
 	e *Engine
 	a numbering.Alloc
 
 	mu      sync.Mutex
 	epoch   int
-	want    backend.Access // the last decision
-	closing bool           // the goroutine that closes is there
-	stop    func()         // cancels its call
-	done    bool           // the router has it
-	err     error          // why it does not have it yet
-	void    bool           // the engineer is gone, and the slot may be someone else's
-	changed chan struct{}  // closed at the next change of the above
+	want    backend.Access       // the last decision
+	closing [backend.Open]bool   // the goroutine for this closed position is there
+	stop    [backend.Open]func() // cancels its call
+	done    bool                 // the router has it
+	err     error                // why it does not have it yet
+	void    bool                 // the engineer is gone, and the slot may be someone else's
+	changed chan struct{}        // closed at the next change of the above
 }
 
 func (g *gate) now() (epoch int, shut bool) {
@@ -56,8 +57,10 @@ func (g *gate) now() (epoch int, shut bool) {
 func (g *gate) decide(want backend.Access) int {
 	g.epoch++
 	g.want, g.done, g.err = want, false, nil
-	if g.stop != nil {
-		g.stop() // it asks again at once
+	for _, stop := range g.stop {
+		if stop != nil {
+			stop() // it asks again at once
+		}
 	}
 	g.tell()
 	return g.epoch
@@ -88,13 +91,14 @@ func (g *gate) close(to backend.Access) int {
 
 // closeNow is close for a caller that holds mu.
 func (g *gate) closeNow(to backend.Access) int {
-	epoch := g.decide(min(to, g.want))
-	if g.void || g.closing {
+	to = min(to, g.want)
+	epoch := g.decide(to)
+	if g.void || g.closing[to] {
 		return epoch
 	}
-	g.closing = true
+	g.closing[to] = true
 	g.e.wg.Add(1)
-	go func() { defer g.e.wg.Done(); g.keepClosing() }()
+	go func() { defer g.e.wg.Done(); g.keepClosing(to) }()
 	return epoch
 }
 
@@ -117,21 +121,22 @@ func (g *gate) end() {
 	g.decide(backend.Blocked)
 }
 
-func (g *gate) keepClosing() {
+// keepClosing is the goroutine for one closed position.
+func (g *gate) keepClosing(to backend.Access) {
 	for {
 		g.mu.Lock()
-		epoch, to := g.epoch, g.want
-		if to == backend.Open || g.void || g.done {
-			g.closing = false
+		epoch := g.epoch
+		if g.want != to || g.void || g.done {
+			g.closing[to] = false
 			g.mu.Unlock()
 			return
 		}
 		newer := g.next()
 		ctx, cancel := context.WithCancel(context.WithoutCancel(g.e.ctx)) // also while the daemon stops
-		g.stop = cancel
+		g.stop[to] = cancel
 		g.mu.Unlock()
 		// the last call for someone who had the slot before may still hang
-		turn := g.e.turn("close", g.a.Instance)
+		turn := g.e.turn("close to "+to.String(), g.a.Instance)
 		select {
 		case turn <- struct{}{}:
 		default:
@@ -142,7 +147,7 @@ func (g *gate) keepClosing() {
 				continue
 			case <-g.e.ctx.Done():
 				cancel()
-				g.leave()
+				g.leave(to)
 				return
 			}
 		}
@@ -167,17 +172,17 @@ func (g *gate) keepClosing() {
 		}
 		g.e.Logger.Error("a network could not be closed", "slot", g.a.Slot, "error", g.e.scrub(err.Error()))
 		if g.e.rest(changed, min(gateEvery, g.e.RetryEvery)); g.e.ctx.Err() != nil {
-			g.leave()
+			g.leave(to)
 			return
 		}
 	}
 }
 
-// leave is for the closing goroutine when the daemon stops.
-func (g *gate) leave() {
+// leave is for a closing goroutine when the daemon stops.
+func (g *gate) leave(to backend.Access) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.closing = false
+	g.closing[to] = false
 }
 
 func (g *gate) set(ctx context.Context, access backend.Access, current func() bool) error {
