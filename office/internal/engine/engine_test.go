@@ -2073,3 +2073,84 @@ func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
 		t.Error("someone who never got the new rules was blocked")
 	}
 }
+
+// A stop is slow to begin. Meanwhile a suspend took over and a resume is on its way: the stop
+// must not block what the resume opens.
+func TestSupersededStopBlocksNothing(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	var resuming atomic.Bool
+	starting, goOn, opened := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	begin := make(chan struct{})
+	r.e.Hook = func(p string) {
+		if p == "run stop" {
+			<-begin
+		}
+		if p == "after step open_network" && resuming.Load() {
+			close(opened)
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if resuming.Load() {
+			switch call {
+			case "Instances.Start":
+				close(starting)
+				<-goOn
+			case "Network.Block":
+				<-opened
+			}
+		}
+		return nil
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	r.do(id, "stop")
+	r.want(r.do(id, "suspend"), store.Done)
+	resuming.Store(true)
+	resume := r.do(id, "resume")
+	<-starting
+	close(begin)
+	time.Sleep(40 * time.Millisecond)
+	close(goOn)
+	r.want(resume, store.Done)
+	r.idle()
+	if !r.openNet(id) {
+		t.Error("the old stop closed the network of a newer resume")
+	}
+	r.consistent()
+}
+
+// A reload that was cut off is continued, and opening the network fails once.
+func TestContinuedReloadThatCannotOpenIsReconciled(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.close()
+	r = open(t, dir, false)
+	r.e.RetryEvery = 20 * time.Millisecond
+	err := r.st.Update(func(s *store.State) error {
+		op := &store.Op{ID: "op_x", Kind: "reload", Engineer: id, State: store.Running, Attempt: 1, Created: time.Now()}
+		for _, n := range []string{"refresh_profile", "block", "reload_instance", "apply_rules", "follow", "check_exit", "open_network"} {
+			op.Steps = append(op.Steps, store.Step{Name: n, State: store.Pending})
+		}
+		s.Ops["op_x"], s.Engineers[id].LastOp = op, "op_x"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failed atomic.Bool
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Network.Open" && !failed.Swap(true) {
+			return errors.New("nft does not answer")
+		}
+		return nil
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.want("op_x", store.Failed)
+	eventually(t, "open again", func() bool { return r.openNet(id) && r.st.Get().Engineers[id].Fault == "" })
+}

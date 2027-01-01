@@ -74,6 +74,7 @@ type Engine struct {
 	locks  locks
 	heavy  chan struct{}
 	opened openings
+	closed openings      // the count of opened when a failed operation last closed the network
 	faults openings      // counts setFault, so that only the last one is written later
 	access chan struct{} // one place, held from setting an office allow-list until it is the stored one
 	known  bool          // the stored allow-list is in force; guarded by access
@@ -172,6 +173,7 @@ type lock struct {
 	sem    chan struct{}
 	cancel context.CancelCauseFunc // of the holder
 	next   string                  // the operation that took over and has not had the lock yet
+	ahead  *ahead                  // what runs early for next, or for who was next before
 }
 
 func (l *locks) get(id string) *lock {
@@ -200,14 +202,18 @@ func (l *locks) acquireFor(ctx context.Context, id, op string) (context.Context,
 	held, cancel := context.WithCancelCause(ctx)
 	l.mu.Lock()
 	k.cancel = cancel
-	switch k.next {
-	case "":
-	case op:
+	var before *ahead
+	if k.next == "" || k.next == op {
 		k.next = ""
-	default:
+		before, k.ahead = k.ahead, nil
+	} else {
 		cancel(errTakenOver)
 	}
 	l.mu.Unlock()
+	if before != nil {
+		before.end(errTakenOver)
+		before.wg.Wait()
+	}
 	return held, func() {
 		l.mu.Lock()
 		k.cancel = nil
@@ -231,30 +237,51 @@ func (l *locks) busy(id string) bool { return len(l.get(id).sem) > 0 }
 
 func takenOver(ctx context.Context) bool { return errors.Is(context.Cause(ctx), errTakenOver) }
 
+// early runs fn while the operation that took over waits for its turn. It does nothing when
+// that operation has had its turn or another took over from it. Whoever gets the lock next
+// by right ends fn and waits for it, so it cannot come after something newer.
+func (l *locks) early(id, op string, fn func(context.Context)) bool {
+	k := l.get(id)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if k.next != op || k.cancel == nil {
+		return false
+	}
+	if k.ahead == nil {
+		k.ahead = &ahead{}
+		k.ahead.ctx, k.ahead.end = context.WithCancelCause(context.Background())
+	}
+	a := k.ahead
+	a.wg.Add(1)
+	go func() { defer a.wg.Done(); fn(a.ctx) }()
+	return true
+}
+
+// ahead is what early has started for one turn.
+type ahead struct {
+	ctx context.Context
+	end context.CancelCauseFunc
+	wg  sync.WaitGroup
+}
+
 // acquire gives an operation its engineer. One that takes over may have to wait for a call
 // that does not stop at once, so the traffic is blocked before that. The operation blocks
 // again when it has its turn: what it waited for may have opened the network in between.
 func (e *Engine) acquire(op *store.Op) (context.Context, func(), error) {
-	p := eng(e, op.Engineer)
-	if !kinds[op.Kind].takesOver || p == nil || !e.locks.busy(op.Engineer) {
-		return e.locks.acquireFor(e.ctx, op.Engineer, op.ID)
-	}
-	turn, mine := context.WithCancelCause(context.Background())
-	defer mine(nil)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		err := e.alone(turn, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
-		if err != nil && !takenOver(turn) {
-			e.Logger.Error("the network could not be blocked yet", "engineer", p.ID, "error", e.scrub(err.Error()))
+	if p := eng(e, op.Engineer); kinds[op.Kind].takesOver && p != nil {
+		e.wg.Add(1) // so that Close waits for it
+		started := e.locks.early(op.Engineer, op.ID, func(turn context.Context) {
+			defer e.wg.Done()
+			err := e.alone(turn, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+			if err != nil && !takenOver(turn) {
+				e.Logger.Error("the network could not be blocked yet", "engineer", p.ID, "error", e.scrub(err.Error()))
+			}
+		})
+		if !started {
+			e.wg.Done()
 		}
-	}()
-	ctx, unlock, err := e.locks.acquireFor(e.ctx, op.Engineer, op.ID)
-	if err == nil {
-		mine(errTakenOver) // by this operation's own step
 	}
-	<-done // it must not come after whatever is next
-	return ctx, unlock, err
+	return e.locks.acquireFor(e.ctx, op.Engineer, op.ID)
 }
 
 // kind says when an operation on one engineer is allowed and what it does.
@@ -620,6 +647,7 @@ func (e *Engine) run(id string) {
 	if op == nil {
 		return
 	}
+	e.Hook("run " + op.Kind)
 	if isShared(op.Kind) {
 		e.runShared(op)
 		return
@@ -804,7 +832,11 @@ func (e *Engine) closeAfter(held context.Context, k kind, engineer string) {
 		return
 	}
 	err := e.alone(held, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
-	if err == nil || takenOver(held) {
+	if takenOver(held) {
+		return
+	}
+	e.closed.set(engineer, e.opened.of(engineer))
+	if err == nil {
 		return
 	}
 	e.Logger.Error("the network could not be blocked", "engineer", engineer, "error", e.scrub(err.Error()))
@@ -836,6 +868,15 @@ func (o *openings) add(engineer string) {
 		o.n = map[string]int{}
 	}
 	o.n[engineer]++
+}
+
+func (o *openings) set(engineer string, n int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.n == nil {
+		o.n = map[string]int{}
+	}
+	o.n[engineer] = n
 }
 
 // closeLater repeats closing a network, the first time after the given pause, until it works

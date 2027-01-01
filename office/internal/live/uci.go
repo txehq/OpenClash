@@ -123,8 +123,8 @@ func withoutComments(b []byte) []byte {
 			c := line[i]
 			switch {
 			case quote != 0:
-				if c == '\\' && quote == '"' {
-					i++
+				if c == '\\' && quote == '"' || c == '\'' && quote == c && i+1 < len(line) && line[i+1] == c {
+					i++ // the next one is part of the text: \" or ''
 				} else if c == quote {
 					quote, begins = 0, false
 				}

@@ -108,11 +108,12 @@ func (e *Engine) carryOn(cutShort []string, kept map[string]bool) {
 				if kept[id] {
 					continue
 				}
-				// takeOver closed it when nothing had been opened yet; any other count
-				// means that an operation has opened it since
-				if err := e.reconcile(id, 0, false); !settled(err) {
+				// takeOver closed it, or since then an operation that failed; any other
+				// count means that it has been opened after that
+				closed := e.closed.of(id)
+				if err := e.reconcile(id, closed, false); !settled(err) {
 					e.Logger.Warn("not reconciled yet", "engineer", id, "reason", e.scrub(err.Error()))
-					e.reconcileLater(id, 0, false)
+					e.reconcileLater(id, closed, false)
 				}
 			case store.Stopped, store.Suspended:
 				e.keepBlocked(id)
