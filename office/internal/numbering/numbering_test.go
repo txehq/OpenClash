@@ -23,6 +23,7 @@ func fill(t *testing.T, c config.Config, snap live.Snapshot, n int) []Alloc {
 		if len(problems) > 0 {
 			t.Fatalf("slot %d: %v", i, problems)
 		}
+		a.Reserved = false // they are made
 		taken = append(taken, a)
 	}
 	return taken
@@ -75,15 +76,15 @@ func TestEveryClashIsRefusedWithItsReason(t *testing.T) {
 		snap         live.Snapshot
 		field, holds string
 	}{
-		"vlan":        {live.Snapshot{VLANs: []live.VLAN{{ID: 401, Where: "interface eth0.401"}}}, "vlan_base", "interface eth0.401"},
-		"network":     {live.Snapshot{Nets: []live.Net{{Prefix: pfx("10.40.1.128/25"), Where: "interface br-lab"}}}, "cidr_base", "br-lab"},
-		"wide route":  {live.Snapshot{Nets: []live.Net{{Prefix: pfx("10.0.0.0/8"), Where: "the route on tun0"}}}, "cidr_base", "tun0"},
-		"port":        {live.Snapshot{Ports: []live.Port{{Number: 20015, Where: "a running program"}}}, "port_base", "20015"},
-		"mark":        {live.Snapshot{Marks: []live.Mark{{Value: 0x4001, Mask: 0xffffffff, Where: "a firewall rule"}}}, "mark_base", "0x4001"},
-		"masked mark": {live.Snapshot{Marks: []live.Mark{{Value: 0x4000, Mask: 0xf000, Where: "a policy rule"}}}, "mark_base", "a policy rule"},
-		"core mark":   {live.Snapshot{Marks: []live.Mark{{Value: 0x14001, Mask: 0xffffffff, Where: "a firewall rule"}}}, "mark_base", "0x14001"},
-		"table":       {live.Snapshot{Tables: []live.Table{{ID: 0x4001, Where: "route table 16385"}}}, "mark_base", "16385"},
-		"instance":    {live.Snapshot{Instances: []live.Instance{{Number: 11}}}, "instance", "instance 11"},
+		"vlan":            {live.Snapshot{VLANs: []live.VLAN{{ID: 401, Where: "interface eth0.401"}}}, "vlan_base", "interface eth0.401"},
+		"network":         {live.Snapshot{Nets: []live.Net{{Prefix: pfx("10.40.1.128/25"), Where: "interface br-lab"}}}, "cidr_base", "br-lab"},
+		"wide route":      {live.Snapshot{Nets: []live.Net{{Prefix: pfx("10.0.0.0/8"), Where: "the route on tun0"}}}, "cidr_base", "tun0"},
+		"port":            {live.Snapshot{Ports: []live.Port{{Number: 20015, Where: "a running program"}}}, "port_base", "20015"},
+		"mark":            {live.Snapshot{Marks: []live.Mark{{Value: 0x4001, Mask: 0xffffffff, Where: "a firewall rule"}}}, "mark_base", "0x4001"},
+		"connection mark": {live.Snapshot{Marks: []live.Mark{{Value: 0x14001, Mask: 0xffffffff, Where: "a firewall rule"}}}, "mark_base", "0x14001"},
+		"masked mark":     {live.Snapshot{Marks: []live.Mark{{Value: 0x4000, Mask: 0xf000, Where: "a policy rule"}}}, "mark_base", "a policy rule"},
+		"table":           {live.Snapshot{Tables: []live.Table{{ID: 0x4001, Where: "route table 16385"}}}, "mark_base", "16385"},
+		"instance":        {live.Snapshot{Instances: []live.Instance{{Number: 11}}}, "instance", "instance 11"},
 	} {
 		taken := []Alloc{plan(c, 0)}
 		taken[0].FakeIP = pfx("198.19.0.0/21")
@@ -175,6 +176,137 @@ func TestNobodyIsRenumbered(t *testing.T) {
 	}
 }
 
+// Traffic that has passed the control instance's table carries one more bit.
+func TestPassedMarkOfTheControlInstance(t *testing.T) {
+	snap := live.Snapshot{Marks: []live.Mark{{Value: 0x24000, Mask: 0xffffffff, Where: "a firewall rule"}, {Value: 0x24001, Mask: 0xffffffff, Where: "another"}}}
+	p := Check(config.Default(), snap, nil)
+	if len(p) != 1 || p[0].Field != "mark_base" || !strings.Contains(p[0].Message, "0x24000") {
+		t.Errorf("%v", p)
+	}
+}
+
+func TestPortalPorts(t *testing.T) {
+	c := config.Default()
+	snap := live.Snapshot{Ports: []live.Port{{Number: 19443, Where: "a running program (tcp)"}, {Number: 19053, Where: "a running program (udp)", Portal: true}}}
+	if p := Check(c, snap, nil); len(p) > 0 {
+		t.Errorf("the portal is off: %v", p)
+	}
+	c.Portal.Enabled = true
+	p := Check(c, snap, nil)
+	if len(p) != 1 || p[0].Field != "portal.port" || p[0].Slot != 0 {
+		t.Errorf("%v", p)
+	}
+	// an engineer who has this port from before port_base was changed
+	taken := []Alloc{plan(c, 1)}
+	taken[0].FakeIP = pfx("198.19.0.0/21")
+	taken[0].Ports.DNS = 19080
+	if p := Check(c, live.Snapshot{}, taken); len(p) != 1 || p[0].Field != "portal.http_port" {
+		t.Errorf("%v", p)
+	}
+}
+
+// What was given out and not used yet is not ours when it shows up on the router.
+func TestReservedNumbersAreNotOurs(t *testing.T) {
+	c := config.Default()
+	var taken []Alloc
+	for _, control := range []bool{true, false} {
+		a, p := Next(c, live.Snapshot{}, taken, control)
+		if len(p) > 0 {
+			t.Fatal(p)
+		}
+		taken = append(taken, a)
+	}
+	snap := live.Snapshot{Instances: []live.Instance{{Number: 10, FakeIP: taken[0].FakeIP}},
+		VLANs: []live.VLAN{{ID: 401, Where: "interface oceng1", Dev: "oceng1"}}, Ports: []live.Port{{Number: 20010, Where: "a running program"}}}
+	got := fmt.Sprint(Check(c, snap, taken))
+	for _, want := range []string{"instance 10 already exists", "VLAN 401 is used", "port 20010 is used", "fake-IP pool"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in %s", want, got)
+		}
+	}
+	if p := Check(c, live.Snapshot{}, taken); len(p) > 0 {
+		t.Errorf("they clash with themselves: %v", p)
+	}
+}
+
+func TestPortalListeners(t *testing.T) {
+	load := func(text string) (config.Config, []config.Problem) {
+		t.Helper()
+		f := filepath.Join(t.TempDir(), "oc-office")
+		if err := os.WriteFile(f, []byte("config portal 'portal'\n"+text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, p, err := config.Load(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, p
+	}
+	const on, lists = "\toption enabled '1'\n", "\tlist listen '192.0.2.1:8443'\n\tlist listen_http '192.0.2.1:8080'\n"
+	c, p := load(on + lists)
+	if len(p) > 0 {
+		t.Fatal(p)
+	}
+	for port, field := range map[int]string{8443: "portal.listen", 8080: "portal.listen_http"} {
+		snap := live.Snapshot{Ports: []live.Port{{Number: port, Where: "a running program (tcp)"}}}
+		if p := Check(c, snap, nil); len(p) != 1 || p[0].Field != field || p[0].Slot != 0 {
+			t.Errorf("%d: %v", port, p)
+		}
+		snap.Ports[0].Portal = true
+		if p := Check(c, snap, nil); len(p) > 0 {
+			t.Errorf("its own: %v", p)
+		}
+		a := plan(c, 1) // from before port_base was changed
+		a.FakeIP, a.Ports.API = pfx("198.19.0.0/21"), port
+		if p := Check(c, live.Snapshot{}, []Alloc{a}); len(p) != 1 || p[0].Field != field {
+			t.Errorf("instance with %d: %v", port, p)
+		}
+		off, p := load(lists)
+		if p = append(p, Check(off, live.Snapshot{Ports: []live.Port{{Number: port}}}, nil)...); len(p) > 0 {
+			t.Errorf("the portal is off: %v", p)
+		}
+	}
+	// another address, or UDP, is no clash
+	addr := netip.MustParseAddr
+	for _, k := range []struct {
+		p    live.Port
+		want int
+	}{
+		{live.Port{Addr: addr("192.0.2.1")}, 1}, {live.Port{Addr: addr("0.0.0.0")}, 1}, {live.Port{Addr: addr("::")}, 1},
+		{live.Port{Addr: addr("192.0.2.2")}, 0}, {live.Port{Addr: addr("::1")}, 0}, {live.Port{UDP: true}, 0},
+	} {
+		k.p.Number = 8443
+		if p := Check(c, live.Snapshot{Ports: []live.Port{k.p}}, nil); len(p) != k.want {
+			t.Errorf("%+v: %v", k.p, p)
+		}
+	}
+	for _, bad := range []string{"192.0.2.1:20001", "192.0.2.1", "192.0.2.1:0", "0.0.0.0:8443"} {
+		if _, p := load(on + "\tlist listen '" + bad + "'\n"); len(p) != 1 || p[0].Field != "portal.listen" {
+			t.Errorf("%s: %v", bad, p)
+		}
+	}
+}
+
+// cidr_base or max_engineers was changed while engineers exist: they keep what they have, and the
+// portal, which goes by the settings, would not be where they are.
+func TestChangedNetworksAreReported(t *testing.T) {
+	c := config.Default()
+	taken := fill(t, c, live.Snapshot{}, 5)
+	c.CIDRBase = pfx("10.50.0.0/16")
+	p := Check(c, live.Snapshot{}, taken)
+	if len(p) != 5 || p[0].Field != "cidr_base" || p[0].Slot != 1 || !strings.Contains(p[0].Message, "it keeps 10.40.1.0/24, and the portal listens on 10.50.1.0/24") {
+		t.Errorf("%v", p)
+	}
+	if a, p := Next(c, live.Snapshot{}, taken, false); len(p) > 0 || a.CIDR != pfx("10.50.6.0/24") {
+		t.Errorf("another engineer: %v %v", a, p)
+	}
+	c = config.Default()
+	c.MaxEngineers = 4
+	if p := Check(c, live.Snapshot{}, taken); len(p) != 1 || p[0].Field != "max_engineers" || p[0].Slot != 5 {
+		t.Errorf("%v", p)
+	}
+}
+
 func TestConfigFile(t *testing.T) {
 	load := func(text string) (config.Config, []config.Problem) {
 		t.Helper()
@@ -201,11 +333,23 @@ func TestConfigFile(t *testing.T) {
 		{"max_engineers", "option max_engineers '255'"}, {"vlan_base", "option vlan_base '4090'"},
 		{"cidr_base", "option cidr_base '10.40.0.0/20'"}, {"cidr_base", "option cidr_base '203.0.113.0/16'"},
 		{"cidr_base", "option cidr_base '198.51.0.0/16'"}, {"port_base", "option port_base '65500'"},
+		{"mark_base", "option mark_base '0x10000'"}, {"mark_base", "option mark_base '0x24000'"}, {"mark_base", "option mark_base '0xfff0'"},
 		{"fakeip_pool", "list fakeip_pool '10.40.0.0/18'"}, {"issuer", "option issuer 'http://id.example.com'"},
-		{"mark_base", "option mark_base '0x14000'"}, {"mark_base", "option mark_base '0x20000'"},
 	} {
 		if _, p := load("config office 'office'\n\t" + bad.line + "\n"); len(p) == 0 || p[0].Field != bad.field {
 			t.Errorf("%s: %v", bad.line, p)
+		}
+	}
+	for _, k := range []struct{ field, text string }{
+		{"", ""}, {"portal.port", "option port '70000'"}, {"portal.port", "option port '20001'"},
+		{"portal.http_port", "option http_port '19443'"}, {"portal.dns_port", "option dns_port 'x'"},
+	} {
+		c, p := load("config portal 'portal'\n\toption enabled '1'\n\t" + k.text + "\n")
+		if !c.Portal.Enabled || c.Enabled || k.field == "" && len(p) > 0 || k.field != "" && (len(p) != 1 || p[0].Field != k.field) {
+			t.Errorf("%s: %v", k.text, p)
+		}
+		if _, p = load("config portal 'portal'\n\t" + k.text + "\n"); len(p) > 0 {
+			t.Errorf("the portal is off, %s: %v", k.text, p)
 		}
 	}
 }

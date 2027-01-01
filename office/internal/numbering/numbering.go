@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/live"
@@ -47,6 +48,9 @@ type Alloc struct {
 	Mark     uint32       `json:"mark"`
 	Table    uint32       `json:"table"`
 	FakeIP   netip.Prefix `json:"fakeip"`
+	// Reserved says that the numbers were given out and nothing was made with them yet. What the
+	// router has under them is then somebody else's.
+	Reserved bool `json:"reserved,omitempty"`
 }
 
 // plan is the allocation of a slot without its fake-IP pool.
@@ -117,7 +121,7 @@ func pools(c config.Config, snap live.Snapshot, taken []Alloc) (free []netip.Pre
 
 func owned(taken []Alloc, instance int) bool {
 	for _, t := range taken {
-		if t.Instance == instance {
+		if t.Instance == instance && !t.Reserved {
 			return true
 		}
 	}
@@ -134,8 +138,15 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 		bySlot[t.Slot] = t
 	}
 	for _, t := range taken { // also those above a limit that was lowered
+		if t.Reserved {
+			out = append(out, Recheck(c, snap, t, taken)...)
+			continue
+		}
+		out = append(out, checkPool(t, snap)...)
 		out = append(out, checkOwn(t, snap)...)
 	}
+	out = append(out, checkMoved(c, taken)...)
+	out = append(out, checkPortal(c, snap, taken)...)
 	for slot := 0; slot <= c.MaxEngineers; slot++ {
 		if _, ok := bySlot[slot]; ok {
 			continue
@@ -161,16 +172,70 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 	return uniq
 }
 
+// Recheck finds what clashes with numbers that were given out before, when nothing was made with them
+// yet. taken may hold them too.
+func Recheck(c config.Config, snap live.Snapshot, a Alloc, taken []Alloc) []config.Problem {
+	a.Reserved = true
+	others := slices.DeleteFunc(slices.Clone(taken), func(t Alloc) bool { return t.Slot == a.Slot })
+	return append(checkNew(a, snap, others), checkPool(a, snap)...)
+}
+
+// checkMoved finds settings that were changed while engineers exist. They keep their numbers, but the
+// portal works out its addresses from the settings.
+func checkMoved(c config.Config, taken []Alloc) []config.Problem {
+	var out []config.Problem
+	for _, t := range taken {
+		if t.Slot == 0 {
+			continue
+		}
+		if now := plan(c, t.Slot).CIDR; now != t.CIDR {
+			out = append(out, config.Problem{Code: "config", Field: "cidr_base", Slot: t.Slot,
+				Message: fmt.Sprintf("cidr_base was changed while engineer slot %d exists: it keeps %s, and the portal listens on %s. Set it back, or add %s with the portal's port to portal.listen", t.Slot, t.CIDR, now, t.Gateway)})
+		}
+		if t.Slot > c.MaxEngineers {
+			out = append(out, config.Problem{Code: "config", Field: "max_engineers", Slot: t.Slot,
+				Message: fmt.Sprintf("engineer slot %d is in use and max_engineers is %d, so the portal does not listen there", t.Slot, c.MaxEngineers)})
+		}
+	}
+	return out
+}
+
+// checkPortal finds what else uses the portal's ports. Its own sockets do not count.
+func checkPortal(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem {
+	var out []config.Problem
+	if !c.Portal.Enabled {
+		return nil
+	}
+	for _, p := range c.Portal.Ports() {
+		for _, q := range snap.Ports {
+			if q.Number == p.Port && !q.Portal {
+				out = append(out, clash(0, p.Field, "port %d is used by %s", p.Port, q.Where))
+			}
+		}
+		for _, t := range taken {
+			if slices.Contains(t.Ports.all(), p.Port) {
+				out = append(out, clash(0, p.Field, "port %d is used by instance %d", p.Port, t.Instance))
+			}
+		}
+	}
+	for _, l := range c.Portal.Listen {
+		for _, q := range snap.Ports {
+			if q.Number == int(l.Addr.Port()) && !q.Portal && !q.UDP && q.On(l.Addr.Addr()) {
+				out = append(out, clash(0, l.Field, "%s is used by %s", l.Addr, q.Where))
+			}
+		}
+		for _, t := range taken { // a core listens on every address
+			if slices.Contains(t.Ports.all(), int(l.Addr.Port())) {
+				out = append(out, clash(0, l.Field, "port %d is used by instance %d", l.Addr.Port(), t.Instance))
+			}
+		}
+	}
+	return out
+}
+
 func clash(slot int, field, format string, a ...any) config.Problem {
 	return config.Problem{Code: "clash", Field: field, Slot: slot, Message: fmt.Sprintf(format, a...)}
 }
-
-// Two more marks come from the mark base: one that a core puts on what it sends itself, for each
-// slot, and one for all that says the office network's firewall table has passed a packet.
-const (
-	CoreBit = 0x10000
-	PassBit = 0x20000
-)
 
 // checkNew compares a slot nobody has with the router and the slots in use.
 func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
@@ -197,9 +262,9 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 			}
 		}
 	}
-	marks := []uint32{a.Mark, a.Mark | CoreBit}
+	marks := []uint32{a.Mark, a.Mark | config.ConnMark}
 	if a.Slot == 0 {
-		marks = append(marks, a.Mark|PassBit)
+		marks = append(marks, a.Mark|config.PassedMark)
 	}
 	for _, m := range snap.Marks {
 		for _, mark := range marks {
@@ -244,20 +309,26 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 	return out
 }
 
-// checkOwn finds something else that took an engineer's VLAN, network or fake-IP pool later. The
-// engineer's own interface is not a clash.
-func checkOwn(a Alloc, snap live.Snapshot) []config.Problem {
+// checkPool finds something else that took a fake-IP pool after it was given out.
+func checkPool(a Alloc, snap live.Snapshot) []config.Problem {
 	var out []config.Problem
 	for _, in := range snap.Instances {
-		if in.Number != a.Instance && in.FakeIP.IsValid() && in.FakeIP.Overlaps(a.FakeIP) {
+		if (in.Number != a.Instance || a.Reserved) && in.FakeIP.IsValid() && in.FakeIP.Overlaps(a.FakeIP) {
 			out = append(out, clash(a.Slot, "fakeip_pool", "fake-IP pool %s of instance %d overlaps %s of OpenClash instance %d", a.FakeIP, a.Instance, in.FakeIP, in.Number))
 		}
 	}
 	for _, n := range snap.Nets {
-		if n.Prefix.Overlaps(a.FakeIP) && n.Instance != a.Instance {
+		if n.Prefix.Overlaps(a.FakeIP) && (n.Instance != a.Instance || a.Reserved) {
 			out = append(out, clash(a.Slot, "fakeip_pool", "fake-IP pool %s of instance %d overlaps %s, used by %s", a.FakeIP, a.Instance, n.Prefix, n.Where))
 		}
 	}
+	return out
+}
+
+// checkOwn finds something else that took an engineer's VLAN or network later. The engineer's own
+// interface is not a clash.
+func checkOwn(a Alloc, snap live.Snapshot) []config.Problem {
+	var out []config.Problem
 	if a.Slot == 0 {
 		return out
 	}
@@ -275,10 +346,13 @@ func checkOwn(a Alloc, snap live.Snapshot) []config.Problem {
 }
 
 // Next allocates the lowest free slot, or the control instance when control is set. It
-// returns the problems that forbid it; a clash is never worked around by taking another slot.
+// returns the problems that forbid it; a clash is never worked around by taking another slot. The
+// control instance may be allocated anew as long as its numbers are only reserved.
 func Next(c config.Config, snap live.Snapshot, taken []Alloc, control bool) (Alloc, []config.Problem) {
 	slot := 0
-	if !control {
+	if control {
+		taken = slices.DeleteFunc(slices.Clone(taken), func(t Alloc) bool { return t.Slot == 0 })
+	} else {
 		used := map[int]bool{}
 		for _, t := range taken {
 			used[t.Slot] = true
@@ -301,6 +375,6 @@ func Next(c config.Config, snap live.Snapshot, taken []Alloc, control bool) (All
 	}
 	a := plan(c, slot)
 	free, _ := pools(c, snap, taken)
-	a.FakeIP = free[0]
+	a.FakeIP, a.Reserved = free[0], true
 	return a, nil
 }

@@ -15,7 +15,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -26,14 +28,21 @@ const usage = `usage: oc-office [-run dir] [-wait] <command>
   add <name> <email> [follow]      the subscription link is read from standard input
   stop|start|suspend|resume|reload|retry <id>
   follow <id> on|off
+  subscription <id>                another link, read from standard input; kept only if it works
+  wifi-password <id>               show it; this works once for each password
+  wifi-password <id> replace       make a new one
   delete-preview <id>
   delete <id> <name>               the name confirms it
   reload-all
+  control-state
+  control-profile                  the control instance's link, read from standard input
   control                          groups and choices of the control instance
   select <group> <node>            choose on the control instance
   company-rules [set]              "set" reads {"rev","rules"} from standard input
   office-access [set]              the same
   preflight                        what keeps the office network from being used
+  preflight --offline              the same without the daemon, such as before it is turned on
+  ops                              what runs, and the last of each kind that concerns everyone
   op <id>
   log                              the last 90 days
 
@@ -46,6 +55,9 @@ func main() {
 	run := flag.String("run", "/var/run/oc-office", "directory of the sockets")
 	wait := flag.Bool("wait", false, "wait for the operation")
 	flag.Parse()
+	if slices.Equal(flag.Args(), []string{"preflight", "--offline"}) {
+		os.Exit(offline())
+	}
 	method, path, body, err := request(flag.Args(), os.Stdin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "oc-office:", err)
@@ -53,6 +65,17 @@ func main() {
 		os.Exit(2)
 	}
 	os.Exit(call(*run, method, path, body, *wait))
+}
+
+// offline lets the daemon's program do the check: it knows which parts it has.
+func offline() int {
+	self, err := os.Executable()
+	if err == nil {
+		daemon := filepath.Join(filepath.Dir(self), "oc-officed")
+		err = syscall.Exec(daemon, []string{daemon, "-preflight"}, os.Environ())
+	}
+	fmt.Fprintln(os.Stderr, "oc-office:", err)
+	return 1
 }
 
 // request turns the arguments into an API call.
@@ -70,8 +93,8 @@ func request(args []string, stdin io.Reader) (method, path string, body any, err
 		return b, err
 	}
 	plain := map[string]string{"engineers": "GET /v1/engineers", "reload-all": "POST /v1/reload-all",
-		"control": "GET /v1/control/selections", "company-rules": "GET /v1/company-rules",
-		"office-access": "GET /v1/office-access", "preflight": "GET /v1/preflight", "log": "GET /v1/log"}
+		"control-state": "GET /v1/control", "control": "GET /v1/control/selections", "company-rules": "GET /v1/company-rules",
+		"office-access": "GET /v1/office-access", "preflight": "GET /v1/preflight", "ops": "GET /v1/ops", "log": "GET /v1/log"}
 	if p, ok := plain[cmd]; ok && len(args) == 0 {
 		method, path, _ = strings.Cut(p, " ")
 		return method, path, nil, nil
@@ -91,6 +114,16 @@ func request(args []string, stdin io.Reader) (method, path string, body any, err
 		return "POST", id + "/" + cmd, nil, nil
 	case cmd == "follow" && len(args) == 2 && (args[1] == "on" || args[1] == "off"):
 		return "PUT", id + "/follow", map[string]any{"follow": args[1] == "on"}, nil
+	case cmd == "subscription" && len(args) == 1:
+		link, err := input("the subscription link")
+		return "PUT", id + "/subscription", map[string]any{"subscription": string(link)}, err
+	case cmd == "control-profile" && len(args) == 0:
+		link, err := input("the subscription link")
+		return "PUT", "/v1/control/profile", map[string]any{"subscription": string(link)}, err
+	case cmd == "wifi-password" && len(args) == 1:
+		return "POST", id + "/wifi-password/show", nil, nil
+	case cmd == "wifi-password" && len(args) == 2 && args[1] == "replace":
+		return "POST", id + "/wifi-password/replace", nil, nil
 	case cmd == "delete" && len(args) == 2:
 		return "DELETE", id, map[string]any{"confirm_name": args[1]}, nil
 	case cmd == "select" && len(args) == 2:

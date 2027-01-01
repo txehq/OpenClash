@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 )
 
@@ -14,9 +15,9 @@ const (
 	// ifacePrefix is how numbering names every engineer interface. The rules match it, so what
 	// has no element in a set yet is refused, not let through.
 	ifacePrefix = "oceng"
-	// passBit and coreBit are added to the mark base. numbering checks both for clashes.
-	passBit = numbering.PassBit // traffic this table has passed: what the rules in fw4 accept
-	coreBit = numbering.CoreBit // what a core sends itself; package instances sets it as routing-mark
+	// passBit and coreBit are added to the mark base. the configuration keeps them free, numbering checks them for clashes.
+	passBit = config.PassedMark // traffic this table has passed: what the rules in fw4 accept
+	coreBit = config.ConnMark   // what a core sends itself; package instances sets it as routing-mark
 	maxSlot = 254
 )
 
