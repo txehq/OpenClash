@@ -338,7 +338,7 @@ smallest free one up to the limit.
 
 A full fw4 reload (`fw4 reload`, and the one OpenWrt does when WAN comes up) wipes the rules of
 every instance. fw4 then reloads instances 1..9 one after another, about 6 s each, as before;
-those from 10 up reload in the background, at the same time, so the last one does not wait for
+those from 10 up reload in the background (their cores keep running), so the last one does not wait for
 all others. Until its rules are back, an instance's clients are not proxied. A `stop` or
 `remove` waits for a reload of that instance that is under way.
 

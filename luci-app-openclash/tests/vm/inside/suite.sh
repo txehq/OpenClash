@@ -10,6 +10,9 @@
 #   above9    instances 1, 2, 9, 10, 13, 20 and 21 together (multi-instance/run-above9.sh), a
 #             client of each, instance 2 removed, a plain reinstall and a reboot
 #   stock     hot install over stock, a plain reinstall, a reboot: instance 1 as it was
+#   scale     instances 1 and 10..41 started at once, a reboot, some restarted and removed under
+#             open connections (an 8 vCPU, 4 GiB VM)
+#   update    an in-app update with instances 2, 10, 13, 20 and 21
 #   p1        the same from v0.48.002_p1 with instances 1 and 2
 set -uo pipefail
 . /src/vm/inside/common.sh
@@ -197,7 +200,7 @@ part_above9() {
    prep; hot_install
    a9 900 a01_default_limit a02_mixed a03_numbers a04_luci
    clients clients-of-seven 1 2 9 10 13 20 21
-   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq
+   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2
    clients clients-after-refusals 1 2 9 10 13 20 21
    a9 600 a08_remove_two
    clients clients-without-2 1 9 10 13 20 21
@@ -220,6 +223,61 @@ part_stock() {
    plain_install reinstall 1
    reboot_vm reboot 1
    clients clients 1
+   vm "cat > /tmp/b.yaml" < "$VMI/b.yaml" # gone with the reboot
+   a9 900 a15_parallel_start
+}
+
+many_clients() { # many_clients <check> <mode args...>: scale-clients.py with its last line as result
+   local check=$1 rc; shift
+   OUT=$(python3 /src/vm/inside/scale-clients.py "$@"); rc=$?
+   [ "$rc" = 0 ] && result PASS "$check" "$OUT" || result FAIL "$check" "$OUT"
+}
+part_scale() {
+   local all n t0 stop=/work/stream.stop i boot before
+   prep; hot_install
+   all=$(seq -s, 10 41); for n in $(seq 10 41); do ip -n ocB addr replace "10.40.0.$((100 + n))/24" dev eth0; done
+   all=1,$all
+   a9 900 s01_add_many s02_start_all
+   many_clients clients-of-33 stable 5 60 "$all"
+   before=$(numbers)
+   boot=$(vm "cat /proc/sys/kernel/random/boot_id")
+   t0=$(date +%s)
+   vm "sync; reboot" >/dev/null 2>&1
+   many_clients ready-after-reboot stable 45 420 "$all"
+   echo "seconds from the reboot command; the VM's uptime now: $(vm 'cut -d. -f1 /proc/uptime') s, $(( $(date +%s) - t0 )) s since the command"
+   [ -n "$boot" ] && [ "$(vm "cat /proc/sys/kernel/random/boot_id")" != "$boot" ] && [ "$(numbers)" = "$before" ] && result PASS rebooted "a new boot, every number as before" || result FAIL rebooted "same boot or changed numbers"
+   cores 1 $(seq 10 41) > /work/notup; [ -s /work/notup ] && echo "not up:$(cat /work/notup)"
+   a9 300 s03_after_boot
+   # streams of everyone while 15, 27, 33 restart and 20, 36 go
+   rm -f "$stop"
+   python3 /src/vm/inside/scale-clients.py stream "$stop" "$all" > /work/streams & local sp=$!
+   sleep 5
+   a9 400 s04_middle
+   touch "$stop"; wait "$sp"
+   cat /work/streams
+   OUT=$(awk '$1 !~ /^(15|20|27|33|36)$/ { n++; split($2, a, "="); split($3, g, "="); if ($4 != "end=open" || a[2] < 20 || g[2] > 3) bad = bad " " $0 ";"; if (g[2] > m) m = g[2] } END { print n " streams, longest gap " m " s;" bad; exit !(n == 28 && bad == "") }' /work/streams) \
+      && result PASS open-connections "$OUT" || result FAIL open-connections "$OUT"
+   many_clients clients-after-middle stable 5 60 "1,$(seq -s, 10 19),$(seq -s, 21 35),$(seq -s, 37 41)"
+   a9 400 s05_fw4_reload
+}
+
+part_update() {
+   prep; hot_install
+   # the same package with a later version: what the next release is to the updater
+   local d=/work/newpkg; rm -rf "$d"; mkdir -p "$d/c"
+   tar -xzf "$PKG" -C "$d"; tar -xzf "$d/control.tar.gz" -C "$d/c"
+   sed -i 's/^Version: .*/Version: 0.48.002_p99/' "$d/c/control"
+   tar --owner=0 --group=0 -czf "$d/control.tar.gz" -C "$d/c" .
+   tar -czf "$d/new.ipk" -C "$d" ./debian-binary ./data.tar.gz ./control.tar.gz
+   vm "cat > /tmp/oc-new.ipk" < "$d/new.ipk"
+   for n in 110 120 121; do ip -n ocB addr replace "10.40.0.$n/24" dev eth0; done
+   a9 300 u01_setup
+   many_clients clients-before stable 3 60 1,10,20,21
+   a9 900 u02_update
+   many_clients clients-after-update stable 5 90 1,10,20,21
+   reboot_vm reboot 1 2 10 20
+   a9 60 u03_boot
+   many_clients clients-after-reboot stable 5 90 1,10,20
 }
 
 part_p1() {

@@ -77,13 +77,15 @@ remove each other's containers. Two runs at once on one setup need a different `
 
 ## above9.sh
 
-Three more containers on the same setup, in parallel; `above9.sh <package> <part...>` runs some:
+Five more containers on the same setup, in parallel; `above9.sh <package> <part...>` runs some:
 
 | part | checks |
 |---|---|
 | above9 | hot install over stock, then `multi-instance/run-above9.sh` with instances 1, 2, 9, 10, 13, 20 and 21 running together (2 GiB VM): numbers, LuCI, refusals, settings, no catch-all, a full fw4 reload, a stop during it, one procd service per instance (again after the reboot), dnsmasq left alone, removal of 2. Between them a client of each instance asks DNS and fetches a page: the fake-ip must be of its own instance's range and the page come through its own exit. Last a plain reinstall (backup and restore) and a reboot, each with every number unchanged |
-| stock | hot install over stock, plain reinstall, reboot: instance 1 as before, the limit 9 |
+| stock | hot install over stock, plain reinstall, reboot: instance 1 as before, the limit 9; then instances 2 to 9 started together five times: no firewall include is lost |
 | p1 | stock to v0.48.002_p1 (pinned) with instances 1 and 2, then the same three steps with this package, and one procd service per instance after the reboot |
+| update | the updater of the installed package installs a later version (this package with another version number, served by `release/curl-stub.sh`) with instances 2, 10, 13, 20 and 21: same settings, files, boot links and numbers; a disabled instance stays off; then a reboot |
+| scale | instances 1 and 10 to 41 (8 vCPUs, 4 GiB VM): started at once, a reboot, three restarted and two removed while every client holds an open stream, a full fw4 reload. Each client has its own exit (`inside/scale-clients.py`). Prints times and memory |
 
 To look at the dashboards in a browser: `run.sh --keep <package>` prints container a's port
 (`127.0.0.1:<port>` on remote-dev); `ssh -N -L 19090:127.0.0.1:<port> remote-dev`, then open

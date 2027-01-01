@@ -142,6 +142,13 @@ a04_luci() {
    luci_login
    out=$(luci 13 instances | jsonfilter -e '@.current' -e '@.instances[*].id' | tr '\n' ' ')
    [ "$out" = "13 1 2 9 10 13 20 21 " ] && pass "LuCI lists and selects instance 13" || fail "LuCI instances: $out"
+   # its add button: only 2..9, also when those are all taken and the limit leaves 11 free
+   [ "$(luci 1 instances | jsonfilter -e '@.next_free')" = 3 ] || fail "LuCI offers $(luci 1 instances | jsonfilter -e '@.next_free'), not 3"
+   for n in 3 4 5 6 7 8; do touch "/etc/config/openclash_$n"; done
+   local token; token=$(luci 1 settings | grep -oE '"token": *"[0-9a-f]+"|name="token" value="[0-9a-f]+"' | head -1 | grep -oE '[0-9a-f]{16,}')
+   out=$(luci 1 instance_add -d "token=$token")
+   [ -z "$(luci 1 instances | jsonfilter -e '@.next_free')" ] && echo "$out" | grep -q 'Instances 2 to 9 all exist' && [ ! -f /etc/config/openclash_11 ] && pass "LuCI's add button never takes a number from 10 up: $out" || fail "LuCI add with 2..9 taken: $out"
+   for n in 3 4 5 6 7 8; do [ -s "/etc/config/openclash_$n" ] || rm -f "/etc/config/openclash_$n"; done
    out=$(lua -e '
       package.path = "/usr/lib/lua/?.lua;" .. package.path
       local I = require "luci.openclash_instance"
@@ -431,15 +438,253 @@ a14_dnsmasq() {
    ! uci -q get dhcp.@dnsmasq[0].server | grep -q "127.0.0.1#7974" && [ "$(pgrep dnsmasq | sort | tr '\n' ' ')" != "$m" ] && pass "and again when it takes the redirect back" || fail "redirect of 2 not taken back: '$(uci -q get dhcp.@dnsmasq[0].server)'"
 }
 
-a09_firewall() {
+a09_firewall() { a09_firewall_of a09; }
+a09_firewall_of() {
    # fw4 fails as a whole, and the router has no firewall, when one include lost its path
-   T=a09
+   T=$1
    local n bad="" out
-   for n in $(existing); do [ "$(uci -q get "firewall.openclash$(sfx "$n").path")" = "/var/etc/openclash$(sfx "$n").include" ] || bad="$bad $n"; done
-   [ -z "$bad" ] && pass "every instance has its firewall include" || fail "firewall include without a path: instance$bad"
+   for n in $(existing); do [ "$(opt "$n" enable)" = 0 ] || [ "$(uci -q get "firewall.openclash$(sfx "$n").path")" = "/var/etc/openclash$(sfx "$n").include" ] || bad="$bad $n"; done
+   [ -z "$bad" ] && pass "every enabled instance has its firewall include" || fail "firewall include without a path: instance$bad"
    out=$(fw4 print 2>&1 >/dev/null) && nft list chain inet fw4 input >/dev/null 2>&1 && pass "fw4 renders and is loaded" || fail "fw4: $(echo "$out" | head -1)"
    out=$(sh "$RS" check-ranges 2>&1) && pass "$out" || fail "check-ranges: $(echo "$out" | head -2 | tr '\n' ' ')"
 }
 
+# ---------------------------------------------------------------------------------------
+# a16: the rules lock of 10 is held for a whole background reload, and not by what the custom
+# firewall script leaves running
+a16_rules_lock() {
+   T=a16
+   local h=/etc/openclash_10/custom/openclash_custom_firewall_rules.sh l=/tmp/lock/openclash_10.rules i=0
+   cp "$h" /tmp/a16.hook; rm -f /tmp/a16.in
+   printf '#!/bin/sh\ntouch /tmp/a16.in\nsleep 4\nsleep 120 &\n' > "$h"
+   sh /var/etc/openclash_10.include
+   while [ ! -e /tmp/a16.in ] && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+   [ -e /tmp/a16.in ] || fail "the reload did not run the custom script"
+   flock -n "$l" true && fail "a stop or remove can run in the middle of a background reload" || pass "the lock is held while a background reload runs"
+   flock -w 40 "$l" true 2>/dev/null || sleep 15
+   flock -n "$l" true && pass "free after the reload" || fail "held after the reload"
+   : > /tmp/openclash_10.log; /etc/init.d/openclash_10 restart >/dev/null 2>&1; started 10 || fail "start of 10"
+   sleep 3
+   flock -n "$l" true && pass "free after a start whose custom script left a process running" || fail "a process of the custom script holds the lock after a start: stop and remove wait for it"
+   cp /tmp/a16.hook "$h"; for i in $(pgrep -f '^sleep 120$'); do kill "$i"; done
+   : > /tmp/openclash_10.log; /etc/init.d/openclash_10 restart >/dev/null 2>&1; started 10 || fail "restart of 10"
+}
+
+# ---------------------------------------------------------------------------------------
+# a17: instance 2 leaves dnsmasq alone when it changed nothing, but not after a change that was
+# cut short, and still repairs an empty resolv file
+a17_dnsmasq_of_2() {
+   T=a17
+   local r=/tmp/resolv.conf.d/resolv.conf.auto f before
+   /etc/init.d/openclash stop >/dev/null 2>&1   # instance 1 answers for dnsmasq while it runs
+   sleep 3
+   nslookup www.apple.com 127.0.0.1 >/dev/null 2>&1 || fail "the VM resolves nothing: no test"
+   before=$(pidof dnsmasq)
+   /etc/init.d/openclash_2 stop >/dev/null 2>&1; sleep 2
+   [ "$(pidof dnsmasq)" = "$before" ] && pass "a stop of 2 that changes nothing keeps dnsmasq" || fail "dnsmasq restarted for nothing"
+   # a stop cut short: it deleted a domain file dnsmasq has loaded, and did not get to the restart
+   f=$(sed -n 's/^conf-dir=//p' /tmp/etc/dnsmasq.conf.cfg* | head -1); f=${f%%,*}
+   echo 'address=/a17.test/192.0.2.17' > "$f/dnsmasq_openclash_2_custom_domain.conf"
+   /etc/init.d/dnsmasq restart >/dev/null 2>&1; sleep 2
+   nslookup a17.test 127.0.0.1 2>/dev/null | grep -q 192.0.2.17 || fail "dnsmasq did not load $f"
+   : > /tmp/a17.trace
+   # the stop is killed at its first "uci commit dhcp", right after it deleted the file
+   mkdir -p /tmp/a17.bin; printf '#!/bin/sh\n[ "$1 $2 $3" = "-q commit dhcp" ] && { echo cut >> /tmp/a17.trace; kill -9 $PPID; exit; }\nexec /sbin/uci "$@"\n' > /tmp/a17.bin/uci; chmod +x /tmp/a17.bin/uci
+   PATH=/tmp/a17.bin:$PATH sh /etc/rc.common /etc/init.d/openclash_2 stop >/dev/null 2>&1
+   [ -s /tmp/a17.trace ] && [ ! -e "$f/dnsmasq_openclash_2_custom_domain.conf" ] || fail "the stop was not cut short where the test needs it"
+   : > /tmp/openclash_2.log; /etc/init.d/openclash_2 start >/dev/null 2>&1; started 2 || fail "start of 2"
+   nslookup a17.test 127.0.0.1 2>/dev/null | grep -q 192.0.2.17 && fail "dnsmasq still serves a domain removed by a stop that was cut short" || pass "the next start drops what a cut-short stop left in dnsmasq"
+   : > "$r"; /etc/init.d/dnsmasq restart >/dev/null 2>&1; sleep 2
+   nslookup www.apple.com 127.0.0.1 >/dev/null 2>&1 && fail "resolves without a resolv file: no test"
+   /etc/init.d/openclash_2 stop >/dev/null 2>&1; sleep 2
+   grep -q nameserver "$r" && nslookup www.apple.com 127.0.0.1 >/dev/null 2>&1 && pass "a stop of 2 repairs an empty resolv file" || fail "a stop of 2 leaves the empty resolv file"
+   grep -q nameserver "$r" || /etc/init.d/network reload
+   rm -rf /tmp/a17.bin
+   : > /tmp/openclash.log; : > /tmp/openclash_2.log
+   /etc/init.d/openclash start >/dev/null 2>&1; started 1 || fail "start of 1"
+   /etc/init.d/openclash_2 start >/dev/null 2>&1; started 2 || fail "start of 2"
+}
+
+# ---------------------------------------------------------------------------------------
+# a15: instances 2..9 starting together, as after a plain install (part stock)
+a15_parallel_start() {
+   T=a15
+   local n r i bad lost=0 broken=0 rounds=5
+   for n in 2 3 4 5 6 7 8 9; do
+      [ -f "/etc/config/openclash_$n" ] || sh "$RS" add "$n" >/dev/null 2>&1 || fail "add $n"
+      cp /tmp/b.yaml "/etc/openclash_$n/config/b.yaml"
+      uci set "openclash_$n.config.config_path=/etc/openclash_$n/config/b.yaml"
+      uci -q delete "openclash_$n.config.instance_src_cidr"
+      uci add_list "openclash_$n.config.instance_src_cidr=10.40.0.$((100 + n))/32"
+      uci set "openclash_$n.config.enable=1"; uci commit "openclash_$n"
+   done
+   r=0
+   while [ "$r" -lt "$rounds" ]; do
+      r=$((r + 1))
+      for n in 2 3 4 5 6 7 8 9; do "/etc/init.d/openclash_$n" stop >/dev/null 2>&1; uci -q delete "firewall.openclash_$n"; : > "/tmp/openclash_$n.log"; done
+      uci commit firewall
+      for n in 2 3 4 5 6 7 8 9; do "/etc/init.d/openclash_$n" start >/dev/null 2>&1 & done; wait
+      for n in 2 3 4 5 6 7 8 9; do started "$n" 90 || fail "round $r: instance $n did not start"; done
+      bad=""
+      for n in 2 3 4 5 6 7 8 9; do [ -n "$(uci -q get "firewall.openclash_$n.path")" ] || bad="$bad $n"; done
+      [ -z "$bad" ] || { lost=$((lost + 1)); echo "round $r: include incomplete or missing: instance$bad"; }
+      fw4 print >/dev/null 2>&1 || { broken=$((broken + 1)); echo "round $r: fw4 cannot render: the next boot or firewall restart has no firewall"; }
+   done
+   [ "$lost$broken" = 00 ] && pass "$rounds parallel starts of 2..9: every include complete, fw4 renders" || fail "$rounds parallel starts of 2..9: includes lost in $lost, no firewall in $broken"
+}
+started() { # started <n> [seconds]: the last start of n put its rules in place
+   local i=0 f="/tmp/openclash$(sfx "$1").log"
+   while [ "$i" -lt "${2:-120}" ]; do
+      awk '/OpenClash Start Running/ { ok = 0 } /OpenClash Start Successful/ { ok = 1 } END { exit !ok }' "$f" 2>/dev/null && return 0
+      sleep 1; i=$((i + 1))
+   done
+   return 1
+}
+
+# ---------------------------------------------------------------------------------------
+# s01-s04: instance 1, the control instance 10 and 31 more, 11..41 (part scale)
+MANY=$(seq 10 41)
+# client config of instance n: its own exit, 10900 + n
+own_exit() { sed "s/port: 10802/port: $((10900 + $1))/" /tmp/b.yaml > "/etc/openclash_$1/config/b.yaml"; }
+configure() { # configure <n>: its own exit, client 10.40.0.(100+n), port 53 to its own DNS, enabled
+   own_exit "$1"
+   uci set "openclash_$1.config.config_path=/etc/openclash_$1/config/b.yaml"
+   uci add_list "openclash_$1.config.instance_src_cidr=10.40.0.$((100 + $1))/32"
+   uci set "openclash_$1.config.enable_redirect_dns=2"
+   uci set "openclash_$1.config.enable=1"
+   uci commit "openclash_$1"
+}
+memory() { # used memory of the router, and the cores' own (not the shared pages of the binary)
+   echo "$(free | awk '/^Mem:/ { printf "%d MiB used, %d MiB available of %d MiB", $3 / 1024, $7 / 1024, $2 / 1024 }'), $(for p in $(pidof clash); do cat "/proc/$p/status"; done 2>/dev/null | awk '/^RssAnon:/ { s += $2; n++ } END { printf "%d cores with %d MiB of their own", n, s / 1024 }')"
+}
+s01_add_many() {
+   T=s01
+   local n out t0
+   echo "memory before: $(memory)"
+   settings limit 41
+   out=$(sh "$RS" settings 2>&1) && pass "limit 41: the default pool $(echo "$out" | sed -n 's/^fakeip_pool=//p') holds instances 10..41" || fail "settings: $out"
+   t0=$(date +%s)
+   for n in $MANY; do out=$(sh "$RS" add "$n" 2>&1) && configure "$n" || fail "add $n: $out"; done
+   [ "$(existing | wc -l)" = 33 ] && pass "33 instances exist, 32 added in $(($(date +%s) - t0)) s" || fail "$(existing | wc -l) instances"
+   echo "ranges: $(opt 10 fakeip_range) ... $(opt 41 fakeip_range), $(for n in $MANY; do opt "$n" fakeip_range; done | sort -u | wc -l) different"
+   out=$(sh "$RS" add 42 2>&1) && fail "add 42 accepted" || pass "add 42: $out"
+}
+whole() { # every instance runs once, and the firewall is complete
+   local n c bad="" want
+   bad=$(services); [ -z "$bad" ] && pass "each of $(existing | wc -l) instances runs exactly once, under its own service" || fail "$(echo $bad)"
+   a09_firewall_of "$T"
+   nft list table inet fw4 > /tmp/whole.nft
+   want=$(grep -c 'oc10_\|\[oc10\]' /tmp/whole.nft); bad=""
+   for n in $(existing | sed 1d); do
+      c=$(grep -c "oc${n}_\|\[oc${n}\]" /tmp/whole.nft); [ "$c" = "$want" ] || bad="$bad $n:$c"
+      set -- $(ids "$n")
+      ip rule show | grep -q "fwmark $1 lookup $2" && ip route show table "$2" | grep -q '^local default dev lo' || bad="$bad $n:no-route"
+   done
+   [ "$want" -gt 20 ] && [ -z "$bad" ] && pass "every instance from 10 up has the same $want firewall lines, its mark rule and its route" || fail "lines of 10: $want, others:$bad"
+}
+s02_start_all() {
+   T=s02
+   local n t0 bad=""
+   /etc/init.d/openclash stop >/dev/null 2>&1; : > /tmp/openclash.log
+   for n in $MANY; do : > "/tmp/openclash_$n.log"; done
+   t0=$(date +%s)
+   for n in "" $MANY; do "/etc/init.d/openclash${n:+_$n}" start >/dev/null 2>&1 & done; wait
+   echo "start commands returned after $(($(date +%s) - t0)) s"
+   for n in 1 $MANY; do started "$n" 300 || bad="$bad $n"; done
+   [ -z "$bad" ] && pass "33 instances started at once, all complete after $(($(date +%s) - t0)) s" || fail "did not start:$bad"
+   sleep 3
+   whole
+   echo "memory with 33 instances: $(memory)"
+}
+s03_after_boot() {
+   T=s03
+   whole
+   echo "memory with 33 instances: $(memory); load $(cat /proc/loadavg)"
+}
+s04_middle() { # restart 15, 27, 33 and remove 20, 36: no other core changes
+   T=s04
+   local n before after
+   before=$(for n in $(existing); do case "$n" in (15|20|27|33|36) ;; (*) echo "$n:$(core_pid "$n")" ;; esac; done)
+   for n in 15 27 33; do : > "/tmp/openclash_$n.log"; "/etc/init.d/openclash_$n" restart >/dev/null 2>&1; done
+   for n in 20 36; do sh "$RS" remove "$n" >/dev/null 2>&1 || fail "remove $n"; done
+   for n in 15 27 33; do started "$n" || fail "restart $n"; done
+   sleep 3
+   after=$(for n in $(existing); do case "$n" in (15|27|33) ;; (*) echo "$n:$(core_pid "$n")" ;; esac; done)
+   [ "$(echo "$before" | wc -l)" = 28 ] && [ "$before" = "$after" ] && pass "15, 27, 33 restarted, 20 and 36 removed: the other 28 cores keep their process ids" || fail "others: $(echo $before) -> $(echo $after)"
+   whole
+}
+
+s05_fw4_reload() { # as when WAN comes up: until every instance has all its rules again
+   T=s05
+   local n t0 before now i=0 pids
+   lines_of_all() { nft list table inet fw4 | awk '{ while (match($0, /oc[0-9]+_|\[oc[0-9]+\]/)) { k = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", k); c[k]++; $0 = substr($0, RSTART + RLENGTH) } } /openclash_mangle|openclash_excl/ { c[1]++ } END { for (k in c) print k ":" c[k] }' | sort -n; }
+   before=$(lines_of_all); pids=$(pidof clash)
+   t0=$(date +%s)
+   fw4 -q reload >/dev/null 2>&1
+   echo "fw4 reload returned after $(($(date +%s) - t0)) s"
+   while [ "$i" -lt 200 ]; do now=$(lines_of_all); [ "$now" = "$before" ] && break; sleep 1; i=$(($(date +%s) - t0)); done
+   [ "$now" = "$before" ] && [ "$(pidof clash)" = "$pids" ] && pass "every instance has all its rules $(($(date +%s) - t0)) s after a full fw4 reload, same cores" || fail "after $i s: $(echo $now)"
+   sleep 5; whole
+}
+
+# ---------------------------------------------------------------------------------------
+# u01, u02: an in-app update with instances from 10 up (part update)
+u_state() {
+   md5sum /etc/config/openclash /etc/config/openclash_[0-9]* /etc/config/openclash_instances
+   find /etc/openclash_[0-9]*/config /etc/openclash_[0-9]*/custom -type f -exec md5sum {} + | sort -k2
+   ls /etc/rc.d | grep openclash
+   numbers
+}
+u01_setup() { # 2, 10, 13, 20, 21 with numbers from changed settings; 13 disabled, 21 not started at boot
+   T=u01
+   local n out
+   settings limit 30; settings port_base 21000; settings mark_base 0x5000
+   for n in 2 10 13 20 21; do
+      out=$(sh "$RS" add "$n" 2>&1) || { fail "add $n: $out"; continue; }
+      if [ "$n" = 2 ]; then
+         cp /tmp/b.yaml /etc/openclash_2/config/b.yaml
+         uci set openclash_2.config.config_path=/etc/openclash_2/config/b.yaml
+         uci add_list openclash_2.config.instance_src_cidr=10.40.0.102/32
+         uci set openclash_2.config.enable_redirect_dns=2; uci set openclash_2.config.enable=1; uci commit openclash_2
+      else configure "$n"; fi
+   done
+   uci set openclash_13.config.enable=0; uci commit openclash_13
+   for n in 2 10 20 21; do "/etc/init.d/openclash_$n" start >/dev/null 2>&1; started "$n" || fail "start $n"; done
+   /etc/init.d/openclash_21 disable
+   [ "$(opt 20 http_port) $(opt 20 instance_fwmark)" = "21100 0x500a" ] && [ "$(pidof clash | wc -w)" = 5 ] && pass "1, 2, 10, 20, 21 run; 13 disabled; 21 without boot link" || fail "setup: $(opt 20 http_port) $(opt 20 instance_fwmark), $(pidof clash | wc -w) cores"
+   sleep 5
+   u_state > /etc/u.before
+}
+u02_update() { # the updater of the installed package, with curl answering from /tmp/oc-new.ipk (version $NEWVER)
+   T=u02
+   local S=/tmp/curl-stub i=0 v bad="" n
+   v=$(opkg status luci-app-openclash | sed -n 's/^Version: //p')
+   NEWVER=$(tar -xzOf /tmp/oc-new.ipk ./control.tar.gz | tar -xzO ./control | sed -n 's/^Version: //p')
+   rm -rf "$S"; mkdir -p "$S/bin"; cp /root/rel-tests/release/curl-stub.sh "$S/bin/curl"; chmod +x "$S/bin/curl"
+   echo "$(sha256sum /tmp/oc-new.ipk | cut -d' ' -f1)  luci-app-openclash_${NEWVER}_all.ipk" > "$S/sums"
+   : > /tmp/openclash.log
+   PATH="$S/bin:$PATH" STUB_LOG="$S/log" STUB_VER="$NEWVER" STUB_PKG=/tmp/oc-new.ipk STUB_SUMS="$S/sums" bash /usr/share/openclash/openclash_update.sh plugin_update >/dev/null 2>&1
+   while [ "$i" -lt 180 ]; do
+      [ "$(opkg status luci-app-openclash | sed -n 's/^Version: //p')" = "$NEWVER" ] && ! ubus call service list '{"name":"openclash_update"}' | grep -q '"running": true' && break
+      sleep 2; i=$((i + 2))
+   done
+   n=$(opkg status luci-app-openclash | sed -n 's/^Version: //p')
+   [ "$n" = "$NEWVER" ] && [ "$n" != "$v" ] && pass "updated in the app: $v -> $n" || fail "version $n, wanted $NEWVER: $(grep -i 'error\|fail' /tmp/openclash.log | tail -3)"
+   for n in 1 2 10 20 21; do started "$n" 180 || bad="$bad $n"; done
+   sleep 20
+   [ -z "$bad" ] && pass "1, 2, 10, 20, 21 run again" || fail "down after the update:$bad"
+   u_state > /tmp/u.after
+   [ -s /etc/u.before ] && cmp -s /etc/u.before /tmp/u.after && pass "same settings, UCI files, configs, boot links and numbers: $(wc -l < /tmp/u.after) lines" || fail "changed: $(changed /etc/u.before /tmp/u.after)"
+   bad=$(services); [ -z "$bad" ] && [ -z "$(core_pid 13)" ] && pass "each enabled instance runs once, 13 stays off" || fail "$(echo $bad) 13:$(core_pid 13)"
+   a09_firewall_of u02
+   rm -rf "$S"
+}
+u03_boot() { # after the reboot: 21 has no boot link, so it stays down; the others run
+   T=u03
+   local n bad=""
+   for n in 1 2 10 20; do [ "$(core_pid "$n" | wc -w)" = 1 ] || bad="$bad $n"; done
+   [ -z "$bad" ] && [ -z "$(core_pid 13)$(core_pid 21)" ] && [ "$(pidof clash | wc -w)" = 4 ] && pass "1, 2, 10, 20 start at boot, 13 and 21 do not, as before the update" || fail "autostart: down$bad, 13:$(core_pid 13) 21:$(core_pid 21)"
+}
+
 for t in "$@"; do "$t"; done
-case "$1" in a[0-9]*) echo "DONE failures=$FAILS" ;; esac
+case "$1" in [asu][0-9]*) echo "DONE failures=$FAILS" ;; esac
