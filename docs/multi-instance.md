@@ -271,7 +271,7 @@ seven, in this order: http, socks, redir (`proxy_port`), mixed, DNS, tproxy, API
   enabled or not for `add`, enabled or running for a start;
 * one of its ports already has a listener on the router, a routing rule uses its mark or
   table, its table holds a route this app did not put there, or its fake-ip range overlaps a
-  route of the main table;
+  route of the main table (a rule with an inverted mark, "not fwmark", is no clash);
 * (start only) its source CIDR list is empty, has an entry wider than a /8, or overlaps another
   instance's.
 
