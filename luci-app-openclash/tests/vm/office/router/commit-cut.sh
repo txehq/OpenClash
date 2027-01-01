@@ -35,7 +35,7 @@ for free in 0 1 2 3 4 5 6 7; do
       setsid sh /tmp/commit.sh >/dev/null 2>&1 &
       p=$!; j=0
       while { [ "$j" -lt "$((full * moment / 28))" ] || [ "$moment" = 31 ]; } && kill -0 "$p" 2>/dev/null; do j=$((j + 1)); done
-      kill -9 -- -"$p" 2>/dev/null && killed=$((killed + 1)); wait "$p" 2>/dev/null
+      kill -9 -"$p" 2>/dev/null && killed=$((killed + 1)); wait "$p" 2>/dev/null
       n=$((n + 1)); rm -f /tmp/.uci/firewall
       case "$(sum)" in "$old") ;; "$new") done=$((done + 1)) ;; *) cut=$((cut + 1)); worst="$(rules) of $had rules, and uci reads it without an error" ;; esac
    done

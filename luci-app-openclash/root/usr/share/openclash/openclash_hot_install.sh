@@ -565,7 +565,7 @@ heal_or_settings() { heal || { [ ! -d "$KEEP/files" ] && restore failed; }; }
 # watch_over: starts both, before "keep" writes anything. The braces: a hook that was cut off is a syntax
 # error and does nothing. It stays for the next boot as long as it has not succeeded
 watch_over() { # <pid> [plain]
-   local hook
+   local hook own
    hook=$(umask 077; mktemp /tmp/openclash_hook.XXXXXX) || return 1
    cat > "$hook" <<EOF
 # put there by openclash_hot_install.sh: see "heal" in it
@@ -581,8 +581,10 @@ EOF
    put "$hook" "$HOOK" || { rm -f "$hook" "$HOOK"; return 1; }
    rm -f "$hook"
    sync
-   if [ -n "$2" ]; then setsid sh "$0" --guard "$1" "$(started_at "$1")" plain </dev/null >/dev/null 2>&1 &
-   else setsid sh "$0" --guard "$1" "$(started_at "$1")" </dev/null >/dev/null 2>&1 9>&- & fi
+   # OpenWrt 22.03 and 23.05 have no setsid: there it only ignores the end of the ssh session
+   own=$(command -v setsid)
+   if [ -n "$2" ]; then (trap '' HUP; exec $own sh "$0" --guard "$1" "$(started_at "$1")" plain) </dev/null >/dev/null 2>&1 &
+   else (trap '' HUP; exec $own sh "$0" --guard "$1" "$(started_at "$1")") </dev/null >/dev/null 2>&1 9>&- & fi
 }
 after_boot() {
    local links=1
