@@ -2,7 +2,5 @@
 proves installed
 allow_package_files
 known_web_restart
-known_watchdog_dns
-known_cache_db
 prepare() { hot_install "$PACKAGE"; }
 op() { hot_rollback; }

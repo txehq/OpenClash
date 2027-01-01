@@ -135,6 +135,14 @@ command that did the work is not evidence. These helpers of `inside/lib.sh` give
 | `install_power_cut <ipk>` | `install-cut` `rebooted` | the same, then the power cut and another boot id |
 | `fill_disk <mount> <file> <KiB left>`, `free_disk <mount> <file>` | `disk-full`, `disk-freed` | the free space; that the file was there until then, and that its space came back |
 
+The operations about a safe install (TXE-13744) also read `router/helpers.sh`:
+
+| helper | proves | evidence |
+|---|---|---|
+| `hot_refused <ipk> <reason>` | `refused` | status 1, "refused, nothing was changed: (reason)", and opkg's record is the same |
+| `healed <ipk>` | `healed` | after a kill nobody does anything, and within a minute the files and opkg's record of this version are back, and nothing of the install is left |
+| `evidence` | with `prove` | the line that a script on the router wrote after its own checks |
+
 **Commands on the router.** `on_router <seconds> <command>` runs one detached from ssh and returns its
 status; 124 is a timeout, 125 a command that could not be started, 126 a router that restarted, 127 a command the router does not have (its busybox has no `pkill`, `stat` or `usleep`, and `sleep` takes whole seconds only). `vm
 <command>` is plain ssh.

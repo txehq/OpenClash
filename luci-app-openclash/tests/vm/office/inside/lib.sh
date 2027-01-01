@@ -295,7 +295,8 @@ install_stopped() {
 # install_killed <ipk> [opkg]: kill the install there. Proves "install-cut"
 install_killed() {
    local e; e=$(install_stopped "$@") || { echo "$e"; return 1; }
-   local helper=/tmp/oc-hot.sh; [ "${2:-}" = opkg ] && helper=""
+   # not its guard (TXE-13744), a process of its own, whose part begins when the install is killed
+   local helper="^sh /tmp/oc-hot.sh /tmp/office-pkg.ipk"; [ "${2:-}" = opkg ] && helper=""
    # the helper first: it would go on when opkg ends. Each kill needs a process, and each is checked
    on_router 30 "h=''; [ -z '$helper' ] || { h=\$(pgrep -f '$helper') && [ -n \"\$h\" ] && kill -9 \$h || { echo 'no $helper to kill'; exit 1; }; }
       o=\$(pidof opkg) && [ -n \"\$o\" ] && kill -9 \$o || { echo 'no opkg to kill'; exit 1; }
@@ -382,26 +383,10 @@ known_dnsmasq_restart() {
    known "process dnsmasq/cfg01411c: $REPLACED" "$why"
    known "process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new" "$why"
 }
-# a hot install has the package's default settings in place for a moment. The watchdog wakes every 60 s, and
-# if it does so then, it points dnsmasq at Clash
-known_watchdog_dns() {
-   local l; while read -r l; do sometimes "$l" "TXE-13744 the watchdog reads the default settings during a hot install and points dnsmasq at Clash"; done <<E2
-config dhcp.@dnsmasq[0].server: new: '127.0.0.1#7874'
-config dhcp.@dnsmasq[0].cachesize: '1000' -> '0'
-config dhcp.@dnsmasq[0].resolvfile: gone (was: '/tmp/resolv.conf.d/resolv.conf.auto')
-process dnsmasq/cfg01411c: $REPLACED
-process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new
-E2
-}
-known_cache_db() {
-   known "operation reported: rc=1: hot install: files the cores hold open changed: /etc/openclash/cache.db:<n>/<n> -> /etc/openclash/cache.db:<n>/<n>" \
-      "TXE-13741 stock replaces the cache.db that the running core holds open"
-}
-# hot_rollback: stock, with the helper of our package, which ends with an error that is known.
-# Proves "installed"
+# hot_rollback: stock, with the helper of our package. Proves "installed"
 hot_rollback() {
    hot_helper "$PACKAGE" /tmp/oc-hot.sh && put_package "$STOCK" /tmp/office-pkg.ipk &&
-   install_with "$STOCK" reports on_router 300 "sh /tmp/oc-hot.sh /tmp/office-pkg.ipk"
+   install_with "$STOCK" on_router 300 "sh /tmp/oc-hot.sh /tmp/office-pkg.ipk"
 }
 # known_all "<ticket> <reason>": a known failure from each line of stdin, "[<count>x ]<pattern>"
 known_all() {

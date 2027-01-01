@@ -2,18 +2,86 @@
 . /lib/functions.sh
 . /usr/share/openclash/uci.sh
 
-[ -e "/etc/config/ucitrack" ] && {
+#TXE-13744: uci replaces a file it commits with an empty one when the disk is full. An exit code other
+#than 0 keeps this script, and it runs again at the next boot or install
+[ "$(df -kP /etc | awk 'END { print $(NF-2) + 0 }')" -ge 512 ] || { echo "luci-app-openclash: the disk is full, nothing was set up" >&2; exit 1; }
+
+#what the preinst kept on the disk before the postrm of stock or v0.48.002_p1 deleted everything. Looked at
+#before anything here writes the settings: what was changed long after that copy is the user's, and stays. Not
+#while the settings are the package's own, whatever their date: then that copy is the only one. The touch: if
+#this is cut short, what it has written by then is not the user's
+oc_legacy_stale() {
+	local f
+	grep -qs "^config openclash 'config'" /etc/config/openclash && ! cmp -s /etc/config/openclash /usr/share/openclash/res/default.uci || return 1
+	for f in $(find /etc/config/openclash* /etc/openclash/custom /etc/openclash/overwrite /etc/openclash/config /etc/openclash_[1-9]*/custom /etc/openclash_[1-9]*/overwrite /etc/openclash_[1-9]*/config -type f 2>/dev/null | tr ' ' '?'); do
+		[ "$(date -r "$f" +%s)" -gt "$(($(date -r /etc/openclash.legacy/complete +%s) + 600))" ] && return 0
+	done
+	return 1
+}
+OC_LEGACY=""
+if [ "$OC_HOT_INSTALL" != "1" ] && [ ! -f "/etc/openclash.keep/complete" ] && [ -f "/etc/openclash.legacy/complete" ]; then
+	if oc_legacy_stale; then
+		echo "luci-app-openclash: the settings are newer than those kept by an unfinished upgrade, which are now in /etc/openclash.legacy.old" >&2
+		rm -rf /etc/openclash.legacy.old && mv /etc/openclash.legacy /etc/openclash.legacy.old
+	else
+		OC_LEGACY="/etc/openclash.legacy"
+		touch "$OC_LEGACY/complete"
+	fi
+fi
+
+#oc_put <from> <to>: a copy beside the file, then a rename, never into the file itself
+oc_put() {
+	mkdir -p "${2%/*}"
+	#from OC_LEGACY, which is on the same disk and goes away after this: a link needs no space. The rm:
+	#a rename over another link to the same file leaves both
+	[ -n "$OC_LEGACY" ] && ln -f "$1" "$2.oc_new" 2>/dev/null && mv -f "$2.oc_new" "$2" && { rm -f "$2.oc_new"; return 0; }
+	cp -pf "$1" "$2.oc_new" && cmp -s "$1" "$2.oc_new" && mv -f "$2.oc_new" "$2" && return 0
+	rm -f "$2.oc_new"
+	return 1
+}
+#oc_put_all <dir> <dir>: every file below the first, the links too
+oc_put_all() {
+	(cd "$1" && find . -type d) | while read -r f; do mkdir -p "$2/$f" || exit 1; done || return 1
+	(cd "$1" && find . -type l) | while read -r f; do cp -af "$1/$f" "$2/$f" || exit 1; done || return 1
+	(cd "$1" && find . -type f) | while read -r f; do oc_put "$1/$f" "$2/${f#./}" || exit 1; done
+}
+
+#oc_commit <config>: as "uci commit", which ignores write errors: on a full disk it renames a cut file into
+#the place of the live one. So the same content goes to a file beside it, is compared, and then renamed.
+#oc_commit <config> <dir>: the content is that of the file in this folder, as with "uci import"
+oc_commit() {
+	local new="/etc/config/.$1.oc_new" rc=1
+	set -- "$1" "${2:-/etc/config}"
+	rm -f "$new"
+	#cp: for the owner and the mode
+	if cp -p "/etc/config/$1" "$new" && uci -q -c "$2" export "$1" | sed 1d > "$new" && [ -s "$new" ] &&
+		[ "$(uci -q -c "$2" export "$1" | sed 1d | md5sum)" = "$(md5sum < "$new")" ]; then
+		sync
+		rc=0
+	fi 2>/dev/null
+	uci -q revert "$1"
+	[ "$rc" = 0 ] && mv -f "$new" "/etc/config/$1" && return 0
+	rm -f "$new"
+	return 1
+}
+
+#only what differs is written
+if [ -e "/etc/config/ucitrack" ] && [ "$(uci -q get ucitrack.@openclash[-1].init)" != "openclash" ]; then
 uci -q delete ucitrack.@openclash[-1]
 uci -q add ucitrack openclash
 uci -q set ucitrack.@openclash[-1].init=openclash
-uci -q commit ucitrack
-}
+oc_commit ucitrack || exit 1
+fi
+FW_RELOAD=""
+[ -n "$(command -v fw4)" ] || FW_RELOAD=1
+if [ "$(uci -q get firewall.openclash)$(uci -q get firewall.openclash.type)$(uci -q get firewall.openclash.path)$(uci -q get firewall.openclash.reload)" != "includescript/var/etc/openclash.include$FW_RELOAD" ]; then
 uci -q delete firewall.openclash
 uci -q set firewall.openclash=include
 uci -q set firewall.openclash.type=script
 uci -q set firewall.openclash.path=/var/etc/openclash.include
-[ -n "$(command -v fw4)" ] || uci -q set firewall.openclash.reload=1
-uci -q commit firewall
+[ -z "$FW_RELOAD" ] || uci -q set firewall.openclash.reload=1
+oc_commit firewall || exit 1
+fi
 
 mkdir -p /etc/openclash/config
 mkdir -p /etc/openclash/proxy_provider
@@ -28,17 +96,20 @@ if [ -f /etc/openclash/uci/openclash ]; then
 	cp -f /etc/config/openclash /tmp/openclash.config.before_merge 2>/dev/null
 	# uci export writes every value between single quotes; a value may span lines, so "config"
 	# starts a section only where no quote is open (TXE-13768)
+	rm -rf /tmp/openclash.merged; mkdir /tmp/openclash.merged
 	/sbin/uci -q export openclash > /tmp/openclash.export 2>/dev/null
 	awk -v keep=1 '
 		!open && /^config /{ keep = ($2 != "groups" && $2 != "proxy-provider" && $2 != "servers") }
 		keep
-		{ gsub(/\047\\\047\047/, ""); if (gsub(/\047/, "") % 2) open = !open }' /tmp/openclash.export > /tmp/openclash.merged 2>/dev/null
-	echo >> /tmp/openclash.merged
-	cat /etc/openclash/uci/openclash >> /tmp/openclash.merged
-	if [ -s /tmp/openclash.export ] && /sbin/uci -q -f /tmp/openclash.merged import openclash && /sbin/uci -q commit openclash; then
+		{ gsub(/\047\\\047\047/, ""); if (gsub(/\047/, "") % 2) open = !open }' /tmp/openclash.export > /tmp/openclash.merged/openclash 2>/dev/null
+	echo >> /tmp/openclash.merged/openclash
+	#the export has the uncommitted changes, the merged file must not get them a second time
+	/sbin/uci -q revert openclash
+	#a cat that fails: /tmp is full
+	if [ -s /tmp/openclash.export ] && cat /etc/openclash/uci/openclash >> /tmp/openclash.merged/openclash && oc_commit openclash /tmp/openclash.merged; then
 		rm -rf /etc/openclash/uci
 	fi
-	rm -f /tmp/openclash.merged /tmp/openclash.export
+	rm -rf /tmp/openclash.merged /tmp/openclash.export
 fi
 
 mkdir -p /lib/upgrade/keep.d
@@ -153,7 +224,7 @@ if [ "$(printf '%s\n' "$current_kernel" "6.6" | sort -V | head -n1)" != "$curren
 	uci -q set openclash.config.disable_quic_go_gso=1
 fi
 
-uci -q commit openclash
+oc_commit openclash || exit 1
 
 #Backup
 cp -f "/etc/config/openclash" "/usr/share/openclash/backup/openclash" >/dev/null 2>&1
@@ -178,7 +249,25 @@ cp -f "/etc/openclash/overwrite/default" "/usr/share/openclash/backup/overwrite/
 cp -f "/etc/openclash/rule_provider/oc-cn-domain.mrs" "/usr/share/openclash/backup/oc-cn-domain.mrs" >/dev/null 2>&1
 
 #Restore
-if [ -f "/tmp/openclash.bak" ]; then
+#kept on the disk (TXE-13744): by openclash_hot_install.sh, which also cleans up, or by prerm
+#the same as the copies in /tmp, which a power cut takes away (TXE-13744)
+if [ -n "$OC_LEGACY" ]; then
+	rm -rf /tmp/openclash.bak /tmp/openclash /tmp/openclash_instances.bak
+	cp -pf "$OC_LEGACY/1/uci" /tmp/openclash.bak && cmp -s "$OC_LEGACY/1/uci" /tmp/openclash.bak || exit 1
+	ln -s "$OC_LEGACY/1/home" /tmp/openclash
+	for d in "$OC_LEGACY"/*/; do
+		n=$(basename "$d")
+		[ "$n" != 1 ] || continue
+		mkdir -p "/tmp/openclash_instances.bak/$n"
+		cp -pf "${d}uci" "/tmp/openclash_instances.bak/$n/uci" && cmp -s "${d}uci" "/tmp/openclash_instances.bak/$n/uci" || exit 1
+		[ ! -d "${d}home" ] || ln -s "${d}home" "/tmp/openclash_instances.bak/$n/home"
+		[ ! -f "${d}enabled" ] || touch "/tmp/openclash_instances.bak/$n/enabled"
+	done
+	[ ! -f "$OC_LEGACY/settings" ] || { mkdir -p /tmp/openclash_instances.bak && cp -pf "$OC_LEGACY/settings" /tmp/openclash_instances.bak/settings && cmp -s "$OC_LEGACY/settings" /tmp/openclash_instances.bak/settings; } || exit 1
+fi
+if [ -f "/etc/openclash.keep/complete" ]; then
+	sh /usr/share/openclash/openclash_hot_install.sh --restore || exit 1
+elif [ -f "/tmp/openclash.bak" ]; then
 	#delete old geosite database first
 	if [ "/etc/openclash/GeoSite.dat" -nt "/tmp/openclash/GeoSite.dat" ]; then
 		rm -rf "/tmp/openclash/GeoSite.dat" >/dev/null 2>&1
@@ -195,7 +284,8 @@ if [ -f "/tmp/openclash.bak" ]; then
 			rm -f "/tmp/openclash/china_ip6_route.ipset" >/dev/null 2>&1
 		fi
 	fi
-	mv -f "/tmp/openclash.bak" "/etc/config/openclash" >/dev/null 2>&1
+	#the copies in /tmp stay until everything is back
+	oc_put "/tmp/openclash.bak" "/etc/config/openclash" || exit 1
 	if [ "$OC_HOT_INSTALL" = "1" ]; then
 		#hot install (TXE-12019): nothing was deleted and the cores keep running on their files
 		#(cache.db and the rest), so only the files opkg wrote anew, the package's own, get the
@@ -205,8 +295,9 @@ if [ -f "/tmp/openclash.bak" ]; then
 			cp -pf "/tmp/openclash/$f" "/etc/openclash/$f.oc_hot" && mv -f "/etc/openclash/$f.oc_hot" "/etc/openclash/$f"
 		done
 	else
-		cp -rf "/tmp/openclash/." "/etc/openclash/" >/dev/null 2>&1
+		oc_put_all "/tmp/openclash" "/etc/openclash" || exit 1
 	fi
+	sync
 	#ui
 	if [ -d "/tmp/openclash_ui/" ]; then
 		if [ -d "/tmp/openclash_ui/metacubexd/" ] || [ -d "/tmp/openclash_ui/zashboard/" ] || [ -d "/tmp/openclash_ui/yacd/" ] || [ -d "/tmp/openclash_ui/dashboard/" ]; then
@@ -241,12 +332,31 @@ if [ -f "/tmp/openclash.bak" ]; then
 	rm -rf "/etc/openclash/backup" >/dev/null 2>&1
 fi
 
+#the files of the other instances, each by rename (TXE-13744). "openclash_instance.sh restore" below
+#does the rest, and copies only homes that are still in /tmp
+for d in /tmp/openclash_instances.bak/*/; do
+	[ -f "${d}uci" ] && [ "$OC_HOT_INSTALL" != "1" ] || continue
+	n=$(basename "$d")
+	[ -f "/etc/config/openclash_$n" ] || oc_put "${d}uci" "/etc/config/openclash_$n" || exit 1
+	[ -d "${d}home" ] || continue
+	oc_put_all "${d}home" "/etc/openclash_$n" || exit 1
+	sync
+	rm -rf "${d}home"
+done
+if [ -f /tmp/openclash_instances.bak/settings ] && [ ! -f /etc/config/openclash_instances ]; then
+	oc_put /tmp/openclash_instances.bak/settings /etc/config/openclash_instances || exit 1
+fi
+
 #long-running requests (streaming log)
 #uhttpd backend (older LuCI)
-if [ -x /etc/init.d/uhttpd ]; then
+#a restart closes every open connection to the web server (TXE-13744): only when a setting changed, and
+#never in a hot install. LuCI reads the new pages without one
+WEB_CHANGED=""
+if [ -x /etc/init.d/uhttpd ] && [ "$(uci -q get uhttpd.@uhttpd[0].max_requests) $(uci -q get uhttpd.@uhttpd[0].script_timeout)" != "50 3600" ]; then
+	WEB_CHANGED="uhttpd"
 	uci -q set uhttpd.@uhttpd[0].max_requests=50
 	uci -q set uhttpd.@uhttpd[0].script_timeout=3600
-	uci -q commit uhttpd
+	oc_commit uhttpd || exit 1
 fi
 #nginx backend (luci-nginx, newer LuCI)
 #gzip_types: nginx only compresses text/html by default, so the openclash
@@ -256,16 +366,30 @@ if [ -d /etc/nginx/conf.d ]; then
 	GZIP_TYPES="gzip_types text/css application/javascript image/svg+xml application/json;"
 	nginx -V 2>&1 | grep -q 'without-http_uwsgi_module' && UWSGI_TIMEOUT=""
 	nginx -V 2>&1 | grep -q 'without-http_gzip_module' && GZIP_TYPES=""
-	cat > /etc/nginx/conf.d/openclash.conf <<-EOF
+	NGINX_WAS="$(cat /etc/nginx/conf.d/openclash.conf /etc/nginx/conf.d/openclash.locations 2>/dev/null)"
+	cat > /tmp/openclash_nginx.conf <<-EOF
 	$UWSGI_TIMEOUT
 	$GZIP_TYPES
 	EOF
+	cmp -s /tmp/openclash_nginx.conf /etc/nginx/conf.d/openclash.conf || oc_put /tmp/openclash_nginx.conf /etc/nginx/conf.d/openclash.conf
+	rm -f /tmp/openclash_nginx.conf
 	#same-origin proxy for the dashboard API so https pages can use wss
 	[ -x /usr/share/openclash/openclash_nginx.sh ] && /usr/share/openclash/openclash_nginx.sh -n
+	[ "$(cat /etc/nginx/conf.d/openclash.conf /etc/nginx/conf.d/openclash.locations 2>/dev/null)" = "$NGINX_WAS" ] || WEB_CHANGED="$WEB_CHANGED nginx"
 fi
 
 #extra instances copied aside by preinst/prerm (TXE-12019, docs/multi-instance.md)
 [ -d /tmp/openclash_instances.bak ] && sh /usr/share/openclash/openclash_instance.sh restore >/dev/null 2>&1
+#an instance without its service or its boot link is not back: the kept copy stays, and this runs again
+for d in ${OC_LEGACY:+"$OC_LEGACY"/[1-9]*/}; do
+	n=$(basename "$d")
+	[ "$n" != 1 ] && [ -f "${d}uci" ] || continue
+	[ -f "/etc/config/openclash_$n" ] && [ -x "/etc/init.d/openclash_$n" ] && { [ ! -f "${d}enabled" ] || "/etc/init.d/openclash_$n" enabled; } ||
+		{ echo "luci-app-openclash: instance $n could not be put back, its settings are in ${d%/}" >&2; exit 1; }
+done
+#everything is back
+sync
+[ -z "$OC_LEGACY" ] || { rm -f "$OC_LEGACY/complete"; rm -rf "$OC_LEGACY"; sync; }
 #a hot install (openclash_hot_install.sh) leaves the running instances alone: they keep their
 #core and rules, the new code applies at their next start
 if [ "$OC_HOT_INSTALL" != "1" ]; then
@@ -280,8 +404,13 @@ for n in $(oc_instance_list); do
 done) >/dev/null 2>&1 886>/tmp/lock/openclash_start_extra.lock &
 fi
 
-[ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1
-[ -x /etc/init.d/nginx ] && /etc/init.d/nginx reload >/dev/null 2>&1
+for s in $WEB_CHANGED; do
+	if [ "$OC_HOT_INSTALL" = "1" ]; then
+		echo "luci-app-openclash: $s has new settings for OpenClash's pages and was left running; when it suits: /etc/init.d/$s reload"
+	else
+		[ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" reload >/dev/null 2>&1
+	fi
+done
 
 rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* /var/luci-indexcache /var/luci-indexcache.* >/dev/null 2>&1
 rm -rf /tmp/luci-modulecache /var/luci-modulecache >/dev/null 2>&1

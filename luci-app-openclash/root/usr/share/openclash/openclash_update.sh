@@ -95,7 +95,8 @@ run_with_timeout() {
 
 LAST_VER=$(echo "$PLUGIN_LATEST" |sed "s/^v//g" |tr -d "\n")
 if [ "$PKG_TYPE" = "opkg" ]; then
-   OP_CV=$(rm -f /var/lock/opkg.lock && opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
+   # not under an opkg that runs: an install may be under way (TXE-13744)
+   OP_CV=$({ pidof opkg || rm -f /var/lock/opkg.lock; } >/dev/null; opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
 else
    OP_CV=$(rm -f /lib/apk/db/lock && apk list luci-app-openclash 2>/dev/null|grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*(_p[0-9]+)?' | head -1 2>/dev/null)
 fi
@@ -267,7 +268,7 @@ if [ -n "$DOWNLOAD_URL" ]; then
                continue
             else
                if [ "$PKG_TYPE" = "opkg" ]; then
-                  LOG_ERROR "【OpenClash - v$LAST_VER】Pre update test failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【opkg --force-downgrade install /tmp/openclash.ipk】"
+                  LOG_ERROR "【OpenClash - v$LAST_VER】Pre update test failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【cp /usr/share/openclash/openclash_hot_install.sh /tmp/oc-hot.sh; sh /tmp/oc-hot.sh /tmp/openclash.ipk】"
                else
                   LOG_ERROR "【OpenClash - v$LAST_VER】Pre update test failed after 3 attempts, the file is saved in /tmp/openclash.apk, please try to update manually with【apk add -q --force-overwrite --clean-protected --allow-untrusted /tmp/openclash.apk】"
                fi
@@ -327,7 +328,7 @@ check_install_success()
    local current_version=""
 
    if [ "$PKG_TYPE" = "opkg" ]; then
-      current_version=$(rm -f /var/lock/opkg.lock && opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
+      current_version=$({ pidof opkg || rm -f /var/lock/opkg.lock; } >/dev/null; opkg status luci-app-openclash 2>/dev/null |grep 'Version' |awk -F 'Version: ' '{print $2}' 2>/dev/null)
    else
       current_version=$(apk list luci-app-openclash 2>/dev/null |grep "installed" | grep -oE '[0-9]+(\.[0-9]+)*(_p[0-9]+)?' | head -1 2>/dev/null)
    fi
@@ -403,12 +404,28 @@ install_retry_count=0
 max_install_retries=3
 install_success=false
 
+# opkg (TXE-13744): installed by the hot install helper, from a copy, because opkg replaces it. It
+# refuses without enough space: ask before OpenClash is stopped
+if [ "$PKG_TYPE" = "opkg" ]; then
+   HOT_DIR=$(mktemp -d /tmp/openclash_hot.XXXXXX)
+   HOT="$HOT_DIR/openclash_hot_install.sh"
+   if ! check_err=$(cp /usr/share/openclash/openclash_hot_install.sh "$HOT" 2>&1 && cmp /usr/share/openclash/openclash_hot_install.sh "$HOT" 2>&1 && sh "$HOT" --check /tmp/openclash.ipk 2>&1); then
+      LOG_ERROR "OpenClash was not updated and keeps running:【$(echo "$check_err" | tail -n 1 | head -c 500)】, the file is saved in /tmp/openclash.ipk"
+      [ -n "$HOT_DIR" ] && rm -rf "$HOT_DIR"
+      dec_job_counter_and_restart 0
+      del_update_lock
+      exit 1
+   fi
+fi
+
 stop_openclash_before_install
 
 while [ $install_retry_count -lt $max_install_retries ]; do
    install_retry_count=$((install_retry_count + 1))
    LOG_TIP "【$install_retry_count/$max_install_retries】Installing the new version, please do not refresh the page or do other operations..."
 
+   # opkg and apk: the exit code of apk was never looked at, only the version it left
+   install_rc=0
    packages_to_check="luci-compat kmod-inet-diag kmod-nft-tproxy kmod-ipt-nat iptables-mod-tproxy iptables-mod-extra ipset"
    installed_before=""
    if [ "$PKG_TYPE" = "opkg" ]; then
@@ -417,7 +434,8 @@ while [ $install_retry_count -lt $max_install_retries ]; do
             installed_before="$installed_before $pkg"
          fi
       done
-      opkg --force-downgrade install /tmp/openclash.ipk >/dev/null 2>&1
+      sh "$HOT" /tmp/openclash.ipk >/tmp/openclash_install.log 2>&1
+      install_rc=$?
       install_err=$(cat /tmp/openclash_install.log 2>/dev/null)
    else
       for pkg in $packages_to_check; do
@@ -431,7 +449,7 @@ while [ $install_retry_count -lt $max_install_retries ]; do
 
    sleep 2
 
-   if check_install_success "$LAST_VER"; then
+   if [ "$install_rc" = 0 ] && check_install_success "$LAST_VER"; then
       install_success=true
       install_missing_packages "$installed_before"
       break
@@ -443,6 +461,8 @@ while [ $install_retry_count -lt $max_install_retries ]; do
    fi
 done
 
+[ -n "$HOT_DIR" ] && rm -rf "$HOT_DIR"
+
 if [ "$install_success" = true ]; then
    if [ "$PKG_TYPE" = "opkg" ]; then
       rm -rf /tmp/openclash.ipk >/dev/null 2>&1
@@ -451,7 +471,7 @@ if [ "$install_success" = true ]; then
    fi
 else
    if [ "$PKG_TYPE" = "opkg" ]; then
-      LOG_ERROR "OpenClash update failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【opkg --force-downgrade install /tmp/openclash.ipk】【$(echo "$install_err" | tr '\n' ' ' | head -c 500)】"
+      LOG_ERROR "OpenClash update failed after 3 attempts, the file is saved in /tmp/openclash.ipk, please try to update manually with【cp /usr/share/openclash/openclash_hot_install.sh /tmp/oc-hot.sh; sh /tmp/oc-hot.sh /tmp/openclash.ipk】【$(echo "$install_err" | tr '\n' ' ' | head -c 500)】"
    else
       LOG_ERROR "OpenClash update failed after 3 attempts, the file is saved in /tmp/openclash.apk, please try to update manually with【apk add -q --force-overwrite --clean-protected --allow-untrusted /tmp/openclash.apk】【$(echo "$install_err" | tr '\n' ' ' | head -c 500)】"
    fi
