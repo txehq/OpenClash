@@ -201,7 +201,7 @@ part_above9() {
    prep; hot_install
    a9 900 a01_default_limit a02_mixed a03_numbers a04_luci
    clients clients-of-seven 1 2 9 10 13 20 21
-   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2 a18_no_rewrite
+   a9 1200 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2 a18_no_rewrite a19_external_firewall
    clients clients-after-refusals 1 2 9 10 13 20 21
    a9 600 a08_remove_two
    clients clients-without-2 1 9 10 13 20 21

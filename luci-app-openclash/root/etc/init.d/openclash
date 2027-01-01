@@ -1401,8 +1401,22 @@ set_firewall_locked()
    return 0
 }
 
+# config.external_firewall=1 on an instance from 10 up: whoever set it brings the rules that lead
+# to this core, its policy rules and its route table (openclash-office, TXE-13749). The instance
+# sets none and removes none. Instances 1..9 ignore the option.
+oc_external_firewall()
+{
+   [ "$OC_INSTANCE" -ge 10 ] && [ "$(uci -q get "$OC_UCI.config.external_firewall")" = "1" ]
+}
+
 set_firewall()
 {
+
+if oc_external_firewall; then
+   # a catch-all instance 1 leaves the sources of this instance alone all the same
+   sh /usr/share/openclash/openclash_instance.sh apply-ranges >/dev/null 2>&1
+   return 0
+fi
 
 # one firewall include per instance, firewall.openclash for instance 1, firewall.openclash_N for N;
 # the legacy ucitrack entry stays instance 1 only, instance N has /usr/share/ucitrack/luci-app-openclash_N.json
@@ -3193,6 +3207,7 @@ fi
 
 revert_firewall()
 {
+   oc_external_firewall && return 0
    rm -rf /var/etc/openclash${OC_SFX}.include
 
    ip rule del fwmark "$PROXY_FWMARK" table "$PROXY_ROUTE_TABLE"
