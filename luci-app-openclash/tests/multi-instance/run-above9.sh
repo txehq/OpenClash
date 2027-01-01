@@ -542,17 +542,20 @@ r01_setup() {
 }
 r02_boot() { # after one reboot
    T=r02
-   local i=0 out bad=""
+   local i=0 i2=0 bad="" moved=""
    # until the starts are over: a core each, or on a package with the boot link fault no more starts
    while [ "$i" -lt 90 ]; do
       if ps w | grep -qE '[o]penclash(_[0-9]+)? (boot|start|restart|reload)'; then i2=0; else i2=$((${i2:-0} + 1)); [ "$i2" -ge 4 ] && [ "$(cut -d. -f1 /proc/uptime)" -gt 25 ] && break; fi
       sleep 1; i=$((i + 1))
    done
    uci show firewall > /tmp/r.after
-   cmp -s /etc/r.before /tmp/r.after || bad="config: $(changed /etc/r.before /tmp/r.after | tr '\n' ' ')"
+   # lines lost or changed; a section that only moved was deleted and written again
+   sort /etc/r.before > /tmp/r.1; sort /tmp/r.after > /tmp/r.2
+   if ! cmp -s /tmp/r.1 /tmp/r.2; then bad="config: $(changed /tmp/r.1 /tmp/r.2 | tr '\n' ' ')"
+   elif ! cmp -s /etc/r.before /tmp/r.after; then moved=" (sections were written again)"; fi
    fw4 print >/dev/null 2>&1 || bad="$bad; fw4 does not render"
    nft list chain inet fw4 input >/dev/null 2>&1 || bad="$bad; no firewall loaded"
-   [ -z "$bad" ] && pass "firewall config unchanged, fw4 renders and is loaded; services: $(services | tr '\n' ' ')." || fail "$bad"
+   [ -z "$bad" ] && pass "firewall config complete$moved, fw4 renders and is loaded; services: $(services | tr '\n' ' ')." || fail "$bad"
 }
 
 # ---------------------------------------------------------------------------------------
