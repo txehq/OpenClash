@@ -339,7 +339,7 @@ func TestParseSets(t *testing.T) {
 	}
 }
 
-func config(t *testing.T, files map[string]string) *Network {
+func onDisk(t *testing.T, files map[string]string) *Network {
 	t.Helper()
 	dir := t.TempDir()
 	for name, text := range files {
@@ -377,7 +377,7 @@ func TestRefusedBeforeTheFirstChange(t *testing.T) {
 		files := good()
 		files[c.file] = c.text
 		var said *backend.Error
-		if err := config(t, files).Ensure(context.Background(), one); !errors.As(err, &said) || !strings.Contains(said.Message, c.want) {
+		if err := onDisk(t, files).Ensure(context.Background(), one); !errors.As(err, &said) || !strings.Contains(said.Message, c.want) {
 			t.Errorf("%s: %v", what, err)
 		}
 	}
@@ -387,19 +387,19 @@ func TestRefusedBeforeTheFirstChange(t *testing.T) {
 	} {
 		a := one
 		change(&a)
-		if err := config(t, good()).Ensure(context.Background(), a); err == nil {
+		if err := onDisk(t, good()).Ensure(context.Background(), a); err == nil {
 			t.Errorf("%s was accepted", what)
 		}
 	}
 }
 
 func TestPortalSettings(t *testing.T) {
-	p, err := config(t, map[string]string{"oc-office": "config office 'office'\n\toption portal_host 'portal.example.net'\nconfig portal 'portal'\n\toption enabled '1'\n\toption dns_port '19153'\n"}).portal()
+	p, err := onDisk(t, map[string]string{"oc-office": "config office 'office'\n\toption portal_host 'portal.example.net'\nconfig portal 'portal'\n\toption enabled '1'\n\toption dns_port '19153'\n"}).portal()
 	if want := (Portal{true, "portal.example.net", 19443, 19080, 19153}); p != want || err != nil {
 		t.Errorf("%+v, %v", p, err)
 	}
 	for _, files := range []map[string]string{nil, {"oc-office": "config office\n"}, {"oc-office": "config portal\n\toption enabled '0'\n"}} {
-		if p, err := config(t, files).portal(); p.Enabled || err != nil {
+		if p, err := onDisk(t, files).portal(); p.Enabled || err != nil {
 			t.Errorf("%v: %+v, %v", files, p, err)
 		}
 	}
@@ -410,7 +410,7 @@ func TestDevices(t *testing.T) {
 		return string([]byte{2, 0, 0, 0, 0, last, 1, local, 0, 0, 0, 0, 0, 0, 0, 0})
 	}
 	files := map[string]string{"network": "config interface 'lan'\n\toption device 'br-lan'\n", "sys/br-lan/brforward": entry(1, 1) + entry(7, 0) + entry(8, 0) + entry(9, 0)}
-	n := config(t, files)
+	n := onDisk(t, files)
 	n.turn <- struct{}{} // another call runs
 	n.run = func(context.Context, string, string, ...string) ([]byte, error) {
 		return []byte(`[{"dst":"10.40.1.50","lladdr":"02:00:00:00:00:07","state":["STALE"]},{"dst":"10.40.1.51","lladdr":"02:00:00:00:00:07","state":["STALE"]},
@@ -425,13 +425,13 @@ func TestDevices(t *testing.T) {
 	}
 	delete(files, "sys/br-lan/brforward")
 	files["sys/br-lan/x"] = ""
-	if _, err := config(t, files).Devices(context.Background(), one); err == nil {
+	if _, err := onDisk(t, files).Devices(context.Background(), one); err == nil {
 		t.Error("no bridge, and no error")
 	}
 }
 
 func TestDHCPConfig(t *testing.T) {
-	n := config(t, nil)
+	n := onDisk(t, nil)
 	t1 := n.dhcpConfig(one, 7, Portal{DNS: 19053, Host: "portal.example.net"})
 	for _, l := range []string{"interface=oceng1", "bind-interfaces", "port=0", "dhcp-range=10.40.1.10,10.40.1.250,255.255.255.0,1h"} {
 		if !slices.Contains(strings.Split(t1, "\n"), l) {
@@ -459,7 +459,7 @@ const liveInput = `table inet fw4 {
 
 // Rules in the running firewall: added once, before fw4's own, an older mark replaced, and only ours go.
 func TestFW4Rules(t *testing.T) {
-	n := config(t, nil)
+	n := onDisk(t, nil)
 	_ = os.MkdirAll(filepath.Join(n.FW4Dir, "input"), 0o755)
 	old := "\t\tiifname \"oceng*\" meta mark 0x00029000 accept comment \"" + fw4Comment + "\" # handle 55\n"
 	live := old
@@ -503,7 +503,7 @@ func TestFW4Rules(t *testing.T) {
 
 // A reload of fw4 holds the lock: wait for it, but not for ever.
 func TestFW4Busy(t *testing.T) {
-	n := config(t, nil)
+	n := onDisk(t, nil)
 	f, err := os.Create(n.FW4Lock)
 	if err != nil {
 		t.Fatal(err)
@@ -520,7 +520,7 @@ func TestFW4Busy(t *testing.T) {
 }
 
 func TestOfficeAccess(t *testing.T) {
-	n := config(t, nil)
+	n := onDisk(t, nil)
 	now := `{"set":{"name":"cidrs","elem":[{"prefix":{"addr":"10.40.1.0","len":24}}]}},{"set":{"name":"office","elem":[{"concat":["192.168.7.5","tcp",443]}]}}`
 	var ran []string
 	n.run = func(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
