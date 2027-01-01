@@ -181,10 +181,12 @@ The section `portal` of `/etc/config/oc-office` turns it on:
   good, without any capability. Its view of the disk holds only the sockets' directory, the
   directories of the certificate and the key, the list of certificate authorities, `hosts` and
   `resolv.conf`, all read-only. So it cannot read the configuration or the API secret of any core.
-- **Limits.** 256 KB for a form, 30 sign-in steps a minute, 8 requests at once and 32 connections
-  for each engineer network, 256 connections in all.
+- **Limits.** 256 KB for a form, 30 sign-in steps a minute, 8 requests and 2 changes at once and 32
+  connections for each engineer network, 256 connections in all. A change keeps its place until the
+  daemon has answered, even when the browser has gone.
 - **Two windows.** A change made elsewhere is shown next to the person's own, and nothing is
-  replaced until they apply one of the two.
+  replaced until they apply one of the two. The same happens with a page from an earlier
+  sign-in, which may have been another person's.
 
 ## Socket API
 
