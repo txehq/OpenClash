@@ -1,0 +1,123 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{.}}</title>
+<link rel="icon" href="/icon.svg?v={{version}}" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css?v={{version}}">
+</head>
+<body>
+<main>
+{{end}}
+
+{{define "foot"}}</main>
+</body>
+</html>
+{{end}}
+
+{{define "work"}}<input type="hidden" name="who" value="{{.Who}}">
+<input type="hidden" name="rev" value="{{.Rev}}">
+{{range .Rules}}<input type="hidden" name="rule" value="{{packed .}}">
+{{end}}{{if .Other}}<input type="hidden" name="other" value="1">
+{{end}}{{if ge .Edit 0}}<input type="hidden" name="edit" value="{{.Edit}}">
+{{end}}{{end}}
+
+{{define "message"}}{{template "head" .Heading}}<div class="card full">
+<h1>{{.Heading}}</h1>
+<p class="m">{{.Text}}</p>
+{{if .Links}}<p class="row">{{range .Links}}<a class="b p" href="{{.Href}}"{{if $.NewTab}} target="_blank" rel="noopener"{{end}}>{{.Text}}</a>{{end}}</p>
+{{end}}{{with .More}}<p class="m s">{{.}}</p>
+{{end}}{{with .Keep}}<form method="post" action="/rules" autocomplete="off">
+{{template "work" .}}{{if ge .Edit 0}}<input type="hidden" name="type" value="{{.Typed.Type}}">
+<input type="hidden" name="value" value="{{.Typed.Value}}">
+<input type="hidden" name="target" value="{{.Typed.Target}}">
+{{end}}<input type="hidden" name="host" value="{{.Host}}">
+<button name="do" value="continue">{{$.GoOn}}</button>
+</form>
+{{end}}</div>
+{{template "foot"}}{{end}}
+
+{{define "list"}}<table>
+<thead><tr><th>Match</th><th>Value</th><th>Goes to</th></tr></thead>
+<tbody>{{range .}}
+<tr><td>{{match .Type}}</td><td><code>{{.Value}}</code></td><td>{{goes .Target}}</td></tr>{{end}}
+</tbody></table>
+{{end}}
+
+{{define "editor"}}<tr class="open"><td colspan="4"><div class="f">
+<label for="type">Match</label>
+<select id="type" name="type">{{$t := .Draft.Typed}}
+<option value="domain_suffix"{{if eq $t.Type "domain_suffix"}} selected{{end}}>Domain and subdomains</option>
+<option value="domain"{{if eq $t.Type "domain"}} selected{{end}}>Exact domain</option>
+<option value="ip_cidr"{{if eq $t.Type "ip_cidr"}} selected{{end}}>IP range</option>
+</select>
+<label for="value">Value</label>
+<div><input id="value" name="value" value="{{$t.Value}}" placeholder="example.com or 203.0.113.0/24" autocapitalize="none" autocomplete="off" spellcheck="false"{{if .Wrong}} aria-invalid="true" aria-describedby="wrong"{{end}} {{.At "value"}}>
+{{with .Wrong}}<p class="wrong" id="wrong">{{.}}</p>{{end}}</div>
+<label for="target">Goes to</label>
+<select id="target" name="target">
+<option value="proxy"{{if eq $t.Target "proxy"}} selected{{end}}>Proxy: through your exit IP</option>
+<option value="direct"{{if eq $t.Target "direct"}} selected{{end}}>Direct: through the office connection</option>
+</select>
+<span></span>
+<div class="row"><button name="do" value="done">{{if .Adding}}Add to list{{else}}Update{{end}}</button> <button name="do" value="cancel">Cancel</button></div>
+</div></td></tr>
+{{end}}
+
+{{define "rules"}}{{template "head" "Office Network"}}<header class="row sp">
+<div><h1>Office Network</h1>
+<p class="m">{{.Me.Name}}{{with .Me.ExitIP}} · your exit IP <code>{{.}}</code>{{end}}</p></div>
+<form method="post" action="/signout"><button>Sign out</button></form>
+</header>
+{{if .Edits}}<form method="post" action="/rules" autocomplete="off">
+{{/* Enter in a text field presses the first button of a form */}}<button class="enter" name="do" value="enter" tabindex="-1" aria-hidden="true">Enter</button>
+{{template "work" .Draft}}{{end}}
+{{if and .Edits .Online}}<section class="card">
+<h2><label for="host">Check a site</label></h2>
+<div class="row"><input id="host" name="host" value="{{.Draft.Host}}" placeholder="example.com" autocapitalize="none" spellcheck="false" {{with .Check}}aria-describedby="result"{{if .Wrong}} aria-invalid="true"{{end}}{{end}} {{.At "host"}}>
+<button name="do" value="check">Check</button>
+{{with .Check}}<span id="result">{{if .Wrong}}<span class="wrong">{{.Wrong}}</span>{{else}}{{if .Goes}}Goes to <b>{{.Goes}}</b>{{else}}<b>Blocked</b>{{end}}, {{.Why}}.{{if $.Changed}} Changes you have not applied don’t count.{{end}}{{end}}</span>{{end}}</div>
+</section>
+{{end}}
+{{with .Notice}}<div class="n {{.Kind}}" id="notice" tabindex="-1" role="{{if eq .Kind "bad"}}alert{{else}}status{{end}}" {{$.At "notice"}}><b>{{.Strong}}</b> {{.Text}}{{if .Retry}} <button name="do" value="{{.Retry}}">Try again</button>{{end}}</div>
+{{end}}
+{{if .Draft.Other}}<section class="card">
+<h2>Newer rules <span class="t ok">In use</span></h2>
+{{if .Book.Personal}}{{template "list" .Book.Personal}}{{else}}<p class="m">No rules.</p>{{end}}
+<p><button name="do" value="discard">Keep these</button></p>
+</section>
+{{end}}
+{{with .Book.Company}}<section class="card">
+<h2>Company rules <span class="t">Read only</span></h2>
+<p class="m s">These win over your own rules.</p>
+{{template "list" .}}</section>
+{{end}}
+<section class="card">
+<div class="row sp"><h2>{{if .Draft.Other}}Your edit <span class="t warn">Not applied</span>{{else}}My rules{{end}}</h2>
+{{if and .Edits (not .Adding)}}<button name="do" value="add" {{.At "add"}}>Add rule</button>{{end}}</div>
+{{if or .Draft.Rules (ge .Draft.Edit 0)}}{{if gt (len .Draft.Rules) 1}}<p class="m s">The first rule that matches wins.</p>{{end}}
+<table class="mine">
+<thead><tr><th>Match</th><th>Value</th><th>Goes to</th><th><span class="hide">Actions</span></th></tr></thead>
+<tbody>{{range $i, $r := .Draft.Rules}}{{if eq $i $.Draft.Edit}}
+{{template "editor" $}}{{else}}
+<tr><td>{{match .Type}}</td><td><code>{{.Value}}</code></td>
+<td>{{goes .Target}}{{with $.NoEffect $i}} <span class="t warn">No effect</span><br><span class="m s">{{.}}</span>{{end}}</td>
+<td class="acts">{{if $.Edits}}{{if $i}}<button name="do" value="up-{{$i}}" aria-label="Move {{.Value}} up" {{$.At "up " $i}}>↑</button> {{end}}{{if $.Down $i}}<button name="do" value="down-{{$i}}" aria-label="Move {{.Value}} down" {{$.At "down " $i}}>↓</button> {{end}}<button name="do" value="edit-{{$i}}" aria-label="Edit {{.Value}}" {{$.At "edit " $i}}>Edit</button> <button class="d" name="do" value="remove-{{$i}}" aria-label="Remove {{.Value}}" {{$.At "remove " $i}}>Remove</button>{{end}}</td></tr>{{end}}{{end}}
+{{if .Adding}}{{template "editor" .}}{{end}}</tbody></table>
+{{else}}<p class="m">You have no rules.</p>{{end}}
+{{if .Edits}}{{if or .Changed (ge .Draft.Edit 0)}}<div class="row end"><button class="p" name="do" value="apply">Apply</button>
+{{if .Draft.Other}}<span class="m s">This replaces the newer rules. It can take a minute.</span>
+{{else if .Changed}}<button name="do" value="discard">Discard changes</button>
+<span class="m s">Not applied yet. Applying can take a minute.</span>{{end}}</div>
+{{else if .Book.History}}<div class="row end"><button name="do" value="undo">Undo last change</button></div>{{end}}{{end}}
+</section>
+{{with .History}}<details class="card">
+<summary>Earlier versions ({{len .}})</summary>
+{{range .}}<h3>Replaced <time datetime="{{.Time.UTC.Format "2006-01-02T15:04:05Z"}}" title="{{.Time.UTC.Format "2006-01-02 15:04 UTC"}}">{{ago .Time}}</time></h3>
+{{if .Rules}}{{template "list" .Rules}}{{else}}<p class="m">No rules.</p>{{end}}{{end}}
+</details>
+{{end}}
+{{if .Edits}}</form>
+{{end}}{{template "foot"}}{{end}}

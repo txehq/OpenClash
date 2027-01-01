@@ -36,7 +36,8 @@ type Claims struct {
 var (
 	// ErrInvalid is a token that must not be accepted.
 	ErrInvalid = errors.New("the ID token is not valid")
-	// ErrUnavailable means that the issuer's keys cannot be read, or no issuer is set.
+	// ErrUnavailable means that nobody, or not this person, can sign in now: the issuer's keys
+	// cannot be read, no issuer is set, or there is no room in the list of used tokens.
 	ErrUnavailable = errors.New("the sign-in service cannot be reached")
 )
 
@@ -53,13 +54,21 @@ type Verifier struct {
 	mu      sync.Mutex
 	keys    oidc.KeySet
 	fetched time.Time
-	used    map[string]time.Time // hashes of the tokens already exchanged, and their expiry
+	used    map[string]time.Time // person.token, as hashes, of the tokens already exchanged: their expiry
 	broken  error                // file could not be read
 }
 
-// keepUsed is how long a used token is remembered after it expired: a router without a
-// battery may start with a clock that is behind.
-const keepUsed = 7 * 24 * time.Hour
+// A used token stays in the list until it has expired, and keepUsed longer so that the list also
+// says how often someone signed in of late. The replay protection needs no such margin for a router
+// that starts with its clock behind: the list keeps, under forgotten, the latest expiry of all the
+// tokens that left it, and no token that expires by then is accepted, whatever the clock says.
+// That is the issuer's time, so a wrong clock here cannot move it past the tokens of today.
+const (
+	keepUsed  = time.Hour
+	perPerson = 20       // accepted within keepUsed and a token's life; a real person needs one in 8 hours
+	inAll     = 20 * 256 // about 400 KB; no one person and no few can fill it
+	forgotten = "forgotten"
+)
 
 // New makes a verifier that remembers used tokens in file.
 func New(issuer, clientID, file string, now func() time.Time) *Verifier {
@@ -202,17 +211,39 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 		return invalid("it was issued to another client")
 	}
 	// the nonce, not the text of the token: that can be re-encoded without breaking it
-	sum := sha256.Sum256([]byte(tok.Issuer + "\x00" + tok.Subject + "\x00" + tok.Nonce))
-	key := hex.EncodeToString(sum[:])
+	hash := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:16])
+	}
+	person := hash(tok.Issuer+"\x00"+tok.Subject) + "."
+	key := person + hash(tok.Issuer+"\x00"+tok.Subject+"\x00"+tok.Nonce)
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	theirs := 0
 	for k, exp := range v.used {
-		if exp.Add(keepUsed).Before(v.now()) {
+		switch {
+		case k == forgotten:
+		case exp.Add(keepUsed).Before(v.now()):
 			delete(v.used, k)
+			if exp.After(v.used[forgotten]) {
+				v.used[forgotten] = exp
+			}
+		case strings.HasPrefix(k, person):
+			theirs++
 		}
 	}
 	if _, ok := v.used[key]; ok {
 		return invalid("it was used before")
+	}
+	if !tok.Expiry.After(v.used[forgotten]) {
+		return invalid("it is older than a used one that is no longer in the list")
+	}
+	// refused before anything is written
+	if theirs >= perPerson {
+		return Claims{}, fmt.Errorf("%w: this account has signed in %d times within about an hour", ErrUnavailable, theirs)
+	}
+	if len(v.used) >= inAll {
+		return Claims{}, fmt.Errorf("%w: the list of used tokens is full", ErrUnavailable)
 	}
 	v.used[key] = tok.Expiry
 	b, err := json.Marshal(v.used)

@@ -8,12 +8,13 @@ people who change it.
 |---|---|
 | `cmd/oc-officed` | the root daemon, only writer of `/etc/oc-office` |
 | `cmd/oc-office` | the administrator's command, over `admin.sock` |
-| `cmd/oc-portal` | a stub of the portal: it checks, as user `ocportal`, what it can reach, and listens nowhere |
+| `cmd/oc-portal` | the portal: opens its ports as root, shuts itself in, and serves as user `ocportal` |
 | `cmd/oc-officed-fake` | the daemon on a pretend router; not in the package |
 | `internal/engine` | what may happen to an engineer, and the journal that carries it out |
 | `internal/backend` | the interfaces to the router and the Wi-Fi controller; `fake` is the pretend router |
 | `internal/numbering`, `live` | the numbers of a slot, and what on the router clashes with them |
 | `internal/api` | the two sockets |
+| `internal/portal` | the portal's pages, sign-in and limits |
 | `internal/idtoken`, `rules`, `store`, `officelog`, `secret` | sign-in tokens, rule checks, state files, the 90-day log, keeping secrets out of text |
 
 ## Adding a part
@@ -54,6 +55,20 @@ engineers on one VLAN. Keep it in step with the interface.
   so a suspend never waits for the hung call of a stop. While one hangs, the daemon starts no
   other and the answer counts as unknown, so calls cannot pile up (`look` in `engine.go`, and the
   gate). Every part must honour cancellation (`backend.go`).
+
+## The portal
+
+`internal/portal` keeps nothing. The cookie holds the daemon's session handle, and unfinished work
+is in the form of the page, so every button answers with the whole page. It needs no JavaScript and
+its policy allows none. Rules when you change it:
+
+- The daemon decides. What the portal checks itself (`checkRule`) is only for a quicker answer.
+- "Applied" appears only for the version that the daemon says is in use.
+- An answer to a form always contains what was typed, whatever went wrong.
+- Text from people goes through `html/template`, and no part of it becomes `template.HTML`.
+
+`bash tests/portal/run.sh bin` starts it with a real Keycloak and the daemon on a pretend router;
+`TestKeycloak` signs in through them.
 
 ## Trying the API
 

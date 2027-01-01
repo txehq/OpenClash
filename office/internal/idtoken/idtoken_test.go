@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -222,4 +223,125 @@ func TestVerify(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+// signer makes good tokens with a nonce each, for a clock that the test moves.
+type signer struct {
+	t     *testing.T
+	iss   *issuer
+	file  string
+	clock time.Time
+	n     int
+}
+
+func newSigner(t *testing.T) *signer {
+	return &signer{t: t, iss: newIssuer(t), file: filepath.Join(t.TempDir(), "used.json"), clock: time.Now()}
+}
+
+func (s *signer) verifier() *Verifier {
+	return New(s.iss.URL, "office", s.file, func() time.Time { return s.clock })
+}
+
+func (s *signer) token(sub string) (raw, nonce string) {
+	s.n++
+	nonce = fmt.Sprint("nonce-", s.n)
+	return s.iss.sign(s.t, "ES256", map[string]any{"iss": s.iss.URL, "aud": "office", "sub": sub, "nonce": nonce,
+		"exp": s.clock.Add(5 * time.Minute).Unix()}), nonce
+}
+
+func (s *signer) signIn(v *Verifier, sub string) error {
+	raw, nonce := s.token(sub)
+	_, err := v.Verify(context.Background(), raw, nonce)
+	return err
+}
+
+func (s *signer) size() int {
+	b, err := os.ReadFile(s.file)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return len(b)
+}
+
+// One person who signs in again and again cannot fill the router's storage or keep others out.
+func TestOnePersonCannotFillTheList(t *testing.T) {
+	s := newSigner(t)
+	v := s.verifier()
+	for i := range 20 {
+		if err := s.signIn(v, "busy"); err != nil {
+			t.Fatalf("sign-in %d: %v", i+1, err)
+		}
+	}
+	full := s.size()
+	for _, v := range []*Verifier{v, s.verifier()} { // also after a restart
+		if err := s.signIn(v, "busy"); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("sign-in 21: %v", err)
+		}
+	}
+	if s.size() != full {
+		t.Error("a refused sign-in was written")
+	}
+	if err := s.signIn(v, "other"); err != nil {
+		t.Errorf("someone else: %v", err)
+	}
+	s.clock = s.clock.Add(time.Hour + 6*time.Minute)
+	if err := s.signIn(v, "busy"); err != nil {
+		t.Errorf("an hour later: %v", err)
+	}
+	for range 2 * 24 { // two days of trying all the time
+		for range 21 {
+			_ = s.signIn(v, "busy")
+		}
+		s.clock = s.clock.Add(time.Hour)
+	}
+	if n := s.size(); n > 4<<10 {
+		t.Errorf("the list has grown to %d bytes", n)
+	}
+}
+
+// Many accounts together cannot fill it either, and nothing still needed makes room.
+func TestTheListHasAnEnd(t *testing.T) {
+	s := newSigner(t)
+	raw, nonce := s.token("first")
+	v := s.verifier()
+	if _, err := v.Verify(context.Background(), raw, nonce); err != nil {
+		t.Fatal(err)
+	}
+	for i := len(v.used); i < 5120; i++ {
+		v.used[fmt.Sprint("filler ", i)] = s.clock.Add(time.Minute)
+	}
+	if err := s.signIn(v, "one more"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("a full list: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), raw, nonce); !errors.Is(err, ErrInvalid) {
+		t.Errorf("used twice: %v", err)
+	}
+}
+
+// A used token leaves the list some time after it expired. Should the router then start with a
+// clock that is far behind, the token looks fresh again, and must still be refused.
+func TestUsedTokenStaysUsedWhenTheClockGoesBack(t *testing.T) {
+	for _, later := range []time.Duration{2 * time.Hour, 8 * 24 * time.Hour} {
+		s := newSigner(t)
+		start := s.clock
+		raw, nonce := s.token("alex")
+		v := s.verifier()
+		if _, err := v.Verify(context.Background(), raw, nonce); err != nil {
+			t.Fatal(err)
+		}
+		s.clock = start.Add(later)
+		if err := s.signIn(v, "blake"); err != nil {
+			t.Fatal(err)
+		}
+		s.clock = start.Add(time.Second)
+		for _, v := range []*Verifier{v, s.verifier()} {
+			if _, err := v.Verify(context.Background(), raw, nonce); !errors.Is(err, ErrInvalid) {
+				t.Errorf("accepted again after %v: %v", later, err)
+			}
+		}
+		s.clock = start.Add(later + time.Minute)
+		if err := s.signIn(s.verifier(), "alex"); err != nil {
+			t.Errorf("a new token: %v", err)
+		}
+	}
 }

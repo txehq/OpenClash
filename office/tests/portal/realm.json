@@ -1,0 +1,29 @@
+{
+  "realm": "office",
+  "enabled": true,
+  "sslRequired": "none",
+  "clients": [
+    {
+      "clientId": "office-portal",
+      "name": "Office Network",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": ["https://portal.localhost:19443/callback"],
+      "webOrigins": [],
+      "attributes": { "pkce.code.challenge.method": "S256" }
+    }
+  ],
+  "users": [
+    { "username": "alex", "enabled": true, "email": "alex@example.com", "emailVerified": true, "firstName": "Alex", "lastName": "Example",
+      "credentials": [{ "type": "password", "value": "test-only", "temporary": false }] },
+    { "username": "blake", "enabled": true, "email": "blake@example.com", "emailVerified": true, "firstName": "Blake", "lastName": "Example",
+      "credentials": [{ "type": "password", "value": "test-only", "temporary": false }] },
+    { "username": "stranger", "enabled": true, "email": "stranger@example.com", "emailVerified": true, "firstName": "Sam", "lastName": "Example",
+      "credentials": [{ "type": "password", "value": "test-only", "temporary": false }] },
+    { "username": "unverified", "enabled": true, "email": "casey@example.com", "emailVerified": false, "firstName": "Casey", "lastName": "Example",
+      "credentials": [{ "type": "password", "value": "test-only", "temporary": false }] }
+  ]
+}
