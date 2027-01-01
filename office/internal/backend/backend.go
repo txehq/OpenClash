@@ -8,10 +8,11 @@
 //     again, so "make it so" on something that is already so must succeed and disturb
 //     nothing, and removing what is gone must succeed.
 //   - Return nil only when the result was read back and is right.
-//   - Obey ctx. The daemon cancels it when a stop, suspend or delete takes over.
-//   - Calls for one engineer come one after another, with one exception: Network.Block may
-//     come while another call runs, because a suspend does not wait. It must not wait for that
-//     call either.
+//   - Obey ctx: every call has a time limit, and the daemon cancels it when something newer is
+//     wanted. It cannot give up a call that changes something and ignores that: it waits, and
+//     does nothing else for that engineer but close their gate.
+//   - Calls that change something for one engineer come one after another. Those of Gate are the
+//     exception: they come at any time and must not wait for any other call.
 //   - Never put a secret in an error. Return *Error for text an administrator should read;
 //     any other error is shown as "internal error" and only logged, scrubbed.
 //   - Touch only what belongs to the given allocation.
@@ -20,14 +21,15 @@
 //     may open, or stay open, because the daemon is not there to close it (see Network).
 //
 // On its start the daemon takes over what it finds. An engineer stays open without any call
-// that changes something when the boot is the same, Network.Inspect says open,
-// Instances.Inspect gives the process and configuration recorded when the network was opened,
-// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked. So the
-// three must look at the router, not at what the part remembers, and give an error when in doubt.
+// that changes something when the boot is the same, Gate.IsOpen and Network.Inspect
+// say so, Instances.Inspect gives the process and configuration recorded when the network was opened,
+// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked. So
+// these must look at the router, not at what the part remembers, and give an error when in doubt.
 package backend
 
 import (
 	"context"
+	"errors"
 
 	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/rules"
@@ -70,6 +72,23 @@ type Instances interface {
 	Remove(ctx context.Context, a numbering.Alloc) error
 }
 
+// Gate says whether an engineer's traffic may pass, and nothing else: one element in a set of the
+// feature's firewall table, for example. It is the only thing that cuts a person off at once, so
+// it is small, local and fast, and needs nothing of the other parts.
+type Gate interface {
+	// Set opens or closes the gate. Closing ends all internet and office traffic of the network
+	// and its connections. Opening lets the network reach its own instance and the office
+	// allow-list. current must be asked after every wait, under the same lock as the write: when
+	// it says false, something newer was decided, and Set must change nothing and return
+	// ErrStale. current is quick and never waits.
+	Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error
+	// IsOpen looks at the router. It changes nothing.
+	IsOpen(ctx context.Context, a numbering.Alloc) (bool, error)
+}
+
+// ErrStale is the answer of Gate.Set when current says false.
+var ErrStale = errors.New("something newer was decided for this gate")
+
 // Network owns the engineer interfaces and the feature's own firewall table. What an
 // instance's core sends itself leaves from the router, not from the engineer's interface:
 // the filter must keep that away from private networks as well (see Rules).
@@ -83,16 +102,12 @@ type Instances interface {
 //     table is removed all the same, the networks have no forwarding left;
 //   - after a boot no engineer network exists or forwards anything until the daemon opens it.
 type Network interface {
-	// Ensure creates the VLAN interface, DHCP and filter. A new network is blocked; one that
-	// exists keeps being open or blocked.
+	// Ensure creates the VLAN interface, DHCP and filter. The gate of a new network is closed;
+	// that of one that exists stays as it is.
 	Ensure(ctx context.Context, a numbering.Alloc) error
-	// Block stops all internet and office traffic of the network and closes its connections.
-	Block(ctx context.Context, a numbering.Alloc) error
-	// Open lets the network reach its own instance and the office allow-list.
-	Open(ctx context.Context, a numbering.Alloc) error
-	// Inspect reports whether the network is open, with its interface, addresses and filter
-	// complete and exactly as Open leaves them for this allocation. It changes nothing.
-	Inspect(ctx context.Context, a numbering.Alloc) (open bool, err error)
+	// Inspect reports whether interface, addresses and filter are complete and exactly as Ensure
+	// leaves them for this allocation. It changes nothing.
+	Inspect(ctx context.Context, a numbering.Alloc) (complete bool, err error)
 	// Remove also removes what all networks share, such as the table, with the last of them.
 	Remove(ctx context.Context, a numbering.Alloc) error
 	// SetOfficeAccess replaces the allow-list for every engineer network, in one step.
@@ -174,6 +189,7 @@ type Follow interface {
 // Set is every part. A nil part is not built yet.
 type Set struct {
 	Instances Instances
+	Gate      Gate
 	Network   Network
 	WiFi      WiFi
 	Profiles  Profiles
@@ -188,7 +204,7 @@ func (s Set) Missing() []string {
 		name string
 		nil  bool
 	}{
-		{"instance control", s.Instances == nil}, {"engineer networks", s.Network == nil},
+		{"instance control", s.Instances == nil}, {"engineer networks", s.Network == nil || s.Gate == nil},
 		{"Wi-Fi passwords", s.WiFi == nil}, {"profile import", s.Profiles == nil},
 		{"rules", s.Rules == nil}, {"selection follow", s.Follow == nil},
 	} {

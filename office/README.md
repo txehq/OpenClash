@@ -41,7 +41,7 @@ OC_FAKE_WORLD=/tmp/world.json bin/oc-officed-fake -config /tmp/oc-office -state 
 echo https://sub.example.net/feed | bin/oc-office -run /tmp/office-run -wait add Alex alex@example.com
 ```
 
-Put `{"Network.Block": "message"}` under `fail` in the world file to make that call fail.
+Put `{"Gate.Close": "message"}` under `fail` in the world file to make that call fail.
 
 ## Tests
 

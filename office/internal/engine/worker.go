@@ -1,0 +1,695 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/store"
+)
+
+// worker is the only one that touches an engineer's instance, network, Wi-Fi password and rules,
+// and the only one that opens their gate. It compares what is wanted, which is the stored
+// state, with what is there, and takes one step at a time. Others change what is wanted and wake
+// it, or give it a job. They never wait for it with a lock.
+//
+// What it does next is decided in turn, from nothing but the store and the few fields below. A
+// start of the daemon, a failure, and a step that was cut off all end there: look again.
+type worker struct {
+	e      *Engine
+	id     string
+	gate   *gate
+	wake   chan struct{}
+	looked func() // tells Start that it is known whether the engineer may stay open
+
+	mu     sync.Mutex
+	cancel context.CancelCauseFunc // of what is being done; nil while it waits
+	jobs   []*job
+	gone   bool
+
+	// only its own goroutine uses these
+	at    int          // the gate's epoch when the turn began, or that of its own last decision
+	calm  int          // the epoch in which everything was as wanted
+	tried int          // the epoch in which that failed
+	due   time.Time    // when to try again, if nothing newer comes
+	made  bool         // the network is known to exist
+	found string       // the operation the last process left running
+	mine  string       // the operation and attempt this process has begun
+	owed  func() error // a write that the disk did not take
+}
+
+// job is something to do for an engineer that is no operation of their own.
+type job struct {
+	do    func(context.Context, *worker, *store.Engineer) (string, error)
+	whole bool // it brings everything into order itself
+	begun bool
+	done  chan result
+}
+
+type result struct {
+	msg string
+	err error
+}
+
+const skipped = "skipped: stopped, suspended, deleted or changed meanwhile"
+
+func (e *Engine) addWorker(p *store.Engineer) *worker {
+	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc}, wake: make(chan struct{}, 1), looked: func() {}, calm: -1, tried: -1}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.workers[p.ID] = w
+	return w
+}
+
+func (e *Engine) worker(id string) *worker {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.workers[id]
+}
+
+func (w *worker) start() {
+	w.e.wg.Add(1)
+	go func() {
+		defer w.e.wg.Done()
+		for w.e.ctx.Err() == nil {
+			pause, gone := w.turn()
+			if gone {
+				return
+			}
+			if pause == 0 {
+				continue
+			}
+			var timer <-chan time.Time
+			if pause > 0 {
+				timer = time.After(pause)
+			}
+			select {
+			case <-w.wake:
+			case <-timer:
+			case <-w.e.ctx.Done():
+			}
+		}
+	}()
+}
+
+// again makes the worker look again. What it is doing is cancelled when stop is set.
+func (w *worker) again(stop bool) {
+	w.mu.Lock()
+	if stop && w.cancel != nil {
+		w.cancel(errNewer)
+	}
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// redo cuts the engineer off at once and makes the worker begin anew.
+func (w *worker) redo() {
+	w.gate.close()
+	w.again(true)
+}
+
+// turn does one thing and says how long to wait before the next; negative is until it is woken.
+func (w *worker) turn() (pause time.Duration, gone bool) {
+	e := w.e
+	ctx, cancel := context.WithCancelCause(e.ctx)
+	defer cancel(nil)
+	w.mu.Lock()
+	w.cancel = cancel
+	w.mu.Unlock()
+	defer func() { w.mu.Lock(); w.cancel = nil; w.mu.Unlock() }()
+
+	// The epoch first and the store after it: whatever is decided after this line closes the gate
+	// or cancels ctx, and whatever was decided before it is in the store.
+	w.at, _ = w.gate.now()
+	if w.owed != nil {
+		if err := w.owed(); err != nil && !errors.Is(err, errGone) {
+			return e.RetryEvery, false
+		}
+		w.owed = nil
+	}
+	s := e.Store.Get()
+	p := s.Engineers[w.id]
+	if p == nil {
+		w.leave()
+		return 0, true
+	}
+	var op *store.Op
+	if list := running(s, w.id); len(list) > 0 {
+		op = list[0]
+	}
+	w.mu.Lock()
+	var j *job
+	if len(w.jobs) > 0 {
+		j = w.jobs[0]
+	}
+	w.mu.Unlock()
+	late := time.Duration(0) // until the next try
+	if w.tried == w.at {
+		late = time.Until(w.due)
+	}
+	_, shut := w.gate.now()
+	if w.calm != w.at && late <= 0 && (op == nil || kinds[op.Kind].light) && (j == nil || !j.whole || !shut) {
+		if err := w.upkeep(ctx, p); err == nil {
+			w.calm = w.at
+		} else if context.Cause(ctx) == nil && !errors.Is(err, errNewer) {
+			w.later()
+		}
+		if op == nil && j == nil || context.Cause(ctx) != nil {
+			return 0, false
+		}
+		// one try is enough before what was asked for
+		if p = eng(e, w.id); p == nil {
+			return 0, false
+		}
+	}
+	switch {
+	case op != nil:
+		return w.run(ctx, op), false
+	case j != nil:
+		w.runJob(ctx, j, p)
+		return 0, false
+	case w.calm == w.at:
+		return -1, false
+	}
+	return max(late, 1), false
+}
+
+func (w *worker) later() { w.tried, w.due = w.at, time.Now().Add(w.e.RetryEvery) }
+
+// settle remembers that everything is as wanted.
+func (w *worker) settle() {
+	if w.made {
+		w.calm = w.at
+	}
+}
+
+// leave ends the worker of an engineer who was deleted.
+func (w *worker) leave() {
+	w.gate.end()
+	w.e.mu.Lock()
+	delete(w.e.workers, w.id)
+	w.e.mu.Unlock()
+	w.mu.Lock()
+	w.gone = true
+	for _, j := range w.jobs {
+		j.done <- result{msg: skipped}
+	}
+	w.jobs = nil
+	w.mu.Unlock()
+}
+
+// ---- jobs ----
+
+// ask gives the engineer's worker a job and waits for the result, but not longer than limit. A
+// job that has not begun by then is taken back. One that has is cut off, and nobody knows what it
+// has done: the gate closes and the worker begins anew. begun says whether anything was touched.
+func (e *Engine) ask(id string, limit time.Duration, j *job) (begun bool, r result) {
+	j.done = make(chan result, 1)
+	w := e.worker(id)
+	if w == nil {
+		return false, result{msg: skipped}
+	}
+	w.mu.Lock()
+	if w.gone {
+		w.mu.Unlock()
+		return false, result{msg: skipped}
+	}
+	w.jobs = append(w.jobs, j)
+	w.mu.Unlock()
+	w.again(false)
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case r := <-j.done:
+		return true, r
+	case <-e.ctx.Done():
+		return true, result{err: errShutdown}
+	case <-timer.C:
+	}
+	w.mu.Lock()
+	if !j.begun {
+		w.jobs = slices.DeleteFunc(w.jobs, func(o *job) bool { return o == j })
+		w.mu.Unlock()
+		return false, result{err: refuse(http.StatusConflict, "busy", "another change of this engineer takes too long")}
+	}
+	w.mu.Unlock()
+	select {
+	case r := <-j.done:
+		return true, r
+	default:
+		w.redo()
+		return true, result{err: context.DeadlineExceeded}
+	}
+}
+
+func (w *worker) runJob(ctx context.Context, j *job, p *store.Engineer) {
+	w.mu.Lock()
+	if len(w.jobs) == 0 || w.jobs[0] != j { // it was taken back
+		w.mu.Unlock()
+		return
+	}
+	j.begun, w.jobs = true, w.jobs[1:]
+	w.mu.Unlock()
+	msg, err := j.do(ctx, w, p)
+	j.done <- result{msg, err}
+}
+
+// ---- what is wanted and what is there ----
+
+// upkeep makes what is there what the stored state says.
+func (w *worker) upkeep(ctx context.Context, p *store.Engineer) error {
+	switch p.State {
+	case store.Online:
+		return w.serve(ctx, p)
+	case store.SetupIncomplete:
+		_, err := w.shut(ctx)
+		return err
+	}
+	_, err := w.cutOff(ctx, p)
+	if !w.made && p.State != store.Deleting && context.Cause(ctx) == nil { // a reboot removes it
+		no := w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.Network.Ensure(ctx, p.Alloc) })
+		w.made = no == nil
+		err = errors.Join(err, no)
+	}
+	return err
+}
+
+var toServe = []string{"create_network", "block", "start_instance", "apply_rules", "follow", "check_exit", "open_network"}
+
+// serve brings an online engineer back. When this process has not closed their gate yet, and
+// everything is exactly as recorded, they stay untouched and only the exit is checked.
+func (w *worker) serve(ctx context.Context, p *store.Engineer) error {
+	if _, shut := w.gate.now(); !shut {
+		why := w.e.mismatch(ctx, p)
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if why == "" {
+			w.made = true
+			w.looked()
+			return w.recheck(ctx, p)
+		}
+		w.e.Logger.Info("blocked until it is checked", "engineer", w.id, "reason", why)
+		_, err := w.shut(ctx)
+		w.looked()
+		if errors.Is(err, errNewer) {
+			return err
+		}
+	}
+	for _, name := range toServe {
+		if _, err := w.step(ctx, name); err != nil {
+			return w.fault(ctx, "reconcile failed at "+name, err)
+		}
+	}
+	w.setFault("")
+	return nil
+}
+
+func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
+	ip, err := look(ctx, w.e.StepTimeout, func(ctx context.Context) (string, error) { return w.e.Backends.Profiles.ExitIP(ctx, p.Alloc) })
+	if err != nil {
+		return w.fault(ctx, "recheck failed at check_exit", err)
+	}
+	// only for the page: when it cannot be written, the network is as healthy as before
+	if err := w.change(func(p *store.Engineer) { p.ExitIP = ip }); err != nil {
+		w.e.Logger.Warn("the exit address could not be written", "engineer", w.id, "error", w.e.scrub(err.Error()))
+	}
+	return nil
+}
+
+// shut closes the gate and waits for the result of a try; it is repeated until it works.
+func (w *worker) shut(ctx context.Context) (string, error) {
+	err := w.e.call(ctx, func(ctx context.Context) (err error) { w.at, err = w.gate.closeAt(ctx, w.at); return err })
+	if err == nil || errors.Is(err, errNewer) {
+		return "", err
+	}
+	// the office allow-list does not go through the core
+	return "; the network may still be open: this is repeated until it works", err
+}
+
+// shutOff closes the gate after a failure. When that does not work, the core is stopped: a
+// stopped core has no way to the internet.
+func (w *worker) shutOff(ctx context.Context) {
+	if _, err := w.shut(ctx); err != nil && !errors.Is(err, errNewer) && context.Cause(ctx) == nil {
+		err := w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.Instances.Stop(ctx, w.gate.a) })
+		if err != nil {
+			w.e.Logger.Error("nor could the instance be stopped", "engineer", w.id, "error", w.e.scrub(err.Error()))
+		}
+	}
+}
+
+// cutOff takes a person who is stopped, suspended or being deleted offline by every means, each
+// tried whatever became of the others. The text says what may still work.
+func (w *worker) cutOff(ctx context.Context, p *store.Engineer) (note string, err error) {
+	note, err = w.shut(ctx)
+	if errors.Is(err, errNewer) {
+		return "", err
+	}
+	stopped := w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.Instances.Stop(ctx, p.Alloc) })
+	var wifi error
+	switch p.State {
+	case store.Suspended:
+		wifi = w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.WiFi.Disable(ctx, wifiUser(p)) })
+	case store.Deleting:
+		wifi = w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.WiFi.Delete(ctx, wifiUser(p)) })
+	}
+	if wifi != nil {
+		note += "; the Wi-Fi password may still work"
+	}
+	if err = errors.Join(err, stopped, wifi); err != nil && context.Cause(ctx) == nil {
+		w.e.Logger.Error("not cut off completely", "engineer", w.id, "error", w.e.scrub(err.Error()))
+	}
+	return note, err
+}
+
+// fault is for an online engineer for whom something failed: the gate closes, the page says why,
+// and the worker tries again later. Something newer is no fault.
+func (w *worker) fault(ctx context.Context, text string, err error) error {
+	if cause := context.Cause(ctx); cause != nil || errors.Is(err, errNewer) {
+		return errors.Join(cause, err)
+	}
+	w.e.Logger.Warn("blocked", "engineer", w.id, "reason", text+": "+w.e.explain(err, "engineer", w.id))
+	w.shutOff(ctx)
+	w.setFault(text)
+	w.later()
+	return err
+}
+
+// setFault records why an online engineer has no internet, or that all is well. When the disk is
+// full it is written later, before the worker does anything else.
+func (w *worker) setFault(text string) {
+	write := func() error {
+		if p := eng(w.e, w.id); p == nil || p.Fault == text || p.State != store.Online {
+			return nil
+		}
+		return w.change(func(p *store.Engineer) {
+			if p.State == store.Online {
+				p.Fault = text
+			}
+		})
+	}
+	if err := write(); err != nil {
+		w.e.Logger.Error("the state could not be written", "error", w.e.scrub(err.Error()))
+		w.owed = write
+	}
+}
+
+func (w *worker) change(fn func(*store.Engineer)) error {
+	return w.e.Store.Update(func(s *store.State) error {
+		if p := s.Engineers[w.id]; p != nil {
+			fn(p)
+		}
+		return nil
+	})
+}
+
+// ---- operations ----
+
+// run carries out an operation until it is done or fails. When something newer comes or the
+// daemon stops, it just returns: the next turn, or the next process, sees what is left.
+func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
+	e, k := w.e, kinds[op.Kind]
+	e.Hook("run " + op.Kind)
+	if attempt := fmt.Sprintf("%s/%d", op.ID, op.Attempt); w.mine != attempt {
+		if op.ID == w.found || slices.ContainsFunc(op.Steps, func(st store.Step) bool { return st.State != store.Pending }) {
+			err := e.updateOp(op.ID, func(_ *store.State, o *store.Op) { again(o) })
+			if err != nil && !errors.Is(err, errGone) {
+				return e.RetryEvery // nothing was begun, so it can wait for the disk
+			}
+			if op = e.Store.Get().Ops[op.ID]; op == nil {
+				return 0
+			}
+		}
+		w.mine = attempt
+	}
+	if !k.light {
+		w.calm, w.tried = -1, -1
+	}
+	const unwritten = "the state could not be written"
+	for i, st := range op.Steps {
+		if st.State == store.Done {
+			continue
+		}
+		if err := e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State = store.Running }); err != nil {
+			w.end(ctx, op, i, unwritten, err)
+			return 0
+		}
+		msg, err := w.step(ctx, st.Name)
+		if context.Cause(ctx) != nil || errors.Is(err, errNewer) {
+			return 0
+		}
+		if err != nil {
+			w.end(ctx, op, i, e.explain(err, "operation", op.Kind, "step", st.Name, "engineer", w.id), err)
+			return 0
+		}
+		if i < len(op.Steps)-1 {
+			err = e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = store.Done, msg })
+		} else {
+			err = e.finish(op.ID, func(s *store.State, o *store.Op) {
+				o.Steps[i].State, o.Steps[i].Message, o.State = store.Done, msg, store.Done
+				if op.Kind == "delete" { // the slot is free in the same write that says so
+					delete(s.Engineers, w.id)
+					for id, other := range s.Ops {
+						if other.Engineer == w.id && id != op.ID {
+							delete(s.Ops, id)
+						}
+					}
+					return
+				}
+				p := s.Engineers[w.id]
+				if k.after != "" {
+					p.State = k.after
+				}
+				if k.serves {
+					p.Fault = ""
+				}
+			})
+		}
+		if err != nil {
+			w.end(ctx, op, i, unwritten, err)
+			return 0
+		}
+	}
+	if !k.light {
+		w.settle()
+	}
+	return 0
+}
+
+// end is for an operation that failed at step i. Whoever asked for it must find the person cut
+// off when it says so.
+func (w *worker) end(ctx context.Context, op *store.Op, i int, text string, why error) {
+	if errors.Is(why, errGone) {
+		return
+	}
+	k, p := kinds[op.Kind], eng(w.e, w.id)
+	if p == nil {
+		return
+	}
+	var left error
+	if k.serves {
+		w.shutOff(ctx)
+	}
+	if k.during != "" {
+		var note string
+		note, left = w.cutOff(ctx, p)
+		text += note
+	}
+	if context.Cause(ctx) != nil {
+		return
+	}
+	write := func() error {
+		return w.e.finish(op.ID, func(s *store.State, o *store.Op) {
+			o.Steps[i].State, o.Steps[i].Message, o.State = store.Failed, text, store.Failed
+			if k.blocked {
+				o.State = store.Blocked
+			}
+			if p := s.Engineers[w.id]; p != nil && k.serves && p.State == store.Online {
+				p.Fault = op.Kind + " failed at " + o.Steps[i].Name
+			}
+		})
+	}
+	if err := write(); err != nil && !errors.Is(err, errGone) {
+		w.owed = write
+	}
+	switch {
+	case k.during != "" && left == nil:
+		w.settle()
+	case k.during != "" || k.serves && p.State == store.Online:
+		w.later()
+	}
+}
+
+func wifiUser(p *store.Engineer) backend.WiFiUser {
+	return backend.WiFiUser{ID: p.ID, Name: p.Name, VLAN: p.Alloc.VLAN, Password: p.WiFiPassword}
+}
+
+// step takes one step. The engineer is read again each time: the record may have changed since
+// the last one.
+func (w *worker) step(ctx context.Context, name string) (msg string, err error) {
+	e, p := w.e, eng(w.e, w.id)
+	if p == nil {
+		return "", errNewer
+	}
+	e.Hook("before step " + name)
+	defer func() {
+		// a part that ignores the cancellation must not look successful
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		e.Hook("after step " + name)
+	}()
+	b, a := e.Backends, p.Alloc
+	do := func(fn func(context.Context) error) (string, error) { return "", e.call(ctx, fn) }
+	switch name {
+	case "create_instance":
+		return do(func(ctx context.Context) error { return b.Instances.Ensure(ctx, a) })
+	case "import_profile":
+		return do(func(ctx context.Context) error { return b.Profiles.Import(ctx, a, p.Subscription) })
+	case "refresh_profile":
+		warning := ""
+		if _, err := do(func(ctx context.Context) error { return b.Profiles.Import(ctx, a, p.Subscription) }); err != nil {
+			if context.Cause(ctx) != nil {
+				return "", err
+			}
+			warning = "profile_refresh_failed"
+			msg = "the last working profile is kept: " + e.explain(err, "step", name, "engineer", w.id)
+		}
+		return msg, w.change(func(p *store.Engineer) { p.Warning = warning })
+	case "create_network":
+		return do(func(ctx context.Context) error { return b.Network.Ensure(ctx, a) })
+	case "create_wifi":
+		return do(func(ctx context.Context) error { return b.WiFi.Ensure(ctx, wifiUser(p)) })
+	case "disable_wifi":
+		return do(func(ctx context.Context) error { return b.WiFi.Disable(ctx, wifiUser(p)) })
+	case "delete_wifi":
+		return do(func(ctx context.Context) error { return b.WiFi.Delete(ctx, wifiUser(p)) })
+	case "start_instance", "reload_instance":
+		// never behind an open gate: a stop before this may still be trying to close it
+		if note, err := w.shut(ctx); err != nil {
+			return note, err
+		}
+		run := b.Instances.Start
+		if name == "reload_instance" {
+			run = b.Instances.Reload
+		}
+		return "", e.heavy(ctx, func(ctx context.Context) error {
+			return e.call(ctx, func(ctx context.Context) error { return run(ctx, a) })
+		})
+	case "stop_instance":
+		return do(func(ctx context.Context) error { return b.Instances.Stop(ctx, a) })
+	case "apply_rules":
+		personal, err := e.Store.LoadRules(w.id)
+		if err != nil {
+			return "", err
+		}
+		return do(func(ctx context.Context) error {
+			return b.Rules.Apply(ctx, a, ruleSet(e.companyFor(w.id), personal.Rules))
+		})
+	case "follow", "follow_now":
+		return w.follow(ctx, p, name == "follow_now")
+	case "check_exit":
+		ip, err := look(ctx, e.StepTimeout, func(ctx context.Context) (string, error) { return b.Profiles.ExitIP(ctx, a) })
+		if err != nil {
+			return "", err
+		}
+		return "", w.change(func(p *store.Engineer) { p.ExitIP = ip })
+	case "open_network":
+		return "", w.open(ctx, p)
+	case "block":
+		return w.shut(ctx)
+	case "end_sessions":
+		e.Sessions.EndAll(w.id)
+		return "", nil
+	case "erase":
+		if _, err := do(func(ctx context.Context) error { return b.Instances.Remove(ctx, a) }); err != nil {
+			return "", err
+		}
+		if _, err := do(func(ctx context.Context) error { return b.Network.Remove(ctx, a) }); err != nil {
+			return "", err
+		}
+		if err := e.Store.DeleteRules(w.id); err != nil {
+			return "", err
+		}
+		// the name stays until the slot is free, for the log and the page
+		return "", w.change(func(p *store.Engineer) {
+			p.Email, p.Issuer, p.Subject, p.Subscription, p.WiFiPassword, p.ExitIP = "", "", "", "", "", ""
+		})
+	case "release_slot":
+		return fmt.Sprintf("slot %d is free", a.Slot), nil
+	}
+	return "", fmt.Errorf("unknown step %s", name)
+}
+
+func (w *worker) open(ctx context.Context, p *store.Engineer) error {
+	e := w.e
+	run, err := look(ctx, e.StepTimeout, func(ctx context.Context) (backend.Running, error) { return e.Backends.Instances.Inspect(ctx, p.Alloc) })
+	if err != nil {
+		return err
+	}
+	if run.Process == "" {
+		return refuse(http.StatusConflict, "instance_down", "the instance is not running")
+	}
+	// it may be gone since a reboot
+	if err := e.call(ctx, func(ctx context.Context) error { return e.Backends.Network.Ensure(ctx, p.Alloc) }); err != nil {
+		return err
+	}
+	w.made = true
+	if err := e.call(ctx, e.access.wait); err != nil {
+		return err
+	}
+	if w.at, err = w.gate.openAt(ctx, w.at); err != nil {
+		return err
+	}
+	// until this is written, a daemon that starts finds something else and closes
+	return w.change(func(p *store.Engineer) {
+		p.Opened = &store.Opened{Boot: e.BootID, Process: run.Process, Config: run.Config}
+	})
+}
+
+// follow copies the control instance's choices. Inside a start or reload a control
+// instance that is down is no reason to keep the engineer offline: the last choice stays.
+func (w *worker) follow(ctx context.Context, p *store.Engineer, strict bool) (string, error) {
+	set := func(missing []string) error {
+		if slices.Equal(missing, p.FollowMissing) {
+			return nil
+		}
+		return w.change(func(p *store.Engineer) { p.FollowMissing = missing })
+	}
+	if !p.Follow {
+		return "follow is off", set(nil)
+	}
+	// whoever is closed gets the choices on the way back
+	if _, shut := w.gate.now(); strict && (shut || p.State != store.Online) {
+		return "it takes effect at the next start", nil
+	}
+	control := w.e.Store.Get().Control
+	if control == nil {
+		return "there is no control instance yet", nil
+	}
+	var missing []string
+	err := w.e.call(ctx, func(ctx context.Context) (err error) {
+		missing, err = w.e.Backends.Follow.Copy(ctx, *control, p.Alloc)
+		return err
+	})
+	if err != nil {
+		if strict || context.Cause(ctx) != nil {
+			return "", err
+		}
+		return "the last choice is kept: " + w.e.explain(err, "step", "follow", "engineer", p.ID), nil
+	}
+	msg := ""
+	if len(missing) > 0 {
+		msg = "node_missing: " + strings.Join(missing, ", ")
+	}
+	return msg, set(missing)
+}

@@ -1,0 +1,170 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/numbering"
+)
+
+const (
+	gateLimit = 10 * time.Second // for one call that opens or closes
+	gateEvery = time.Second      // between two tries to close
+)
+
+// errNewer: something newer was decided, so what was being done does not count any more.
+var errNewer = errors.New("something newer was decided")
+
+// gate is the switch of one engineer. It knows nothing of states, operations or other parts.
+//
+// Every decision to close or open gives it a new epoch. Whoever wants to open must name the
+// epoch they started from, and the router's part asks again in its own lock whether that
+// decision is still the last one. So work that was overtaken cannot open the gate, however late
+// its call takes effect. Its lock is never held during a call.
+//
+// Closing is a decision, not a call: close returns at once, and a goroutine repeats the call
+// until it has worked or a newer decision replaces it.
+type gate struct {
+	e *Engine
+	a numbering.Alloc
+
+	mu      sync.Mutex
+	epoch   int
+	shut    bool          // the last decision was to close
+	done    bool          // the router has it
+	err     error         // why it does not have it yet
+	void    bool          // the engineer is gone, and the slot may be someone else's
+	changed chan struct{} // closed at the next change of the above
+}
+
+func (g *gate) now() (epoch int, shut bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.epoch, g.shut
+}
+
+// decide starts a new epoch. The caller holds mu.
+func (g *gate) decide(shut bool) int {
+	g.epoch++
+	g.shut, g.done, g.err = shut, false, nil
+	g.tell()
+	return g.epoch
+}
+
+func (g *gate) tell() {
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
+	}
+}
+
+// next is closed when something changes. The caller holds mu.
+func (g *gate) next() chan struct{} {
+	if g.changed == nil {
+		g.changed = make(chan struct{})
+	}
+	return g.changed
+}
+
+// close decides that nothing passes any more, whatever else is going on.
+func (g *gate) close() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.closeNow()
+}
+
+// closeNow is close for a caller that holds mu.
+func (g *gate) closeNow() int {
+	epoch := g.decide(true)
+	if g.void {
+		return epoch
+	}
+	g.e.wg.Add(1)
+	go func() { defer g.e.wg.Done(); g.keepClosing(epoch) }()
+	return epoch
+}
+
+// end is for an engineer who was deleted: a call that is still on its way changes nothing, and
+// none follows.
+func (g *gate) end() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.void = true
+	g.decide(true)
+}
+
+func (g *gate) keepClosing(epoch int) {
+	for {
+		err := g.set(context.WithoutCancel(g.e.ctx), false, epoch) // also while the daemon stops
+		g.mu.Lock()
+		if g.epoch != epoch {
+			g.mu.Unlock()
+			return
+		}
+		g.done, g.err = err == nil, err
+		g.tell()
+		changed := g.next()
+		g.mu.Unlock()
+		if err == nil {
+			return
+		}
+		g.e.Logger.Error("a network could not be closed", "slot", g.a.Slot, "error", g.e.scrub(err.Error()))
+		select {
+		case <-changed: // only a newer decision changes it now
+		case <-time.After(min(gateEvery, g.e.RetryEvery)):
+		case <-g.e.ctx.Done():
+			return
+		}
+	}
+}
+
+func (g *gate) set(ctx context.Context, open bool, epoch int) error {
+	ctx, cancel := context.WithTimeout(ctx, min(gateLimit, g.e.StepTimeout))
+	defer cancel()
+	return g.e.Backends.Gate.Set(ctx, g.a, open, func() bool { now, _ := g.now(); return now == epoch })
+}
+
+// closeAt closes for someone who started from epoch, and waits for the result of a try. It
+// returns the epoch to go on from. When closing fails it goes on being tried.
+func (g *gate) closeAt(ctx context.Context, epoch int) (int, error) {
+	g.mu.Lock()
+	if g.epoch == epoch && !g.shut {
+		epoch = g.closeNow()
+	}
+	g.mu.Unlock()
+	for {
+		g.mu.Lock()
+		now, done, err, changed := g.epoch, g.done, g.err, g.next()
+		g.mu.Unlock()
+		switch {
+		case now != epoch:
+			return epoch, errNewer
+		case done || err != nil:
+			return epoch, err
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return epoch, context.Cause(ctx)
+		}
+	}
+}
+
+// openAt opens for someone who started from epoch, unless something newer was decided.
+func (g *gate) openAt(ctx context.Context, epoch int) (int, error) {
+	g.mu.Lock()
+	if g.epoch != epoch {
+		g.mu.Unlock()
+		return epoch, errNewer
+	}
+	epoch = g.decide(false)
+	g.mu.Unlock()
+	err := g.set(ctx, true, epoch)
+	if errors.Is(err, backend.ErrStale) {
+		err = errNewer
+	}
+	return epoch, err
+}

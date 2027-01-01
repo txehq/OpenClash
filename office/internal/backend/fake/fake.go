@@ -3,7 +3,7 @@
 // survive: two engineers on one VLAN, or opening a network whose core is down.
 //
 // With a file the world outlives the process, like a router's state outlives the daemon.
-// Editing "fail" in that file makes a call fail: {"Network.Block": "message"}.
+// Editing "fail" in that file makes a call fail: {"Gate.Close": "message"}.
 package fake
 
 import (
@@ -24,7 +24,8 @@ import (
 type Instance struct {
 	Alloc   numbering.Alloc   `json:"alloc"`
 	Running bool              `json:"running"`
-	Starts  int               `json:"starts"` // how often the core was started
+	Starts  int               `json:"starts"`  // how often the core was started
+	Checked int               `json:"checked"` // the start whose exit was last found good
 	Profile bool              `json:"profile"`
 	Import  int               `json:"import"` // how often a profile was imported
 	Loaded  int               `json:"loaded"` // the import the running core has loaded
@@ -54,29 +55,42 @@ type World struct {
 
 // Router implements every interface of package backend.
 type Router struct {
-	mu    sync.Mutex
-	file  string
-	world World
+	*shared
+
+	// Around, when set, makes the call: land applies it to the world with the context it is
+	// given. So a test decides when a call takes effect, whether it obeys its context, and
+	// what it returns.
+	Around func(ctx context.Context, call string, instance int, land func(context.Context) error) error
 
 	// Before is called at the start of every call, outside the lock. Tests use it to wait,
 	// to count, and to return an error of their own.
 	Before func(ctx context.Context, call string, instance int) error
 }
 
+// shared is the router itself, which outlives the daemon.
+type shared struct {
+	mu    sync.Mutex
+	file  string
+	world World
+}
+
+// Again is the same router for another daemon, with hooks of its own.
+func (r *Router) Again() *Router { return &Router{shared: r.shared} }
+
 // New makes an empty router, or reads it from file when that exists. file may be empty.
 func New(file string) *Router {
-	r := &Router{file: file}
+	r := &Router{shared: &shared{file: file}}
 	r.load()
 	return r
 }
 
 // Backends is the router as the daemon's full set of parts.
 func (r *Router) Backends() backend.Set {
-	return backend.Set{Instances: instances{r}, Network: network{r}, WiFi: wifi{r},
+	return backend.Set{Instances: instances{r}, Gate: gate{r}, Network: network{r}, WiFi: wifi{r},
 		Profiles: profiles{r}, Rules: ruler{r}, Follow: follow{r}}
 }
 
-func (r *Router) load() {
+func (r *shared) load() {
 	calls := r.world.Calls
 	if r.file != "" {
 		if b, err := os.ReadFile(r.file); err == nil {
@@ -103,7 +117,7 @@ func (r *Router) load() {
 }
 
 // Edit reads or changes the world.
-func (r *Router) Edit(fn func(*World)) {
+func (r *shared) Edit(fn func(*World)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.load()
@@ -111,7 +125,7 @@ func (r *Router) Edit(fn func(*World)) {
 	r.save()
 }
 
-func (r *Router) save() {
+func (r *shared) save() {
 	if r.file == "" {
 		return
 	}
@@ -132,6 +146,14 @@ func (r *Router) call(ctx context.Context, name string, instance int, fn func(*W
 			return err
 		}
 	}
+	land := func(ctx context.Context) error { return r.land(ctx, name, instance, fn) }
+	if r.Around != nil {
+		return r.Around(ctx, name, instance, land)
+	}
+	return land(ctx)
+}
+
+func (r *Router) land(ctx context.Context, name string, instance int, fn func(*World) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -248,6 +270,42 @@ func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
 	})
 }
 
+type gate struct{ *Router }
+
+func (f gate) Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error {
+	name := "Gate.Close"
+	if open {
+		name = "Gate.Open"
+	}
+	return f.call(ctx, name, a.Instance, func(w *World) error {
+		if !current() {
+			return backend.ErrStale
+		}
+		n, ok := w.Nets[a.CIDR.String()]
+		if open {
+			if !ok {
+				return bad("network %s does not exist", a.CIDR)
+			}
+			if _, err := w.running(a); err != nil {
+				return err
+			}
+		}
+		if ok {
+			n.Open = open
+		}
+		return nil
+	})
+}
+
+func (f gate) IsOpen(ctx context.Context, a numbering.Alloc) (open bool, err error) {
+	err = f.call(ctx, "Gate.IsOpen", a.Instance, func(w *World) error {
+		n, ok := w.Nets[a.CIDR.String()]
+		open = ok && n.Open
+		return nil
+	})
+	return open, err
+}
+
 type network struct{ *Router }
 
 func (f network) Ensure(ctx context.Context, a numbering.Alloc) error {
@@ -264,36 +322,13 @@ func (f network) Ensure(ctx context.Context, a numbering.Alloc) error {
 	})
 }
 
-func (f network) Block(ctx context.Context, a numbering.Alloc) error {
-	return f.call(ctx, "Network.Block", a.Instance, func(w *World) error {
-		if n, ok := w.Nets[a.CIDR.String()]; ok {
-			n.Open = false
-		}
-		return nil
-	})
-}
-
-func (f network) Open(ctx context.Context, a numbering.Alloc) error {
-	return f.call(ctx, "Network.Open", a.Instance, func(w *World) error {
-		n, ok := w.Nets[a.CIDR.String()]
-		if !ok {
-			return bad("network %s does not exist", a.CIDR)
-		}
-		if _, err := w.running(a); err != nil {
-			return err
-		}
-		n.Open = true
-		return nil
-	})
-}
-
-func (f network) Inspect(ctx context.Context, a numbering.Alloc) (open bool, err error) {
+func (f network) Inspect(ctx context.Context, a numbering.Alloc) (complete bool, err error) {
 	err = f.call(ctx, "Network.Inspect", a.Instance, func(w *World) error {
 		n, ok := w.Nets[a.CIDR.String()]
-		open = ok && n.Open && n.VLAN == a.VLAN
+		complete = ok && n.VLAN == a.VLAN
 		return nil
 	})
-	return open, err
+	return complete, err
 }
 
 func (f network) Remove(ctx context.Context, a numbering.Alloc) error {
@@ -361,7 +396,10 @@ func (f profiles) Import(ctx context.Context, a numbering.Alloc, link secret.Tex
 
 func (f profiles) ExitIP(ctx context.Context, a numbering.Alloc) (string, error) {
 	return fmt.Sprintf("203.0.113.%d", a.Slot), f.call(ctx, "Profiles.ExitIP", a.Instance, func(w *World) error {
-		_, err := w.running(a)
+		i, err := w.running(a)
+		if err == nil {
+			i.Checked = i.Starts
+		}
 		return err
 	})
 }

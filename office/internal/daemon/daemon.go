@@ -278,7 +278,7 @@ func tearDown(ctx context.Context, dir string, parts backend.Set) error {
 	for id, eng := range s.Engineers {
 		a := eng.Alloc
 		steps := []func() error{
-			func() error { return parts.Network.Block(ctx, a) },
+			func() error { return parts.Gate.Set(ctx, a, false, func() bool { return true }) },
 			func() error {
 				return parts.WiFi.Delete(ctx, backend.WiFiUser{ID: id, Name: eng.Name, VLAN: a.VLAN, Password: eng.WiFiPassword})
 			},

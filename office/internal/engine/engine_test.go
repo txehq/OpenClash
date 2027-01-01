@@ -72,6 +72,9 @@ func openBoot(t testing.TB, dir string, start bool, boot string) *rig {
 		if err := r.e.Start(); err != nil {
 			t.Fatal(err)
 		}
+		for !r.e.AccessSettled() {
+			time.Sleep(time.Millisecond)
+		}
 	}
 	t.Cleanup(r.close)
 	return r
@@ -125,6 +128,9 @@ func (r *rig) idle() {
 	quiet := 0
 	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(3 * time.Millisecond) {
 		quiet++
+		if !r.e.Idle() {
+			quiet = 0
+		}
 		for _, o := range r.st.Get().Ops {
 			if o.State == store.Running {
 				quiet = 0
@@ -228,6 +234,9 @@ func TestCrashChild(t *testing.T) {
 		}
 	}
 	r.st.Hook, r.e.Hook, r.e.Log.Hook = hook, hook, hook
+	if err := r.e.Start(); err != nil { // it can be killed in here too
+		t.Fatal(err)
+	}
 	scenarios[name].act(r)
 	fmt.Println("SURVIVED")
 }
@@ -237,7 +246,7 @@ func TestKillAtEveryStep(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			base := t.TempDir()
-			r := open(t, base, false)
+			r := open(t, base, true)
 			sc.setup(r)
 			before := len(r.st.Get().Engineers)
 			logged := len(entries(t, r))
@@ -365,6 +374,13 @@ func TestStepOrder(t *testing.T) {
 		r.router.Edit(func(w *fake.World) { w.Calls = nil })
 		r.want(r.do(id, kind), store.Done)
 		r.router.Edit(func(w *fake.World) { calls = append([]string(nil), w.Calls...) })
+		if kind == "reload" { // the gate closes at once, beside the first step
+			i := slices.Index(calls, "Gate.Close "+strconv.Itoa(a.Instance))
+			if i < 0 || i > slices.Index(calls, "Instances.Reload "+strconv.Itoa(a.Instance)) {
+				t.Errorf("the core is reloaded behind an open gate: %v", calls)
+			}
+			calls = slices.Delete(calls, i, i+1)
+		}
 		for i := range want {
 			n := a.Instance
 			if strings.HasPrefix(want[i], "WiFi") {
@@ -376,17 +392,17 @@ func TestStepOrder(t *testing.T) {
 			t.Errorf("%s: %v, want %v", kind, calls, want)
 		}
 	}
-	record("stop", "Network.Block", "Instances.Stop")
-	record("start", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Open")
-	record("reload", "Profiles.Import", "Network.Block", "Instances.Reload", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Open")
-	record("suspend", "Network.Block", "WiFi.Disable", "Instances.Stop")
-	record("resume", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Instances.Inspect", "Network.Open")
-	record("delete", "Network.Block", "WiFi.Delete", "Instances.Remove", "Network.Remove")
+	record("stop", "Gate.Close", "Instances.Stop")
+	record("start", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Ensure", "Gate.Open")
+	record("reload", "Profiles.Import", "Instances.Reload", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Ensure", "Gate.Open")
+	record("suspend", "Gate.Close", "WiFi.Disable", "Instances.Stop")
+	record("resume", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Instances.Inspect", "Network.Ensure", "Gate.Open")
+	record("delete", "Gate.Close", "WiFi.Delete", "Instances.Remove", "Network.Remove")
 }
 
 // The exit is checked before the network is opened, and a failure leaves it closed.
 func TestFailedOnboardingStaysClosedAndCanBeRetried(t *testing.T) {
-	for _, call := range []string{"Instances.Ensure", "Profiles.Import", "Network.Ensure", "WiFi.Ensure", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Network.Open"} {
+	for _, call := range []string{"Instances.Ensure", "Profiles.Import", "Network.Ensure", "WiFi.Ensure", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Gate.Open"} {
 		r := open(t, t.TempDir(), true)
 		r.fail(call, "broken on purpose")
 		id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
@@ -879,7 +895,7 @@ func TestNoSecretGetsOut(t *testing.T) {
 		if call == "Instances.Reload" {
 			return fmt.Errorf("Get %q: dial tcp: refused, path /feed/tok3n-Alpha-9f8e7d, password %s", link, pw)
 		}
-		if call == "Network.Block" {
+		if call == "Gate.Close" {
 			return nil
 		}
 		return nil
@@ -924,7 +940,7 @@ func TestFailedBlockStillCutsOff(t *testing.T) {
 		r.e.RetryEvery = 30 * time.Millisecond
 		id := r.create("Alex", false)
 		a := r.st.Get().Engineers[id].Alloc
-		r.fail("Network.Block", "nft does not answer")
+		r.fail("Gate.Close", "nft does not answer")
 		op := r.do(id, kind)
 		o := r.wait(op)
 		if o.State != store.Blocked && o.State != store.Failed || !strings.Contains(o.Steps[0].Message, "nft does not answer") ||
@@ -942,7 +958,7 @@ func TestFailedBlockStillCutsOff(t *testing.T) {
 		if !r.openNet(id) {
 			t.Fatalf("%s: the test needs a network that is still open", kind)
 		}
-		r.fail("Network.Block", "")
+		r.fail("Gate.Close", "")
 		for end := time.Now().Add(3 * time.Second); r.openNet(id); time.Sleep(time.Millisecond) {
 			if time.Now().After(end) {
 				t.Fatalf("%s: the block is not repeated", kind)
@@ -1079,7 +1095,7 @@ func TestFailedBlockIsRepeatedAfterARestart(t *testing.T) {
 		dir := t.TempDir()
 		r := open(t, dir, true)
 		id := r.create("Alex", false)
-		r.fail("Network.Block", "nft does not answer")
+		r.fail("Gate.Close", "nft does not answer")
 		r.wait(r.do(id, kind))
 		r.close()
 		r = open(t, dir, false)
@@ -1091,7 +1107,7 @@ func TestFailedBlockIsRepeatedAfterARestart(t *testing.T) {
 		if !r.openNet(id) {
 			t.Fatalf("%s: the test needs a network that is still open", kind)
 		}
-		r.fail("Network.Block", "")
+		r.fail("Gate.Close", "")
 		for end := time.Now().Add(3 * time.Second); r.openNet(id); time.Sleep(time.Millisecond) {
 			if time.Now().After(end) {
 				t.Errorf("%s: the block is not repeated", kind)
@@ -1140,7 +1156,7 @@ func TestReconcileBlocksFirst(t *testing.T) {
 	r.idle()
 	mu.Lock()
 	defer mu.Unlock()
-	block, begin := slices.Index(calls, "Network.Block"), slices.Index(calls, "Instances.Start")
+	block, begin := slices.Index(calls, "Gate.Close"), slices.Index(calls, "Instances.Start")
 	if block < 0 || begin < 0 || block > begin {
 		t.Errorf("the instance is rebuilt behind an open network: %v", calls)
 	}
@@ -1158,7 +1174,7 @@ func TestBrokenDiskLeavesNothingOpen(t *testing.T) {
 	broken := make(chan struct{})
 	var once sync.Once
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Network.Open" {
+		if call == "Gate.Open" {
 			once.Do(func() { repair = breakDisk(t, dir); close(broken) })
 		}
 		return nil
@@ -1381,7 +1397,7 @@ func TestRestartLeavesHealthyEngineersAlone(t *testing.T) {
 		r.idle()
 		for _, c := range r.calls() {
 			name, _, _ := strings.Cut(c, " ")
-			if !slices.Contains([]string{"Network.SetOfficeAccess", "Network.Inspect", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP"}, name) {
+			if !slices.Contains([]string{"Network.SetOfficeAccess", "Gate.IsOpen", "Network.Inspect", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP"}, name) {
 				t.Errorf("a restart called %s", c)
 			}
 		}
@@ -1443,7 +1459,7 @@ func TestRestartBlocksOnlyWhoDoesNotMatch(t *testing.T) {
 			if err := r.e.Start(); err != nil {
 				t.Fatal(err)
 			}
-			block := r.call("Network.Block", ids[1])
+			block := r.call("Gate.Close", ids[1])
 			if name != "exit check fails" && !slices.Contains(r.calls(), block) {
 				t.Errorf("not blocked when Start returns: %v", r.calls())
 			}
@@ -1460,7 +1476,7 @@ func TestRestartBlocksOnlyWhoDoesNotMatch(t *testing.T) {
 			}
 			for _, c := range r.calls() {
 				for _, other := range []string{ids[0], ids[2]} {
-					for _, call := range []string{"Network.Block", "Network.Open", "Instances.Start", "Instances.Stop", "Instances.Reload", "Rules.Apply"} {
+					for _, call := range []string{"Gate.Close", "Gate.Open", "Instances.Start", "Instances.Stop", "Instances.Reload", "Rules.Apply"} {
 						if c == r.call(call, other) {
 							t.Errorf("another engineer: %s", c)
 						}
@@ -1489,7 +1505,7 @@ func TestRebootBlocksEveryone(t *testing.T) {
 		calls := r.calls()
 		r.idle()
 		for _, id := range ids {
-			if !slices.Contains(calls, r.call("Network.Block", id)) {
+			if !slices.Contains(calls, r.call("Gate.Close", id)) {
 				t.Errorf("boot %q: %s is not blocked when Start returns: %v", boot, id, calls)
 			}
 		}
@@ -1546,12 +1562,12 @@ func TestKillInTheMiddleBlocksOnlyThatEngineer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir, ids := killedDuring(t, c.call, c.act)
 			r := open(t, dir, true)
-			if !slices.Contains(r.calls(), r.call("Network.Block", ids[1])) {
+			if !slices.Contains(r.calls(), r.call("Gate.Close", ids[1])) {
 				t.Errorf("not blocked when Start returns: %v", r.calls())
 			}
 			r.idle()
 			for _, c := range r.calls() {
-				if c == r.call("Network.Block", ids[0]) || c == r.call("Network.Block", ids[2]) {
+				if c == r.call("Gate.Close", ids[0]) || c == r.call("Gate.Close", ids[2]) {
 					t.Errorf("another engineer: %s", c)
 				}
 			}
@@ -1615,7 +1631,7 @@ func TestHangingBlockDoesNotStopTheRest(t *testing.T) {
 	id := r.create("Alex", false)
 	var works atomic.Bool
 	r.router.Before = func(ctx context.Context, call string, _ int) error {
-		if call == "Network.Block" && !works.Load() {
+		if call == "Gate.Close" && !works.Load() {
 			<-ctx.Done()
 			return ctx.Err()
 		}
@@ -1636,12 +1652,12 @@ func TestFailedCleanupIsRepeated(t *testing.T) {
 	r := open(t, t.TempDir(), true)
 	r.e.RetryEvery = 20 * time.Millisecond
 	id := r.create("Alex", false)
-	r.fail("Network.Block", "nft does not answer")
+	r.fail("Gate.Close", "nft does not answer")
 	r.want(r.do(id, "reload"), store.Failed)
 	if !r.openNet(id) {
 		t.Fatal("the test needs a network that is still open")
 	}
-	r.fail("Network.Block", "")
+	r.fail("Gate.Close", "")
 	eventually(t, "closed", func() bool { return !r.openNet(id) })
 	op, err := r.e.Retry(id, "admin")
 	if err != nil {
@@ -1729,7 +1745,7 @@ func TestFullDiskDoesNotBlockTheHealthy(t *testing.T) {
 	}
 	repair()
 	r.idle()
-	if c := r.call("Network.Block", id); slices.Contains(r.calls(), c) {
+	if c := r.call("Gate.Close", id); slices.Contains(r.calls(), c) {
 		t.Errorf("%s was called", c)
 	}
 	r.consistent()
@@ -1782,7 +1798,7 @@ func TestStaleReconcileLeavesAReloadAlone(t *testing.T) {
 	n := r.st.Get().Engineers[id].Alloc.Instance
 	var once sync.Once
 	r.router.Before = func(_ context.Context, call string, i int) error {
-		if call == "Network.Open" && i == n {
+		if call == "Gate.Open" && i == n {
 			once.Do(func() { close(opening); <-goOn })
 		}
 		return nil
@@ -1796,7 +1812,7 @@ func TestStaleReconcileLeavesAReloadAlone(t *testing.T) {
 	time.Sleep(60 * time.Millisecond) // the start comes to Alex and finds them busy
 	close(goOn)
 	r.want(reload, store.Done)
-	block := r.call("Network.Block", id)
+	block := r.call("Gate.Close", id)
 	count := func() (c int) {
 		for _, x := range r.calls() {
 			if x == block {
@@ -1822,11 +1838,11 @@ func TestSuspendWaitsForNobody(t *testing.T) {
 	hang := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 	for name, hold := range map[string]func(r *rig, id string, set func(before), reached func()){
 		"cleanup in the background": func(r *rig, id string, set func(before), reached func()) {
-			r.fail("Network.Block", "nft does not answer")
+			r.fail("Gate.Close", "nft does not answer")
 			r.want(r.do(id, "reload"), store.Failed)
-			r.fail("Network.Block", "")
+			r.fail("Gate.Close", "")
 			set(func(ctx context.Context, call string, _ int) error {
-				if call == "Network.Block" && !r.suspended(id) {
+				if call == "Gate.Close" && !r.suspended(id) {
 					reached()
 					return hang(ctx)
 				}
@@ -1839,7 +1855,7 @@ func TestSuspendWaitsForNobody(t *testing.T) {
 				if call == "Instances.Reload" {
 					return errors.New("no")
 				}
-				if call == "Network.Block" && !r.suspended(id) && n.Add(1) == 2 { // the first is the step
+				if call == "Gate.Close" && !r.suspended(id) && n.Add(1) == 1 {
 					reached()
 					return hang(ctx)
 				}
@@ -1945,9 +1961,9 @@ func TestSuspendOvertakesWhoeverWaits(t *testing.T) {
 	r := open(t, t.TempDir(), true)
 	r.e.RetryEvery, r.e.StepTimeout = 20*time.Millisecond, 1500*time.Millisecond
 	id := r.create("Alex", false)
-	r.fail("Network.Block", "nft does not answer")
+	r.fail("Gate.Close", "nft does not answer")
 	r.want(r.do(id, "reload"), store.Failed) // its cleanup is repeated
-	r.fail("Network.Block", "")
+	r.fail("Gate.Close", "")
 	stuck, goOn := make(chan struct{}), make(chan struct{})
 	var wifi atomic.Bool
 	r.router.Before = func(ctx context.Context, call string, _ int) error {
@@ -2048,16 +2064,21 @@ func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
 	r := open(t, dir, true)
 	r.e.RetryEvery = 20 * time.Millisecond
 	ids := []string{r.create("Alex", false), r.create("Blake", false), r.create("Casey", false)}
-	last := ids[2]
-	n := r.st.Get().Engineers[last].Alloc.Instance
 	full := make(chan func(), 1)
-	var once sync.Once
+	var mu sync.Mutex
+	got := map[int]bool{} // who was touched
 	r.router.Before = func(_ context.Context, call string, i int) error {
-		if call == "Rules.Apply" {
-			once.Do(func() { full <- breakDisk(t, dir) })
-			if i == n {
-				return errors.New("no")
-			}
+		if call != "Rules.Apply" {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got) == 0 {
+			full <- breakDisk(t, dir)
+		}
+		got[i] = true
+		if len(got) == 3 {
+			return errors.New("no")
 		}
 		return nil
 	}
@@ -2069,8 +2090,15 @@ func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 	repair()
 	r.want(op, store.Failed)
-	if !r.openNet(last) {
-		t.Error("someone who never got the new rules was blocked")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) > 2 {
+		t.Errorf("someone who never got the new rules was touched: %v", got)
+	}
+	for _, id := range ids {
+		if !r.openNet(id) {
+			t.Error("someone was blocked")
+		}
 	}
 }
 
@@ -2096,7 +2124,7 @@ func TestSupersededStopBlocksNothing(t *testing.T) {
 			case "Instances.Start":
 				close(starting)
 				<-goOn
-			case "Network.Block":
+			case "Gate.Close":
 				<-opened
 			}
 		}
@@ -2143,7 +2171,7 @@ func TestContinuedReloadThatCannotOpenIsReconciled(t *testing.T) {
 	}
 	var failed atomic.Bool
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Network.Open" && !failed.Swap(true) {
+		if call == "Gate.Open" && !failed.Swap(true) {
 			return errors.New("nft does not answer")
 		}
 		return nil
