@@ -19,6 +19,7 @@ import (
 	"github.com/txehq/OpenClash/office/internal/backend"
 	"github.com/txehq/OpenClash/office/internal/backend/fake"
 	"github.com/txehq/OpenClash/office/internal/live"
+	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
 
@@ -84,6 +85,52 @@ func TestTurnedOffDoesNothing(t *testing.T) {
 		if _, err := os.Stat(d); !os.IsNotExist(err) {
 			t.Errorf("%s was made", d)
 		}
+	}
+}
+
+// Before it is turned on the check says what the daemon would say, and leaves nothing behind.
+func TestPreflightWithoutTheDaemon(t *testing.T) {
+	dir := t.TempDir()
+	p := paths{filepath.Join(dir, "config"), filepath.Join(dir, "state"), filepath.Join(dir, "run")}
+	if err := os.WriteFile(p.config, []byte("config office 'office'\n\toption enabled '0'\n\toption cidr_base '192.0.2.0/24'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reader := &live.Static{Snap: live.Snapshot{VLANs: []live.VLAN{{ID: 403, Where: "interface eth0.403"}}}}
+	ask := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := check(context.Background(), &out, p, backend.Set{}, reader); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	got := ask()
+	for _, want := range []string{`"ok":false`, `"field":"cidr_base"`, "interface eth0.403", "not_ready"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %s in %s", want, got)
+		}
+	}
+	for _, d := range []string{p.state, p.run} {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Errorf("%s was made", d)
+		}
+	}
+	// with a state, also while a daemon holds the lock: a slot's own interface is no clash
+	st, err := store.Open(p.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	reader.Snap.VLANs[0].Dev = "oceng3"
+	err = st.Update(func(s *store.State) error {
+		s.Engineers["eng_x"] = &store.Engineer{ID: "eng_x", Alloc: numbering.Alloc{Slot: 3, VLAN: 403, Iface: "oceng3"}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ask(); strings.Contains(got, "eth0.403") {
+		t.Errorf("its own VLAN is a clash: %s", got)
 	}
 }
 

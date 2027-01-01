@@ -332,7 +332,7 @@ func recovered(t *testing.T, dir, name string, before, logged int) {
 	}
 	if strings.HasPrefix(name, "change_subscription") { // the link and the profile belong together
 		id := r.byName("Alex")
-		if p := r.profile(id); (r.link(id) == newLink) != (p.Working > 1) {
+		if p := r.profile(id); r.link(id) != p.Links[p.Working] {
 			t.Errorf("new link %v, %+v", r.link(id) == newLink, p)
 		}
 		r.noLinks()
@@ -2169,7 +2169,10 @@ func TestHungStopDoesNotHoldASuspend(t *testing.T) {
 						return land(ctx)
 					}
 					if fake.AccessOf(ctx) == backend.Blocked {
-						blocks.Add(1)
+						if blocks.Add(1) > 1 {
+							t.Error("two calls that block at the same time")
+						}
+						defer blocks.Add(-1)
 						return land(ctx)
 					}
 					if left.Add(1) > 1 {
@@ -2204,9 +2207,6 @@ func TestHungStopDoesNotHoldASuspend(t *testing.T) {
 					return blocked
 				})
 				r.want(op, store.Done)
-				if n := blocks.Load(); n != 1 {
-					t.Errorf("%d calls that block, want 1", n)
-				}
 				if kind == "delete" {
 					// the slot is free, and the late call must not touch whoever has it next
 					id = r.create("Blake", false)

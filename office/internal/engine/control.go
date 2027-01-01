@@ -17,8 +17,9 @@ import (
 // no rules. One goroutine changes its profile, starts it after a boot and brings it back when it
 // dies. While it is down everyone who follows keeps their last choices.
 type control struct {
-	wake chan struct{}
-	good bool // it was found on the working profile; only its goroutine uses this
+	wake  chan struct{}
+	loose bool // it runs unchecked, and could not be stopped
+	good  bool // it was found on the working profile; only its goroutine uses this
 }
 
 func (c *control) again() {
@@ -111,13 +112,25 @@ func (e *Engine) keepControl() time.Duration {
 		return -1
 	}
 	defer free()
+	if err := e.settleControl(); err != nil {
+		return e.RetryEvery
+	}
 	for _, op := range running(e.Store.Get(), "") {
 		if op.Kind == controlProfile {
 			e.changeControl(op)
 		}
 	}
 	s := e.Store.Get()
-	if s.Control == nil || s.Profile.Subscription == "" || e.ctx.Err() != nil {
+	if e.ctx.Err() != nil || s.Control == nil {
+		return -1
+	}
+	if s.Profile.Subscription == "" {
+		if e.control.loose {
+			e.stopControl(*s.Control)
+		}
+		if e.control.loose {
+			return e.RetryEvery
+		}
 		return -1
 	}
 	a, fault := *s.Control, ""
@@ -144,6 +157,35 @@ func (e *Engine) keepControl() time.Duration {
 		return e.RetryEvery
 	}
 	return e.CheckEvery
+}
+
+// settleControl is settleLink for the control instance.
+func (e *Engine) settleControl() error {
+	s := e.Store.Get()
+	link := s.Profile.Keeping
+	if link == "" || s.Control == nil {
+		return nil
+	}
+	err := do(e, e.ctx, e.Backends.Profiles.Keep, *s.Control)
+	if e.ctx.Err() != nil {
+		return errShutdown
+	}
+	if err != nil {
+		e.Logger.Warn("a profile could not be kept; the control instance's old link stays", "error", e.scrub(err.Error()))
+	}
+	return e.Store.Update(func(s *store.State) error {
+		if s.Profile.Keeping = ""; err == nil {
+			s.Profile.Subscription = link
+		}
+		return nil
+	})
+}
+
+func (e *Engine) stopControl(a numbering.Alloc) {
+	err := do(e, e.ctx, e.Backends.Instances.Stop, a)
+	if e.control.loose = err != nil; err != nil {
+		e.Logger.Warn("the control instance could not be stopped", "error", e.scrub(err.Error()))
+	}
 }
 
 // changeControl tries a new link. Each step can be repeated, so after a restart of the daemon it
@@ -217,7 +259,22 @@ func (e *Engine) changeControl(op *store.Op) {
 			return start(b.Start)
 		},
 		"check_profile": check,
-		"keep_profile":  keep,
+		"keep_profile": func() error {
+			if first { // it was kept before the start
+				return nil
+			}
+			write := func(link secret.Text) error {
+				return e.Store.Update(func(s *store.State) error { s.Profile.Keeping = link; return nil })
+			}
+			if err := write(op.Link); err != nil {
+				return err
+			}
+			err := keep()
+			if err != nil {
+				_ = e.persist(func() error { return write("") })
+			}
+			return err
+		},
 	}
 	text, at := "", 0
 	for i, st := range op.Steps {
@@ -253,11 +310,7 @@ func (e *Engine) changeControl(op *store.Op) {
 	case text == "":
 	case first:
 		text += "; the control instance is not set up"
-		if touched {
-			if err := do(e, e.ctx, b.Stop, a); err != nil {
-				e.Logger.Warn("the control instance could not be stopped", "error", e.scrub(err.Error()))
-			}
-		}
+		e.stopControl(a) // also what was started before a crash
 	case touched:
 		// in place, if possible, so that the choices stay. If not, keepControl starts it again.
 		if err := load(backend.Working); err == nil && e.patient(e.ctx, func() error { return e.controlAnswers(e.ctx, a) }) == nil {

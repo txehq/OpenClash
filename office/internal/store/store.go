@@ -44,6 +44,7 @@ type Engineer struct {
 	State         string          `json:"state"`
 	Alloc         numbering.Alloc `json:"alloc"`
 	Subscription  secret.Text     `json:"subscription"`
+	Keeping       secret.Text     `json:"keeping,omitempty"` // the link of a checked profile that is becoming the working one
 	WiFiPassword  secret.Text     `json:"wifi_password"`
 	WiFiPending   bool            `json:"wifi_pending,omitempty"` // the controller does not have this password yet
 	WiFiShown     bool            `json:"wifi_shown,omitempty"`   // an administrator has seen it
@@ -103,6 +104,7 @@ type Op struct {
 // has passed its checks.
 type ControlProfile struct {
 	Subscription secret.Text `json:"subscription,omitempty"`
+	Keeping      secret.Text `json:"keeping,omitempty"` // as for an engineer
 	ExitIP       string      `json:"exit_ip,omitempty"`
 	Fault        string      `json:"fault,omitempty"`
 }
@@ -156,9 +158,9 @@ func (s *State) Allocs() []numbering.Alloc {
 
 // Secrets is every stored secret, for secret.Scrub.
 func (s *State) Secrets() []secret.Text {
-	out := []secret.Text{s.Profile.Subscription}
+	out := []secret.Text{s.Profile.Subscription, s.Profile.Keeping}
 	for _, e := range s.Engineers {
-		out = append(out, e.Subscription, e.WiFiPassword)
+		out = append(out, e.Subscription, e.Keeping, e.WiFiPassword)
 	}
 	for _, o := range s.Ops {
 		out = append(out, o.Link)
@@ -217,6 +219,10 @@ func Open(dir string) (*Store, error) {
 	}
 	return s, nil
 }
+
+// Read returns what is stored without touching anything: no lock, no directory. Files are replaced in
+// one step, so this is also right while a daemon runs.
+func Read(dir string) (*State, error) { return (&Store{dir: dir}).read() }
 
 func (s *Store) Close() error { return s.lock.Close() }
 func (s *Store) Dir() string  { return s.dir }

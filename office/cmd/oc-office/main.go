@@ -15,7 +15,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -39,6 +41,8 @@ const usage = `usage: oc-office [-run dir] [-wait] <command>
   company-rules [set]              "set" reads {"rev","rules"} from standard input
   office-access [set]              the same
   preflight                        what keeps the office network from being used
+  preflight --offline              the same without the daemon, such as before it is turned on
+  ops                              what runs, and the last of each kind that concerns everyone
   op <id>
   log                              the last 90 days
 
@@ -51,6 +55,9 @@ func main() {
 	run := flag.String("run", "/var/run/oc-office", "directory of the sockets")
 	wait := flag.Bool("wait", false, "wait for the operation")
 	flag.Parse()
+	if slices.Equal(flag.Args(), []string{"preflight", "--offline"}) {
+		os.Exit(offline())
+	}
 	method, path, body, err := request(flag.Args(), os.Stdin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "oc-office:", err)
@@ -58,6 +65,17 @@ func main() {
 		os.Exit(2)
 	}
 	os.Exit(call(*run, method, path, body, *wait))
+}
+
+// offline lets the daemon's program do the check: it knows which parts it has.
+func offline() int {
+	self, err := os.Executable()
+	if err == nil {
+		daemon := filepath.Join(filepath.Dir(self), "oc-officed")
+		err = syscall.Exec(daemon, []string{daemon, "-preflight"}, os.Environ())
+	}
+	fmt.Fprintln(os.Stderr, "oc-office:", err)
+	return 1
 }
 
 // request turns the arguments into an API call.
@@ -76,7 +94,7 @@ func request(args []string, stdin io.Reader) (method, path string, body any, err
 	}
 	plain := map[string]string{"engineers": "GET /v1/engineers", "reload-all": "POST /v1/reload-all",
 		"control-state": "GET /v1/control", "control": "GET /v1/control/selections", "company-rules": "GET /v1/company-rules",
-		"office-access": "GET /v1/office-access", "preflight": "GET /v1/preflight", "log": "GET /v1/log"}
+		"office-access": "GET /v1/office-access", "preflight": "GET /v1/preflight", "ops": "GET /v1/ops", "log": "GET /v1/log"}
 	if p, ok := plain[cmd]; ok && len(args) == 0 {
 		method, path, _ = strings.Cut(p, " ")
 		return method, path, nil, nil

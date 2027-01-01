@@ -10,12 +10,14 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base32"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -192,6 +194,24 @@ func isShared(kind string) bool { return slices.Contains(sharedKinds, kind) }
 // appliesRules says that a kind puts rules into a core: whatever ends with an open network does.
 func appliesRules(kind string) bool {
 	return kind == reloadAll || kind == companyRules || kinds[kind].serves
+}
+
+// Recent lists the operations that run, and of each kind that concerns everyone the one that ended
+// last, newest first.
+func (e *Engine) Recent() []*store.Op {
+	last := map[string]*store.Op{}
+	var out []*store.Op
+	for _, o := range e.Store.Get().Ops {
+		switch l := last[o.Kind]; {
+		case o.State == store.Running:
+			out = append(out, o)
+		case isShared(o.Kind) && (l == nil || o.Ended.After(l.Ended)):
+			last[o.Kind] = o
+		}
+	}
+	out = slices.AppendSeq(out, maps.Values(last))
+	slices.SortFunc(out, func(a, b *store.Op) int { return cmp.Or(b.Created.Compare(a.Created), strings.Compare(a.ID, b.ID)) })
+	return out
 }
 
 func ofControl(kind string) bool { return kind == controlSelect || kind == controlProfile }
@@ -567,16 +587,28 @@ func (e *Engine) record(entry officelog.Entry) {
 
 // Preflight lists everything that keeps the feature from being used as configured.
 func (e *Engine) Preflight(ctx context.Context) []config.Problem {
-	out := slices.Clone(e.Problems)
-	for _, m := range e.Backends.Missing() {
+	return preflight(ctx, e.Options, e.Store.Get(), e.snapshot)
+}
+
+// PreflightOffline is Preflight without a daemon. It only reads; of o it uses Config, Problems,
+// Backends and Live.
+func PreflightOffline(ctx context.Context, o Options, s *store.State) []config.Problem {
+	ctx, cancel := context.WithTimeout(ctx, readLimit)
+	defer cancel()
+	return preflight(ctx, o, s, o.Live.Snapshot)
+}
+
+func preflight(ctx context.Context, o Options, s *store.State, snapshot func(context.Context) (live.Snapshot, error)) []config.Problem {
+	out := slices.Clone(o.Problems)
+	for _, m := range o.Backends.Missing() {
 		out = append(out, config.Problem{Code: "not_ready", Message: "this version has no " + m + " yet"})
 	}
-	if e.Config.Issuer == "" || e.Config.ClientID == "" {
+	if o.Config.Issuer == "" || o.Config.ClientID == "" {
 		out = append(out, config.Problem{Code: "config", Field: "issuer", Message: "issuer and client_id are not set: nobody can sign in to the portal"})
 	}
-	snap, err := e.snapshot(ctx)
+	snap, err := snapshot(ctx)
 	if err != nil {
-		return append(out, config.Problem{Code: "live_read_failed", Message: "the router's state cannot be read: " + e.scrub(err.Error())})
+		return append(out, config.Problem{Code: "live_read_failed", Message: "the router's state cannot be read: " + secret.Scrub(err.Error(), s.Secrets()...)})
 	}
-	return append(out, numbering.Check(e.Config, snap, e.Store.Get().Allocs())...)
+	return append(out, numbering.Check(o.Config, snap, s.Allocs())...)
 }

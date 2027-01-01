@@ -91,6 +91,7 @@ check "the package installs" [ "$rc" = 0 ]
 sleep 3
 snapshot /work/installed
 check "installing changes nothing but its own files and user" only_ours /work/before /work/installed
+check "the check works while it is turned off" has '"problems":[' "oc-office preflight --offline"
 check "nothing of it runs" refused "pidof oc-officed || pidof oc-portal || ls /var/run/oc-office || ls /etc/oc-office"
 check "the flows through instance 1 never broke" flows
 
@@ -99,6 +100,7 @@ vm "uci set oc-office.office.enabled=1; uci commit oc-office; /etc/init.d/oc-off
 check "the daemon starts" until_ok 15 "pidof oc-officed && oc-office engineers"
 check "the portal does not: it has a switch of its own" refused "pidof oc-portal"
 check "it says that its parts are not built yet" has not_ready "oc-office preflight"
+check "the check without the daemon says the same" vm "[ \"\$(oc-office preflight | tr -d ' \n')\" = \"\$(oc-office preflight --offline | tr -d ' \n')\" ]"
 check "it refuses to set anyone up" has '"not_ready"' "echo https://sub.example.net/x | oc-office add Alex alex@example.com"
 check "admin.sock is root's, 0600" has "srw------- root root" "ls -l /var/run/oc-office/admin.sock | awk '{print \$1, \$3, \$4}'"
 check "portal.sock is ocportal's group, 0660" has "srw-rw---- root ocportal" "ls -l /var/run/oc-office/portal.sock | awk '{print \$1, \$3, \$4}'"

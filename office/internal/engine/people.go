@@ -180,12 +180,12 @@ func (e *Engine) ShowWiFiPassword(engineer, by string) (secret.Text, error) {
 		}
 		now.WiFiShown = true
 		p = *now
-		return nil
+		// before the state is written, so that no password is ever seen without an entry
+		return e.Log.Append(officelog.Entry{Who: p.Name, WhoID: p.ID, By: by, Action: "show_wifi_password", Result: store.Done})
 	})
 	if err != nil {
 		return "", err
 	}
-	e.record(officelog.Entry{Who: p.Name, WhoID: p.ID, By: by, Action: "show_wifi_password", Result: store.Done})
 	return p.WiFiPassword, nil
 }
 
@@ -220,6 +220,18 @@ func (e *Engine) Health(ctx context.Context, eng *store.Engineer) string {
 		return store.Unhealthy
 	}
 	return store.Online
+}
+
+// Devices is how many devices are connected to an engineer's network, or nil when that is not known.
+func (e *Engine) Devices(ctx context.Context, p *store.Engineer) *int {
+	if e.Backends.Network == nil || p.State != store.Online && p.State != store.Stopped {
+		return nil
+	}
+	n, err := look(e, ctx, 2*time.Second, "Devices", p.Alloc.Instance, e.Backends.Network.Devices, p.Alloc)
+	if err != nil {
+		return nil
+	}
+	return &n
 }
 
 // SameExit names everyone else online with this engineer's exit address, which should be their own.

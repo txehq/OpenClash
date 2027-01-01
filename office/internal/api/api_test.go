@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -34,6 +35,8 @@ func (tokens) Verify(_ context.Context, token, nonce string) (idtoken.Claims, er
 	switch {
 	case token == "down":
 		return idtoken.Claims{}, idtoken.ErrUnavailable
+	case token == "often":
+		return idtoken.Claims{}, idtoken.ErrTooMany
 	case nonce != "n" || token == "" || token == "forged":
 		return idtoken.Claims{}, fmt.Errorf("%w: %s", idtoken.ErrInvalid, token)
 	}
@@ -249,6 +252,21 @@ func TestAdminRoutes(t *testing.T) {
 		t.Error(got.raw)
 	}
 	r.want(a("GET", "/v1/ops/op_nothing", ""), 404, "not_found")
+	got = r.want(a("GET", "/v1/ops", ""), 200, "")
+	seen := map[string]int{}
+	for _, o := range got.body["ops"].([]any) {
+		seen[fmt.Sprint(o.(map[string]any)["kind"], " ", o.(map[string]any)["state"])]++
+	}
+	if want := map[string]int{"reload_all done": 1, "company_rules done": 1, "office_access done": 1, "control_select done": 1, "control_profile done": 1}; !maps.Equal(seen, want) {
+		t.Errorf("%v", seen)
+	}
+	if got = r.want(a("GET", p, ""), 200, ""); got.body["devices"] != 0.0 {
+		t.Error(got.raw)
+	}
+	r.router.Edit(func(w *fake.World) { w.Fail["Network.Devices"] = "not known" })
+	if got = r.want(a("GET", p, ""), 200, ""); got.body["devices"] != nil || got.body["state"] != "online" {
+		t.Error(got.raw)
+	}
 	r.want(a("GET", p+"/delete-preview", ""), 200, "")
 	r.want(a("DELETE", p, `{"confirm_name":"alexa"}`), 400, "confirm_mismatch")
 	r.done(r.send(r.admin, "DELETE", p, `{"confirm_name":"alex"}`, api.ActorHeader, "Office Admin"))
@@ -338,6 +356,7 @@ func TestPortalRoutes(t *testing.T) {
 	r.want(p("POST", "/v1/session", `{"id_token":"forged","nonce":"n"}`), 401, "invalid_token")
 	r.want(p("POST", "/v1/session", `{"id_token":"alex","nonce":"other"}`), 401, "invalid_token")
 	r.want(p("POST", "/v1/session", `{"id_token":"down","nonce":"n"}`), 503, "sign_in_unavailable")
+	r.want(p("POST", "/v1/session", `{"id_token":"often","nonce":"n"}`), 429, "too_many_sign_ins")
 	r.want(p("POST", "/v1/session", `{"id_token":"stranger","nonce":"n"}`), 403, "no_profile")
 	r.want(p("GET", "/v1/me", ""), 401, "session_expired")
 	s := r.session("alex")

@@ -36,7 +36,9 @@ type Claims struct {
 var (
 	// ErrInvalid is a token that must not be accepted.
 	ErrInvalid = errors.New("the ID token is not valid")
-	// ErrUnavailable means that nobody, or not this person, can sign in now: the issuer's keys
+	// ErrTooMany means that this account has signed in too often within about an hour.
+	ErrTooMany = errors.New("too many sign-ins")
+	// ErrUnavailable means that nobody can sign in now: the issuer's keys
 	// cannot be read, no issuer is set, or there is no room in the list of used tokens.
 	ErrUnavailable = errors.New("the sign-in service cannot be reached")
 )
@@ -240,7 +242,7 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 	}
 	// refused before anything is written
 	if theirs >= perPerson {
-		return Claims{}, fmt.Errorf("%w: this account has signed in %d times within about an hour", ErrUnavailable, theirs)
+		return Claims{}, fmt.Errorf("%w: this account has signed in %d times within about an hour", ErrTooMany, theirs)
 	}
 	if len(v.used) >= inAll {
 		return Claims{}, fmt.Errorf("%w: the list of used tokens is full", ErrUnavailable)

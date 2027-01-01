@@ -3,6 +3,9 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -358,12 +361,152 @@ func TestCoreIsWatchedDuringALongFollow(t *testing.T) {
 	eventually(t, "open again", func() bool { return r.openNet(id) && r.st.Get().Engineers[id].Fault == "" })
 }
 
+// Reload All has fetched the old link when a new one is asked for. The profile it keeps came from the
+// old one.
+func TestReloadAllDoesNotTakeTheNewLink(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	var armed atomic.Bool
+	in, hold := make(chan struct{}), make(chan struct{})
+	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+		err := land(ctx)
+		if call == "Profiles.Prepare" && armed.Swap(false) {
+			close(in)
+			<-hold
+		}
+		return err
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	armed.Store(true)
+	all, err := r.e.ReloadAll("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-in
+	op := r.changeLink(id, newLink)
+	r.router.Edit(func(w *fake.World) { w.Instances[r.st.Get().Engineers[id].Alloc.Instance].Bad = 3 })
+	close(hold)
+	r.want(all, store.Done)
+	r.want(op, store.Failed)
+	if p := r.profile(id); r.link(id) != link || p.Links[p.Working] != link {
+		t.Errorf("link kept %v, %+v", r.link(id) == link, p)
+	}
+}
+
+// The daemon dies between keeping the new profile and writing its link, and after the restart the
+// link cannot be fetched.
+func TestLinkAndProfileStayTogetherAfterACrash(t *testing.T) {
+	for _, control := range []bool{false, true} {
+		t.Run(fmt.Sprint("control ", control), func(t *testing.T) {
+			dir := t.TempDir()
+			var armed atomic.Bool
+			kept := make(chan string, 1)
+			before := func(r *rig) {
+				r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+					err := land(ctx)
+					if call == "Profiles.Keep" && armed.Swap(false) {
+						b, _ := os.ReadFile(filepath.Join(r.st.Dir(), "state.json"))
+						kept <- string(b)
+					}
+					return err
+				}
+			}
+			r := bare(t, dir, before)
+			id := r.create("Alex", false)
+			r.setControl(link, store.Done)
+			armed.Store(true)
+			if control {
+				r.setControl(newLink, store.Done)
+			} else {
+				r.want(r.changeLink(id, newLink), store.Done)
+			}
+			r.close()
+			if err := os.WriteFile(filepath.Join(dir, "state", "state.json"), []byte(<-kept), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r = open(t, dir, false)
+			r.fail("Profiles.Prepare", "the provider is down")
+			if err := r.e.Start(); err != nil {
+				t.Fatal(err)
+			}
+			r.idle()
+			p, stored := r.profile(id), r.link(id)
+			if control {
+				p, stored = r.control(), r.st.Get().Profile.Subscription.Reveal()
+			}
+			if p.Links[p.Working] != newLink || stored != newLink {
+				t.Errorf("new link stored %v, %+v", stored == newLink, p)
+			}
+			r.noLinks()
+		})
+	}
+}
+
+// The controller hangs and ignores its limit while a new password is repeated. The core is watched
+// all the same.
+func TestCoreIsWatchedWhileAPasswordIsRepeated(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	r.e.CheckEvery, r.e.RetryEvery = 20*time.Millisecond, 20*time.Millisecond
+	var n atomic.Int32
+	in, hold := make(chan struct{}), make(chan struct{})
+	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+		if call == "WiFi.Ensure" {
+			switch n.Add(1) {
+			case 2:
+				return errors.New("no")
+			case 3:
+				close(in)
+				<-hold
+			}
+		}
+		return land(ctx)
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	op, err := r.e.ReplaceWiFiPassword(id, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Failed)
+	<-in
+	r.instance(id, func(i *fake.Instance) { i.Running = false })
+	eventually(t, "closed", func() bool { return !r.openNet(id) })
+	close(hold)
+	eventually(t, "open again", func() bool { return r.openNet(id) && !r.st.Get().Engineers[id].WiFiPending })
+}
+
+// A password is not shown when that cannot be logged.
+func TestShownPasswordIsAlwaysLogged(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	log := filepath.Join(r.st.Dir(), "log.jsonl")
+	if err := errors.Join(os.Remove(log), os.Mkdir(log, 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := r.e.ShowWiFiPassword(id, "admin"); err == nil || p != "" {
+		t.Error("it was shown")
+	}
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.e.ShowWiFiPassword(id, "admin"); err != nil {
+		t.Errorf("it is lost: %v", err)
+	}
+}
+
 // ---- the control instance ----
 
-func bare(t *testing.T, dir string) *rig {
+func bare(t *testing.T, dir string, before ...func(*rig)) *rig {
 	r := open(t, dir, false)
 	r.router.Edit(func(w *fake.World) { delete(w.Instances, numbering.ControlInstance) })
 	r.e.CheckEvery, r.e.RetryEvery = 20*time.Millisecond, 20*time.Millisecond
+	for _, fn := range before {
+		fn(r)
+	}
 	if err := r.e.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -440,6 +583,35 @@ func TestControlProfile(t *testing.T) {
 	r.noLinks()
 }
 
+// The daemon dies after the first start of the core, and then the link cannot be fetched: a core that
+// nobody has checked must not stay.
+func TestUncheckedControlInstanceIsStopped(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.router.Edit(func(w *fake.World) { w.Instances[numbering.ControlInstance].Running = false })
+	r.fail("Profiles.ExitIP", "no answer")
+	op := r.setControl(link, store.Failed)
+	err := r.st.Update(func(s *store.State) error { // as it was before the check
+		o := s.Ops[op.ID]
+		o.State, o.Link, o.Ended = store.Running, link, time.Time{}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.close()
+	r = open(t, dir, false)
+	r.router.Edit(func(w *fake.World) { w.Instances[numbering.ControlInstance].Running = true })
+	r.fail("Profiles.Prepare", "the provider is down")
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.want(op.ID, store.Failed)
+	if r.control().Running {
+		t.Error("it runs on a profile that nobody has checked")
+	}
+}
+
 // No instance starts by itself at boot, and nobody has a worker for this one.
 func TestControlInstanceIsStartedAfterABoot(t *testing.T) {
 	dir := t.TempDir()
@@ -468,17 +640,18 @@ func TestControlInstanceIsStartedAfterABoot(t *testing.T) {
 
 // Only one change of the control instance at a time.
 func TestControlChangesExcludeEachOther(t *testing.T) {
-	r := bare(t, t.TempDir())
-	r.setControl(link, store.Done)
 	hold, in := make(chan struct{}), make(chan struct{})
-	var once atomic.Bool
-	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
-		if call == "Profiles.Prepare" && !once.Swap(true) {
-			close(in)
-			<-hold
+	var n atomic.Int32
+	r := bare(t, t.TempDir(), func(r *rig) {
+		r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+			if call == "Profiles.Prepare" && n.Add(1) == 2 {
+				close(in)
+				<-hold
+			}
+			return land(ctx)
 		}
-		return land(ctx)
-	}
+	})
+	r.setControl(link, store.Done)
 	op, err := r.e.SetControlProfile(context.Background(), "admin", newLink)
 	if err != nil {
 		t.Fatal(err)

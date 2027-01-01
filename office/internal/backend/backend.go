@@ -164,6 +164,9 @@ type Network interface {
 	// Inspect reports whether interface, addresses and filter are complete and exactly as Ensure
 	// leaves them for this allocation. It changes nothing.
 	Inspect(ctx context.Context, a numbering.Alloc) (complete bool, err error)
+	// Devices counts the devices that are connected now. It changes nothing and answers within two
+	// seconds. An error means that the number is not known; never return 0 for that.
+	Devices(ctx context.Context, a numbering.Alloc) (int, error)
 	// Remove also removes what all networks share, such as the table, with the last of them.
 	Remove(ctx context.Context, a numbering.Alloc) error
 	// SetOfficeAccess replaces the allow-list for every engineer network, in one step.
@@ -205,7 +208,8 @@ type Profiles interface {
 	Prepare(ctx context.Context, a numbering.Alloc, link secret.Text) error
 	// Keep makes New the working profile, in one step that a crash cannot cut in half. The daemon
 	// calls it once the checks have passed, and for the first profile of an instance before the
-	// first start. When it has been done already, it succeeds.
+	// first start. When it has been done already, it succeeds. After an error the old one is still
+	// the working profile.
 	Keep(ctx context.Context, a numbering.Alloc) error
 	// ExitIP returns the address the internet sees for the running instance. It asks by name
 	// through the core, so it fails when the core's DNS or its exit does not work.

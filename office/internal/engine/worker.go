@@ -51,6 +51,7 @@ type worker struct {
 	wifi  time.Time    // when to try again to give the controller a new password
 	found string       // the operation the last process left running
 	mine  string       // the operation and attempt this process has begun
+	link  secret.Text  // the new subscription link of the operation that runs
 	owed  func() error // a write that the disk did not take
 }
 
@@ -159,6 +160,9 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 		w.leave()
 		return 0, true
 	}
+	if p.Keeping != "" && p.State != store.Deleting && w.settleLink(ctx, p) == nil {
+		return 0, false
+	}
 	var op *store.Op
 	if list := running(s, w.id); len(list) > 0 {
 		op = list[0]
@@ -228,7 +232,7 @@ func (w *worker) lateWiFi(ctx context.Context, p *store.Engineer) {
 	w.wifi = time.Now().Add(w.e.RetryEvery)
 	short, cancel := context.WithTimeout(ctx, readLimit)
 	defer cancel()
-	if err := w.ensureWiFi(short, p); err != nil && context.Cause(ctx) == nil {
+	if _, err := w.attended(short, "replace_wifi"); err != nil && context.Cause(ctx) == nil {
 		w.e.Logger.Warn("the Wi-Fi controller does not have the new password yet", "engineer", w.id, "error", w.e.scrub(err.Error()))
 	}
 }
@@ -528,7 +532,7 @@ func (w *worker) back(ctx context.Context, name, text string, why error) (string
 		return "", errors.Join(context.Cause(ctx), errNewer)
 	}
 	w.e.Logger.Warn("reload failed", "engineer", w.id, "step", name, "reason", text)
-	if _, link := w.newLink(); link == "" { // or the profile in use is no older than before
+	if w.link == "" { // or the profile in use is no older than before
 		if err := w.change(func(p *store.Engineer) { p.Warning = "profile_refresh_failed" }); err != nil {
 			w.e.Logger.Warn("the warning could not be written", "engineer", w.id, "error", w.e.scrub(err.Error()))
 		}
@@ -710,6 +714,8 @@ func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
 		}
 		w.mine = attempt
 	}
+	w.link = op.Link
+	defer func() { w.link = "" }()
 	if !k.light && !k.gentle {
 		w.calm, w.tried = -1, -1
 	}
@@ -852,9 +858,12 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		return "", do(e, ctx, b.Profiles.Keep, a)
 	case "prepare_profile":
-		_, link := w.newLink()
+		if err := w.settleLink(ctx, p); err != nil { // Keep must not find another profile than it was for
+			return "", err
+		}
+		link := w.link
 		if link == "" {
-			link = p.Subscription
+			link = eng(e, w.id).Subscription
 		}
 		return "", e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, fetch, link) })
 	case "load_profile":
@@ -864,29 +873,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	case "check_profile":
 		return "", w.checkProfile(ctx, p)
 	case "keep_profile":
-		if err := do(e, ctx, b.Profiles.Keep, a); err != nil {
-			return "", err
-		}
-		// the link belongs to the profile, so from here on it is the new one
-		op, link := w.newLink()
-		write := func() error {
-			return e.Store.Update(func(s *store.State) error {
-				if p := s.Engineers[w.id]; p != nil {
-					p.Warning = ""
-					if link != "" {
-						p.Subscription = link
-					}
-				}
-				if o := s.Ops[op]; o != nil {
-					o.Link = ""
-				}
-				return nil
-			})
-		}
-		if err := write(); err != nil {
-			w.owe(write, err)
-		}
-		return "", nil
+		return "", w.keep(ctx, p)
 	case "create_network":
 		return "", w.network(ctx, p)
 	case "create_wifi":
@@ -937,7 +924,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		// the name stays until the slot is free, for the log and the page
 		return "", w.change(func(p *store.Engineer) {
-			p.Email, p.Issuer, p.Subject, p.Subscription, p.WiFiPassword, p.ExitIP = "", "", "", "", "", ""
+			p.Email, p.Issuer, p.Subject, p.Subscription, p.Keeping, p.WiFiPassword, p.ExitIP = "", "", "", "", "", "", ""
 		})
 	case "release_slot":
 		return fmt.Sprintf("slot %d is free", a.Slot), nil
@@ -981,14 +968,53 @@ func (w *worker) load(ctx context.Context, p *store.Engineer) (string, error) {
 	return "the core was started again, so the network was interrupted", err
 }
 
-// newLink is the link that a running change of the subscription brings, with its operation.
-func (w *worker) newLink() (op string, link secret.Text) {
-	for _, o := range running(w.e.Store.Get(), w.id) {
-		if o.Link != "" {
-			return o.ID, o.Link
+// keep makes the profile that was checked the working one. A new link goes with it: that it is about
+// to be kept is written first, so that after a crash in between settleLink brings them together.
+func (w *worker) keep(ctx context.Context, p *store.Engineer) error {
+	link := w.link
+	if link != "" {
+		if err := w.change(func(p *store.Engineer) { p.Keeping = link }); err != nil {
+			return err
 		}
 	}
-	return "", ""
+	if err := do(w.e, ctx, w.e.Backends.Profiles.Keep, p.Alloc); err != nil {
+		if link != "" {
+			write := func() error { return w.change(func(p *store.Engineer) { p.Keeping = "" }) }
+			if no := write(); no != nil {
+				w.owe(write, no)
+			}
+		}
+		return err
+	}
+	if err := w.change(func(p *store.Engineer) { kept(p, link) }); err != nil {
+		w.e.Logger.Warn("that the profile was kept could not be written", "engineer", w.id, "error", w.e.scrub(err.Error()))
+	}
+	return nil
+}
+
+func kept(p *store.Engineer, link secret.Text) {
+	p.Warning, p.Keeping = "", ""
+	if link != "" {
+		p.Subscription = link
+	}
+}
+
+// settleLink finishes a keep whose end was not written. The new profile has passed its checks, and
+// nothing was prepared since, so it is kept again and its link with it.
+func (w *worker) settleLink(ctx context.Context, p *store.Engineer) error {
+	link := p.Keeping
+	if link == "" {
+		return nil
+	}
+	err := do(w.e, ctx, w.e.Backends.Profiles.Keep, p.Alloc)
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if err != nil {
+		w.e.Logger.Warn("a profile could not be kept; the old link stays", "engineer", w.id, "error", w.e.scrub(err.Error()))
+		return w.change(func(p *store.Engineer) { p.Keeping = "" })
+	}
+	return w.change(func(p *store.Engineer) { kept(p, link) })
 }
 
 // ensureWiFi gives the controller the stored password. Only then can it be shown.

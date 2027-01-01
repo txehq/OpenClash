@@ -27,6 +27,7 @@ import (
 	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/officelog"
+	"github.com/txehq/OpenClash/office/internal/secret"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
 
@@ -319,6 +320,9 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 	case "fails":
 		return no
 	case "fails after all":
+		if call == "Profiles.Keep" { // an error means that nothing has changed
+			return no
+		}
 		_ = hit(ctx)
 		return no
 	case "hangs":
@@ -655,7 +659,7 @@ func (s *storm) request() {
 		case "retry":
 			op, err = d.e.Retry(id, "admin")
 		case "link":
-			op, err = d.e.ChangeSubscription(id, "admin", newLink)
+			op, err = d.e.ChangeSubscription(id, "admin", secret.Text(fmt.Sprintf("%s&n=%d", newLink, len(state.Ops))))
 		case "wifi":
 			if _, err = d.e.ShowWiFiPassword(id, "admin"); err != nil {
 				op, err = d.e.ReplaceWiFiPassword(id, "admin")
@@ -965,6 +969,9 @@ func (s *storm) settled() (left []string) {
 			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) || eng.Fault != "" && up {
 				no("%s is %s, fault %q, but open=%v running=%v wifi=%v", eng.Name, eng.State, eng.Fault, net.Open, inst.Running, wifi.Enabled)
 			}
+			if from := inst.Links[inst.Working]; from != eng.Subscription.Reveal() || eng.Keeping != "" {
+				no("%s has the profile of %q and the link %q", eng.Name, from, eng.Subscription.Reveal())
+			}
 			if up && (inst.Loaded != inst.Working || inst.Torn) {
 				no("%s runs profile %d, and %d is the working one", eng.Name, inst.Loaded, inst.Working)
 			}
@@ -978,6 +985,9 @@ func (s *storm) settled() (left []string) {
 		}
 		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription != "" && (!c.Running || c.Loaded != c.Working || c.Torn || state.Profile.Fault != "") {
 			no("the control instance: fault %q, %+v", state.Profile.Fault, *c)
+		}
+		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription != "" && c.Links[c.Working] != state.Profile.Subscription.Reveal() {
+			no("the control instance has the profile of %q", c.Links[c.Working])
 		}
 		if !d.e.AccessInForce() {
 			no("the stored allow-list is not in force")

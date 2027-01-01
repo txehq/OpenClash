@@ -91,8 +91,8 @@ The portal's own section is [below](#portal).
   starts with `oc-office`, policy rules for its interfaces, and the portal's sockets, which are
   known by their user.
 - The portal finds the engineer networks by `cidr_base` and `max_engineers`. When one was changed so
-  that an engineer's network is no longer where the portal looks, the check says so. After a change
-  of `cidr_base` nobody can be added until it is set back or these engineers are gone.
+  that an engineer's network is no longer where the portal looks, the check says so for each of them.
+  Nobody is moved and others can still be added.
 - An engineer has a permanent random id. Slot, instance, VLAN and network are replaceable and are
   stored with the person, so a changed setting moves nobody. Rules and sessions belong to the id.
 
@@ -260,6 +260,7 @@ with `{"op":"<id>"}`.
 | `POST /v1/reload-all` | |
 | `GET`, `PUT /v1/office-access` | `{rev,rules:[{address,protocol,port}]}`; `GET` adds `in_force` |
 | `GET /v1/preflight` | `{ok,problems:[{code,field?,slot?,message}]}` |
+| `GET /v1/ops` | `{ops:[...]}`: what runs, and of each kind that concerns everyone the last that ended |
 | `GET /v1/ops/{id}` | `{state,steps:[{name,state,message?}]}`, kept for a day |
 | `GET /v1/log` | `{entries:[{time,who,who_id,by,action,result}]}` |
 
@@ -268,7 +269,10 @@ link is never returned. The Wi-Fi password is returned by `show` only; an engine
 `wifi_password` says `pending` (the controller does not have it yet), `ready` or `shown`. Each
 `show` is in the 90-day log, without the password.
 
-`retry` after a failed change of the link tries the new link again. Any other operation forgets it.
+`devices` of an engineer is the number of connected devices. It is absent when that is not known.
+
+`retry` after a failed change of the link tries the new link again. Only a change of follow or of the
+Wi-Fi password in between leaves that possible.
 
 Engineer states: `setup_incomplete`, `online`, `stopped`, `suspended`, `deleting`, `unhealthy`.
 Operation states: `running`, `done`, `failed`, `blocked` (failed, and the person stays cut off
@@ -277,7 +281,7 @@ until a retry succeeds).
 Codes: `bad_request`, `not_found`, `wrong_state`, `busy`, `stale_rev`, `invalid_rule`,
 `target_not_allowed`, `email_in_use`, `confirm_mismatch`, `password_pending`, `already_shown`, `unfinished`, `nothing_to_retry`, `instance_down`,
 `no_free_slot`, `clash`, `capacity`, `config`, `live_read_failed`, `not_ready`, `restarting`,
-`forbidden`, `internal`.
+`too_many_sign_ins`, `forbidden`, `internal`.
 
 ### portal.sock
 
@@ -318,7 +322,8 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
 
 ## Turning it on and removing it
 
-`oc-office preflight` lists what stands in the way. It needs the daemon, which runs when
+`oc-office preflight --offline` lists what stands in the way before anything is turned on. It needs no
+daemon and changes nothing. `oc-office preflight` asks the daemon the same, which runs when
 `oc-office.office.enabled` is 1 and changes nothing by itself. Removing the package first takes
 down every engineer's network, instance and Wi-Fi password, then erases the state. If that fails
 the package stays, so that no network is left without the program that knows it. An upgrade keeps

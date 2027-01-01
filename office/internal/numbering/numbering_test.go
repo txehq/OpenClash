@@ -197,11 +197,11 @@ func TestChangedNetworksAreReported(t *testing.T) {
 	taken := fill(t, c, live.Snapshot{}, 5)
 	c.CIDRBase = pfx("10.50.0.0/16")
 	p := Check(c, live.Snapshot{}, taken)
-	if len(p) != 1 || p[0].Field != "cidr_base" || p[0].Slot != 0 || !strings.Contains(p[0].Message, "slot 1 has 10.40.1.0/24, not 10.50.1.0/24") || !strings.Contains(p[0].Message, "2 more") {
+	if len(p) != 5 || p[0].Field != "cidr_base" || p[0].Slot != 1 || !strings.Contains(p[0].Message, "it keeps 10.40.1.0/24, and the portal listens on 10.50.1.0/24") {
 		t.Errorf("%v", p)
 	}
-	if _, p := Next(c, live.Snapshot{}, taken, false); len(p) == 0 {
-		t.Error("another engineer was added")
+	if a, p := Next(c, live.Snapshot{}, taken, false); len(p) > 0 || a.CIDR != pfx("10.50.6.0/24") {
+		t.Errorf("another engineer: %v %v", a, p)
 	}
 	c = config.Default()
 	c.MaxEngineers = 4

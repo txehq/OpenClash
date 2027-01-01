@@ -5,9 +5,11 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -46,6 +48,7 @@ func Main(parts backend.Set, reader live.Reader) int {
 	flag.StringVar(&p.state, "state", "/etc/oc-office", "state directory")
 	flag.StringVar(&p.run, "run", "/var/run/oc-office", "directory of the sockets")
 	teardown := flag.Bool("teardown", false, "remove every engineer's network, instance and Wi-Fi password, then exit (package removal)")
+	preflight := flag.Bool("preflight", false, "print what keeps the office network from being used, as JSON, then exit; changes nothing")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
@@ -57,9 +60,12 @@ func Main(parts backend.Set, reader live.Reader) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	var err error
-	if *teardown {
+	switch {
+	case *teardown:
 		err = tearDown(ctx, p.state, parts)
-	} else {
+	case *preflight:
+		err = check(ctx, os.Stdout, p, parts, reader)
+	default:
 		err = run(ctx, p, parts, reader, log)
 	}
 	if err != nil {
@@ -67,6 +73,21 @@ func Main(parts backend.Set, reader live.Reader) int {
 		return 1
 	}
 	return 0
+}
+
+// check is the preflight without a daemon, for before the office network is turned on. It opens no
+// socket and writes nothing.
+func check(ctx context.Context, out io.Writer, p paths, parts backend.Set, reader live.Reader) error {
+	cfg, problems, err := config.Load(p.config)
+	if err != nil {
+		return err
+	}
+	s, err := store.Read(p.state)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(api.Preflight(engine.PreflightOffline(ctx,
+		engine.Options{Config: cfg, Problems: problems, Backends: parts, Live: reader}, s)))
 }
 
 func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, log *slog.Logger) error {

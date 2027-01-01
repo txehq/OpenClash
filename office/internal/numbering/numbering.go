@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strings"
 
 	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/live"
@@ -169,26 +168,18 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 // portal works out its addresses from the settings.
 func checkMoved(c config.Config, taken []Alloc) []config.Problem {
 	var out []config.Problem
-	var moved []string
 	for _, t := range taken {
 		if t.Slot == 0 {
 			continue
 		}
 		if now := plan(c, t.Slot).CIDR; now != t.CIDR {
-			moved = append(moved, fmt.Sprintf("slot %d has %s, not %s", t.Slot, t.CIDR, now))
+			out = append(out, config.Problem{Code: "config", Field: "cidr_base", Slot: t.Slot,
+				Message: fmt.Sprintf("cidr_base was changed while engineer slot %d exists: it keeps %s, and the portal listens on %s. Set it back, or add %s with the portal's port to portal.listen", t.Slot, t.CIDR, now, t.Gateway)})
 		}
 		if t.Slot > c.MaxEngineers {
 			out = append(out, config.Problem{Code: "config", Field: "max_engineers", Slot: t.Slot,
-				Message: fmt.Sprintf("engineer slot %d is in use and max_engineers is %d: the portal does not listen there", t.Slot, c.MaxEngineers)})
+				Message: fmt.Sprintf("engineer slot %d is in use and max_engineers is %d, so the portal does not listen there", t.Slot, c.MaxEngineers)})
 		}
-	}
-	if len(moved) > 0 {
-		msg := strings.Join(moved[:min(3, len(moved))], ", ")
-		if n := len(moved) - 3; n > 0 {
-			msg += fmt.Sprintf(" and %d more", n)
-		}
-		out = append(out, config.Problem{Code: "config", Field: "cidr_base", Message: "cidr_base was changed while engineers exist. They keep their networks, and the portal does not reach them: " +
-			msg + ". Set it back, or delete and add these engineers again"})
 	}
 	return out
 }

@@ -477,6 +477,24 @@ func TestNewSignInEndsTheOldSession(t *testing.T) {
 	r.browser().get("/", "Cookie", sessionCookie+"="+old).not(t, "Alex")
 }
 
+// The daemon takes 20 sign-ins of one account within about an hour. The next one is told so, and not
+// that sign-in is down.
+func TestTooManySignIns(t *testing.T) {
+	r := newRig(t)
+	r.add("alex", "Alex")
+	in := func(i int) *page {
+		b := r.browser() // each from a network of its own, or the portal's own limit comes first
+		b.c.Transport.(*http.Transport).DialContext = func(ctx context.Context, n, _ string) (net.Conn, error) {
+			return (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, byte(i), 1)}}).DialContext(ctx, n, r.addr)
+		}
+		return b.signIn("alex")
+	}
+	for i := range 20 {
+		in(i + 1).want(t, 200)
+	}
+	in(21).want(t, 429, "Too many sign-ins with this account", "Your rules stay as they are. Try again in an hour.")
+}
+
 func TestSignInRefused(t *testing.T) {
 	r := newRig(t)
 	id := r.add("alex", "Alex")

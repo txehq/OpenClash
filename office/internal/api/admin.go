@@ -44,7 +44,8 @@ type engineerView struct {
 	Bound         bool      `json:"bound"` // has signed in to the portal
 	Fault         string    `json:"fault,omitempty"`
 	Warning       string    `json:"warning,omitempty"`
-	WiFiPassword  string    `json:"wifi_password"` // pending, ready to be shown, or shown
+	WiFiPassword  string    `json:"wifi_password"`     // pending, ready to be shown, or shown
+	Devices       *int      `json:"devices,omitempty"` // connected now; absent when that is not known
 	LastOp        string    `json:"last_op"`
 	Created       time.Time `json:"created"`
 }
@@ -62,7 +63,26 @@ func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerVi
 	}
 	return engineerView{eng.ID, eng.Name, eng.Email, e.Health(ctx, eng), eng.Alloc.Slot, eng.Alloc.Instance,
 		eng.Alloc.VLAN, eng.Alloc.CIDR.String(), eng.ExitIP, e.SameExit(eng), eng.Follow, missing, eng.Subject != "",
-		eng.Fault, eng.Warning, password, eng.LastOp, eng.Created}
+		eng.Fault, eng.Warning, password, e.Devices(ctx, eng), eng.LastOp, eng.Created}
+}
+
+// Preflight is the answer of the check, which the daemon also prints on its own.
+func Preflight(problems []config.Problem) any {
+	if problems == nil {
+		problems = []config.Problem{}
+	}
+	return map[string]any{"ok": len(problems) == 0, "problems": problems}
+}
+
+func viewOp(o *store.Op) opView {
+	v := opView{o.ID, o.Kind, o.Engineer, o.State, o.Steps, o.Created, nil}
+	if v.Steps == nil {
+		v.Steps = []store.Step{}
+	}
+	if !o.Ended.IsZero() {
+		v.Ended = &o.Ended
+	}
+	return v
 }
 
 func readLink(r *http.Request) (secret.Text, error) {
@@ -259,25 +279,21 @@ func Admin(e *engine.Engine) http.Handler {
 			return started(e.SetOfficeAccess(actor(r), store.OfficeAccess{Rev: *in.Rev, Rules: in.Rules}))
 		},
 		"GET /v1/preflight": func(r *http.Request) (any, error) {
-			problems := e.Preflight(r.Context())
-			if problems == nil {
-				problems = []config.Problem{}
+			return Preflight(e.Preflight(r.Context())), nil
+		},
+		"GET /v1/ops": func(*http.Request) (any, error) {
+			list := []opView{}
+			for _, o := range e.Recent() {
+				list = append(list, viewOp(o))
 			}
-			return map[string]any{"ok": len(problems) == 0, "problems": problems}, nil
+			return map[string]any{"ops": list}, nil
 		},
 		"GET /v1/ops/{id}": func(r *http.Request) (any, error) {
 			o := e.Store.Get().Ops[r.PathValue("id")]
 			if o == nil {
 				return nil, &engine.Error{Status: http.StatusNotFound, Code: "not_found", Message: "there is no such operation"}
 			}
-			v := opView{o.ID, o.Kind, o.Engineer, o.State, o.Steps, o.Created, nil}
-			if v.Steps == nil {
-				v.Steps = []store.Step{}
-			}
-			if !o.Ended.IsZero() {
-				v.Ended = &o.Ended
-			}
-			return v, nil
+			return viewOp(o), nil
 		},
 		"GET /v1/log": func(*http.Request) (any, error) {
 			entries, err := e.Log.List()

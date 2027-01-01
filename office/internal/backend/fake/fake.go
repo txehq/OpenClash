@@ -35,15 +35,17 @@ type Instance struct {
 	Good    int               `json:"good"`    // the one whose exit was last found good
 	Same    bool              `json:"same"`    // the link gives the working profile again
 	Torn    bool              `json:"torn"`    // a Load was cut off: what is loaded is not known
+	Links   map[int]string    `json:"links"`   // where each profile came from
 	Rules   rules.Set         `json:"rules"`
 	Now     map[string]string `json:"now"`
 	Nodes   []string          `json:"nodes"` // nodes of its one group, "Main"
 }
 
 type Net struct {
-	VLAN   int  `json:"vlan"`
-	Open   bool `json:"open"`   // everything an engineer may have
-	Portal bool `json:"portal"` // the portal; open includes it
+	VLAN    int  `json:"vlan"`
+	Devices int  `json:"devices"`
+	Open    bool `json:"open"`   // everything an engineer may have
+	Portal  bool `json:"portal"` // the portal; open includes it
 }
 
 type WiFiUser struct {
@@ -406,6 +408,18 @@ func (f network) Inspect(ctx context.Context, a numbering.Alloc) (complete bool,
 	return complete, err
 }
 
+func (f network) Devices(ctx context.Context, a numbering.Alloc) (n int, err error) {
+	err = f.call(ctx, "Network.Devices", a.Instance, func(w *World) error {
+		net := w.Nets[a.CIDR.String()]
+		if net == nil {
+			return bad("network %s does not exist", a.CIDR)
+		}
+		n = net.Devices
+		return nil
+	})
+	return n, err
+}
+
 func (f network) Remove(ctx context.Context, a numbering.Alloc) error {
 	return f.call(ctx, "Network.Remove", a.Instance, func(w *World) error {
 		delete(w.Nets, a.CIDR.String())
@@ -470,6 +484,10 @@ func (f profiles) Prepare(ctx context.Context, a numbering.Alloc, link secret.Te
 		}
 		i.Made++
 		i.New = i.Made
+		if i.Links == nil {
+			i.Links = map[int]string{}
+		}
+		i.Links[i.New] = link.Reveal()
 		return nil
 	})
 }
