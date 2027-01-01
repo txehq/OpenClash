@@ -94,7 +94,7 @@ the DNS chain of the LAN for no more than 0.20 s (about 200 runs of the twelve p
 - an interruption longer than 0.5 s always fails the run, and is reported to about 0.05 s for UDP, DNS and new
   connections. TCP waits for its next retransmission, so an interruption of 1 s is reported as 1.5 to
   1.7 s on an open connection (`selftest-gap`);
-- every interruption above the limit is a line of its own, not only the longest;
+- every interruption above the limit is a line of its own, not only the longest, and so are broken connections more than 10 s apart;
 - a shorter one is visible in the printed table from about 0.1 s (0.2 s for the LAN's DNS chain), but
   does not fail the run;
 - a connection that is closed or reset fails the run however short it was.
@@ -145,7 +145,7 @@ for.
   - It cannot cover an interruption or a broken connection. Only `reboot_router` and
     `install_power_cut` excuse one, for as long as the router was proven to be away.
 
-**Known failures.** `known "<category> <item>: <what changed>" "<ticket> <reason>" [<count>]` records a failure
+**Known failures.** `known "<category> <item>: <what changed>" "<ticket> <reason>" [<count>|<least>-<most>]` records a failure
 that has a ticket. The run then ends with `KNOWN` instead of `FAIL`, as long as it is there, exactly as
 often (once without a count). **When it is gone the run fails** (`GONE`) until the line is removed.
   - It is one exact symptom. With a `*` it needs the count.
@@ -154,7 +154,7 @@ often (once without a count). **When it is gone the run fails** (`GONE`) until t
   - For a command that is known to end with an error, put `reports` in front of it:
     `reports on_router 60 "..."`. Its status and last line are then `operation reported: rc=1: <line>`, which has to be a
     known failure. A timeout never is.
-  - `sometimes` is the same for one exact line that does not appear in every run.
+  - `sometimes` is the same for one exact line that does not appear in every run (0-1).
 
 **Self-tests** (`selftest-*.sh`) make one deliberate change and use `want` instead of `proves`. One passes
 only if each wanted change was found and nothing else was.

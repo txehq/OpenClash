@@ -1,7 +1,7 @@
 # installed, second instance added and removed, back to stock: everything must be as it was
 proves installed instance-added instance-removed installed
 allow_package_files
-known_web_restart
+known_web_restart 2 2 45
 known_nginx_files
 known_dnsmasq_restart
 known_cache_db

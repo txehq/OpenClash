@@ -48,9 +48,9 @@ core_ready() {
 # prove <name> <command...>: gives it: the command has to succeed, and what it prints is the evidence.
 #   The helpers below do this for what they do; each says which name
 # allow "<category> <item>" "<reason>": a change this operation is meant to make
-# known "<category> <item>: <what changed>" "<ticket> <reason>" [<count>]: a recorded failure, which
-#   must still be found, as often as that
-# sometimes: the same for what was seen in some runs and not in others
+# known "<category> <item>: <what changed>" "<ticket> <reason>" [<count>|<least>-<most>]: a recorded
+#   failure, which must still be found, as often as that (once without a count)
+# sometimes: the same for what was seen in some runs and not in others: 0-1
 # want  "<category> <item>" "<reason>": self-tests: a change that must be found
 proves() { printf '%s\n' "$@" >> "$OUT/proves"; }
 proven() { printf '%s\t%s\n' "$1" "$(tr '\n\t' '  ' <<< "$2")" >> "$OUT/proof"; echo "proof: $1: $2"; }
@@ -249,7 +249,7 @@ allow_reboot() {
 # --- an upgrade cut off half-way
 # next_version <ipk> <out>: the same package under a higher version, for an upgrade to install
 next_version() {
-   local t; t=$(mktemp -d)
+   local t; t=$(mktemp -d) && [ -d "$t" ] || return 1
    tar -xzf "$1" -C "$t" && mkdir "$t/c" && tar -xzf "$t/control.tar.gz" -C "$t/c" &&
    sed -i -E 's/^(Version: .*_p)([0-9]+)$/\199/' "$t/c/control" && grep '^Version: .*_p99$' "$t/c/control" &&
    tar -czf "$t/control.tar.gz" -C "$t/c" . && rm -rf "$t/c" && tar -czf "$2" -C "$t" . && rm -rf "$t"
@@ -340,11 +340,15 @@ allow_openclash_gone() {
 
 # --- what the released v0.48.002_p1 is known to do; an entry goes when a fix is in the package under test
 REPLACED="pid <n> started <n> -> pid <n> started <n>"
-known_web_restart() { # [<last second it happens>]: each open connection to uhttpd and nginx is closed once
-   local why="TXE-13741 a package install restarts uhttpd and nginx's workers" p
+known_web_restart() { # [<times nginx> <times uhttpd> <last second it happens>]: open connections to them are closed
+   local why="TXE-13741 a package install restarts uhttpd and nginx's workers"
    known "process uhttpd/instance1: $REPLACED" "$why"
    known "process nginx/instance1 workers: 2 -> 2, 2 of them new" "$why"
-   for p in nginx uhttpd; do known "broken http to $p: 1x from <0-${1:-8}> s to <0-${1:-8}> s: closed by the other side" "$why"; done
+   known_closed nginx "${1:-1}" "${3:-8}" "$why"; known_closed uhttpd "${2:-1}" "${3:-8}" "$why"
+}
+known_closed() { # <service> <times> <last second> <why>. Closings more than 10 s apart are a line each
+   if [ "$3" -le 20 ]; then known "broken http to $1: $2x from <0-$3> s to <0-$3> s: closed by the other side" "$4"
+   else known "broken http to $1: 1x from <0-$3> s to <0-$3> s: closed by the other side" "$4" "$2"; fi
 }
 known_nginx_files() {
    known "file /etc/nginx/conf.d/openclash.*: new: *" "TXE-13741 an install, of stock too, adds the dashboard to nginx (the office image got nginx after OpenClash)" 2
@@ -371,9 +375,64 @@ known_all() {
       if [[ "$l" =~ ^([0-9]+)x\ (.*)$ ]]; then known "${BASH_REMATCH[2]}" "$1" "${BASH_REMATCH[1]}"; else known "$l" "$1"; fi
    done
 }
+# instance 1's core was stopped and started again: its clients lose Clash for so long, and all comes back.
+# known_clash_away "<ticket> <reason>" <least seconds> <most seconds>
+known_clash_away() {
+   local p r="<0-5>" e="<$2-$(($3 + 5))>" unreachable="[Errno 101] Network is unreachable"
+   known_all "$1" <<E2
+process openclash/openclash: $REPLACED
+process openclash-watchdog/openclash-watchdog: $REPLACED
+dns laptop whoami.test A: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
+dns laptop whoami.test A over TCP: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
+dns printer whoami.test A: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
+dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 2, first at $r s
+dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 0 198.18.<0-1>, first at <5-$3> s
+gap udp through Clash: <$2-$3> s without an answer, from $r s
+gap new connections through Clash: <$2-$3> s without an answer, from $r s
+broken new connections through Clash: <50-300>x from $r s to $e s: $unreachable
+E2
+   for p in "tcp through Clash" "tcp of the static lease through Clash"; do known_all "$1" <<E2
+gap $p: <$2-$3> s without an answer, from $r s
+broken $p: 1x from $r s to $r s: closed by the other side
+broken $p: <50-300>x from $r s to $e s: $unreachable
+E2
+   done
+   known_after_start "$3"
+}
+# known_after_start <second>: for about two minutes after instance 1's core started again, now and then new
+# connections fail for a moment, with stock too
+known_after_start() {
+   local why="TXE-13741 after Clash started again some new connections fail for a moment, with stock too"
+   known "gap new connections through Clash: <0.5-3> s without an answer, from <$1-140> s" "$why" 0-5
+   known "broken new connections through Clash: <1-40>x from <$1-140> s to <$1-140> s: [Errno 101] Network is unreachable" "$why" 0-5
+}
 # at boot instance 2's script acts as instance 1: nothing of instance 2 runs, and instance 1 is under
 # its service, without an exclusion set
 known_instance2_boot() {
+   # in some boots two starts of OpenClash run at the same moment, and each writes the rules
+   local l; while read -r l; do sometimes "$l" "TXE-13739 two starts at the same moment at boot write the rules twice"; done <<'E2'
+nft inet fw4 chain input: added: meta mark 0x00000162 accept comment "OpenClash TPROXY Accept"
+nft inet fw4 chain openclash: added: ct direction reply counter return
+nft inet fw4 chain openclash: added: ip protocol tcp counter redirect to :7892
+nft inet fw4 chain openclash: added: ip protocol tcp ip daddr 198.18.0.0/16 counter redirect to :7892
+nft inet fw4 chain openclash: added: ip saddr @lan_ac_black_ips counter return
+nft inet fw4 chain openclash_mangle: added: ct direction reply counter return
+nft inet fw4 chain openclash_mangle: added: ip daddr @localnetwork counter return
+nft inet fw4 chain openclash_mangle: added: ip protocol udp counter jump openclash_upnp
+nft inet fw4 chain openclash_mangle: added: ip saddr @lan_ac_black_ips counter return
+nft inet fw4 chain openclash_mangle: added: meta l4proto udp ip daddr 198.18.0.0/16 meta mark set 0x00000162 tproxy ip to 127.0.0.1:7895 counter accept
+nft inet fw4 chain openclash_mangle: added: meta l4proto udp meta mark set 0x00000162 tproxy ip to 127.0.0.1:7895 counter accept
+nft inet fw4 chain openclash_mangle_output: added: ct direction reply counter return
+nft inet fw4 chain openclash_mangle_output: added: ip daddr @localnetwork counter return
+nft inet fw4 chain openclash_mangle_output: added: meta l4proto udp ip daddr 198.18.0.0/16 meta mark set 0x00000162 counter accept
+nft inet fw4 chain openclash_mangle_output: added: meta mark set 0x00000162 counter accept
+nft inet fw4 chain openclash_output: added: ct direction reply counter return
+nft inet fw4 chain openclash_output: added: ip daddr @localnetwork counter return
+nft inet fw4 chain openclash_output: added: ip protocol tcp counter redirect to :7892
+nft inet fw4 chain openclash_output: added: ip protocol tcp ip daddr 198.18.0.0/16 counter redirect to :7892
+nft inet fw4 chain openclash_output: added: meta skgid 65534 counter return
+nft inet fw4 chain openclash_wan_input: added: th dport { 7874, 7890, 7891, 7892, 7893, 7895, 9090 } counter reject
+E2
    known_all "TXE-13739 at boot instance 2's script acts as instance 1" <<'E2'
 clash openclash_2 API: new: no-answer
 40x clash openclash_2 *: gone (was: *

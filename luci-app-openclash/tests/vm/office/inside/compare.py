@@ -11,9 +11,9 @@ sockets.py), probes/*.json and marks (probes.py and one.sh), and what the operat
             an interruption, and only with the proof "rebooted" (or in a self-test)
   reported  "<status>\t<message>": a command that ended with an error and said why
   allow     "<pattern>\t<reason>": changes the operation is meant to make
-  known     "<pattern>\t<ticket and reason>[\t<count>|\tsometimes]": recorded failures. Each must still be
+  known     "<pattern>\t<ticket and reason>[\t<count>|\t<least>-<most>|\tsometimes]": recorded failures. Each must still be
             there, as often as recorded (once without a count): a run without it fails like one with a
-            new failure, so that the record stays true. "sometimes" may be missing
+            new failure, so that the record stays true. "sometimes" is 0-1
   want      as allow, for a self-test: changes that must be found
 
 A pattern has to match all of "<category> <item>" or all of "<category> <item>: <what changed>".
@@ -58,6 +58,7 @@ MAY_BE_EMPTY = ("leases",)
 # a probe notices a dead connection after 15 s of silence and then connects again: an interruption
 # that began while the router was away may show this much later
 AWAY_TAIL = 20
+BURST = 10
 # what the office must look like before an operation: a broken office compares equal to itself
 SHAPE = {
     "clash openclash mode": r"rule",
@@ -463,6 +464,16 @@ def longest_gap(rx, start, end):
     return max((b - a, a) for a, b in zip(points, points[1:]))
 
 
+def bursts(ts):
+    """moments in groups with more than BURST seconds between them: one interruption each"""
+    out = [ts[:1]]
+    for a, b in zip(ts, ts[1:]):
+        if b - a > BURST:
+            out.append([])
+        out[-1].append(b)
+    return out
+
+
 def probe_report(probes, marks, limit):
     """-> ([(category, name, what, first moment, last moment)], [table line]); moments in seconds from
     the start of the operation. Every silence above the limit is one line, and so is every kind of
@@ -488,8 +499,8 @@ def probe_report(probes, marks, limit):
         if end - points[-1] > limit:
             out.append(("lost", name, "no answer from %+.1f s until the end, %.1f s later" % (points[-1] - op, end - points[-1]), 0, 0))
         for why in sorted({w for _, w in breaks}):
-            ts = [t for t, w in breaks if w == why]
-            out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why), ts[0], ts[-1]))
+            for ts in bursts([t for t, w in breaks if w == why]):
+                out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why), ts[0], ts[-1]))
         for t, a in p["answers"]:
             if t >= op and a not in usual:
                 out.append(("dns", "answers to the probe " + name, "%s, first at %+.1f s" % (a, t - op), t - op, t - op))
@@ -518,6 +529,10 @@ class Pattern:
     def __init__(self, line):
         self.text, _, rest = line.partition("\t")
         self.why, _, self.times = rest.partition("\t")
+        # how often it has to be found
+        m = re.match(r"(\d+)(?:-(\d+))?$", "0-1" if self.times == "sometimes" else self.times)
+        self.least, self.most = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (1, 1)
+        self.counted = bool(m) and self.times != "sometimes"
         self.ranges, rx = [], ""
         for part in PLACEHOLDER.split(self.text):
             if part == "*":
@@ -560,8 +575,10 @@ class Pattern:
                 return "a known interruption or error is the whole line, without *"
             if "<n>" in t and not t.startswith("operation "):
                 return "a known interruption gives its measured times as ranges"
-        elif "*" in t and not self.times.isdigit():
+        elif "*" in t and not self.counted:
             return "with a * it needs the count of what it matches"
+        if self.times and not self.counted and self.times != "sometimes":
+            return "its count is not a number"
         return None
 
 
@@ -599,11 +616,11 @@ def verdict(found, unread, allow, want, known=()):
     lines += ["note       nothing matched the expected change \"%s\" (%s)" % (p.text, p.why) for p in allow if p.text not in used]
     gone = []
     for p in known:
-        n, recorded = still.get(p.text, 0), int(p.times) if p.times.isdigit() else 1
-        if p.times == "sometimes" and n <= 1 or n == recorded:
+        n = still.get(p.text, 0)
+        if p.least <= n <= p.most:
             continue
         gone.append("GONE       the known failure \"%s\" is %s (%s)" % (p.text, "no longer there" if not n else
-                    "there %d times, not %d" % (n, recorded), p.why))
+                    "there %d times, not %s" % (n, p.times or 1), p.why))
     if not want:
         lines += ["CHANGED    %s: %s" % (t, clip(w)) for t, w in bad] + gone
         return not bad and not gone, lines

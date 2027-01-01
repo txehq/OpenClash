@@ -385,6 +385,9 @@ class Expectations(Case):
         rc, out = self.compare(known=known[:-1] + "2", **self.gone)
         self.assertEqual(rc, 1, out)
         self.assertIn("is there 1 times, not 2", out)
+        for times, code in (("0-1", 0), ("1-3", 0), ("2-3", 1), ("many", 1)):
+            rc, out = self.compare(known=known[:-1] + times, **self.gone)
+            self.assertEqual(rc, code, out)
 
 
 class Rules(Case):
@@ -437,6 +440,10 @@ class Rules(Case):
             self.refused(known=bad + "\tTXE-1 x\t1", **kw)
             self.refused(known=bad + "\tTXE-1 x\tsometimes", **kw)
             self.refused(allow=bad + "\tx", **kw)
+
+    def test_breaks_of_two_interruptions(self):
+        self.differs("broken tcp past Clash: 2x from +1.0 s to +2.0 s: x", "broken tcp past Clash: 1x from +20.0 s to +20.0 s: x",
+                     probes={"tcp past Clash": probe(breaks=[(21, "x"), (22, "x"), (40, "x")])})
 
     def test_every_gap_is_reported(self):
         self.differs("gap tcp past Clash: 2.0", "gap tcp past Clash: 3.0", probes={"tcp past Clash": probe(gaps=[(22, 24), (30, 33)])})
