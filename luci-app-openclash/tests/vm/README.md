@@ -72,8 +72,8 @@ A run takes about 25 minutes, set by part a: on stock, `updater-source.sh`'s upd
 real `opkg update` per case, which fails behind the test exits, and retries it. `up.sh` on a
 clean host takes about 2 minutes.
 
-Container names start with the name of `$OCVM_DIR` (`OC_VM_PREFIX` overrides it), so setups in
-different directories, or two runs of one setup, do not remove each other's containers.
+Container names start with the name of `$OCVM_DIR`, so setups in different directories do not
+remove each other's containers. Two runs at once on one setup need a different `OC_VM_PREFIX` each.
 
 ## above9.sh
 

@@ -330,7 +330,7 @@ end
 function M.settings(c)
 	c = c or cursor()
 	local s, errs = {}, {}
-	local function raw(key) return c:get(M.SETTINGS, "settings", key) end
+	local function raw(key) return c:get(M.SETTINGS, "settings", key) or nil end -- false without the file
 	local function int(key, def, lo, hi)
 		local v = raw(key)
 		local n = def
@@ -478,13 +478,14 @@ local function lines(cmd)
 	return out
 end
 
--- local ports with a listener (TCP) or a bound socket (UDP)
+-- local ports with a listener (TCP) or an unconnected socket (UDP)
 local function live_ports()
-	local used = {}
+	local used = { tcp = {}, udp = {} }
 	for _, f in ipairs({ "tcp", "tcp6", "udp", "udp6" }) do
 		for l in (read_file("/proc/net/" .. f) or ""):gmatch("[^\n]+") do
 			local port, state = l:match("^%s*%d+: %x+:(%x+) %x+:%x+ (%x+)")
-			if port and (f:sub(1, 3) == "udp" or state == "0A") then used[tonumber(port, 16)] = true end
+			local proto = f:sub(1, 3)
+			if port and state == (proto == "udp" and "07" or "0A") then used[proto][tonumber(port, 16)] = true end
 		end
 	end
 	return used
@@ -500,11 +501,14 @@ local function band(a, b)
 end
 
 -- v: port options, fakeip_range, mark and table of the stopped instance n
+local UDP_KEYS = { socks_port = true, mixed_port = true, dns_port = true, tproxy_port = true }
 local function live_clashes(n, v, err)
 	local used = live_ports()
+	-- what an existing instance left behind (a crash) is its own; a new one has nothing
+	local known = M.exists(n)
 	for _, k in ipairs(M.PORT_KEYS) do
 		local p = tonumber(v[k])
-		if p and used[p] then err("port %d (%s) of instance %d is already in use on this router", p, k, n) end
+		if p and (used.tcp[p] or (UDP_KEYS[k] and used.udp[p])) then err("port %d (%s) of instance %d is already in use on this router", p, k, n) end
 	end
 	for _, fam in ipairs({ "-4", "-6" }) do
 		if v.mark and v.table then
@@ -512,16 +516,17 @@ local function live_clashes(n, v, err)
 				local mark, mask = l:match("fwmark (0?x?%x+)/?(0?x?%x*)")
 				local to = tonumber(l:match("lookup (%d+)") or "")
 				mark, mask = tonumber(mark or ""), tonumber(mask or "") or 4294967295
-				local mine = mark == v.mark and to == v.table
-				if mark and not mine and not l:find("not ", 1, true) and band(v.mark, mask) == mark then
+				local mine = known and mark == v.mark and to == v.table
+				-- an inverted rule ("not fwmark", as WireGuard tools add) matches nearly every mark and
+				-- stands behind the instance's own rule: no clash
+				if mark and not mine and not l:find("not ", 1, true) and band(v.mark, mask) == band(mark, mask) then
 					err("mark 0x%x of instance %d is already used by the routing rule \"%s\"", v.mark, n, (l:gsub("%s+", " ")))
 				elseif to == v.table and not mine then
 					err("route table %d of instance %d is already used by the routing rule \"%s\"", v.table, n, (l:gsub("%s+", " ")))
 				end
 			end
 			for _, l in ipairs(lines("ip " .. fam .. " -N route show table " .. string.format("%.0f", v.table))) do
-				-- what this app puts there itself (a leftover of a crash) is no clash
-				if not (l:find("^local default dev lo") or l:find("^local ::/0 dev lo") or l:find("^throw ")) then
+				if not (known and (l:find("^local default dev lo") or l:find("^local ::/0 dev lo") or l:find("^throw "))) then
 					err("route table %d of instance %d already holds the route \"%s\"", v.table, n, (l:gsub("%s+$", "")))
 					break
 				end
@@ -700,7 +705,7 @@ function M.check(n, opts)
 	end
 
 	for _, o in ipairs(M.list()) do
-		if o ~= n and (opts.all or get(c, o, "enable") == "1") then
+		if o ~= n and (opts.all or get(c, o, "enable") == "1" or ((n > M.MAX or o > M.MAX) and M.core_running(o))) then
 			local other_src = get_list(c, o, "instance_src_cidr")
 			-- instance 1 may serve every source next to instances with source CIDRs: it then
 			-- serves every source except theirs (exclusion set, ranges.sh)

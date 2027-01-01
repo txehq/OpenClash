@@ -1338,7 +1338,12 @@ set_firewall()
 
 # one firewall include per instance, firewall.openclash for instance 1, firewall.openclash_N for N;
 # the legacy ucitrack entry stays instance 1 only, instance N has /usr/share/ucitrack/luci-app-openclash_N.json
-if [ -z "$(uci -q get firewall.$OC_SERVICE)" ] || { [ -z "$OC_SFX" ] && [ -z "$(uci -q get ucitrack.@openclash[-1].init)" ]; }; then
+# One instance at a time: instances starting together lost each other's options, and with an
+# include that has no path fw4 fails as a whole, so the router boots without a firewall (TXE-13739)
+mkdir -p /tmp/lock
+exec 885>/tmp/lock/openclash_firewall_uci.lock
+flock -x 885
+if [ -z "$(uci -q get firewall.$OC_SERVICE.path)" ] || { [ -z "$OC_SFX" ] && [ -z "$(uci -q get ucitrack.@openclash[-1].init)" ]; }; then
    if [ -z "$OC_SFX" ]; then
       uci -q delete ucitrack.@openclash[-1]
       uci -q add ucitrack openclash
@@ -1352,6 +1357,7 @@ if [ -z "$(uci -q get firewall.$OC_SERVICE)" ] || { [ -z "$OC_SFX" ] && [ -z "$(
    [ -n "$FW4" ] || uci -q set firewall.$OC_SERVICE.reload=1
    uci -q commit firewall
 fi
+exec 885>&-
 
 mkdir -p /var/etc
 cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF

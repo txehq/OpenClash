@@ -468,11 +468,13 @@ for n in $(oc_instance_list | sed 1d); do
       (/etc/init.d/openclash_$n restart >/dev/null 2>&1 &)
    fi
 done
-# those from 10 up may be many: one after another, and only what the new package left down
-(for n in $(oc_instance_list); do
+# those from 10 up may be many: one after another, after the same chain of the new package's
+# uci-defaults, and only what that left down
+(flock -x 886
+for n in $(oc_instance_list); do
    [ "$n" -ge 10 ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ] && ! oc_core_running "$n" && \
-      /etc/init.d/openclash_$n restart
-done >/dev/null 2>&1 &)
+      /etc/init.d/openclash_$n restart 886>&-
+done) >/dev/null 2>&1 886>/tmp/lock/openclash_start_extra.lock &
 dec_job_counter_and_restart "$restart_flag"
 del_update_lock
 EOF

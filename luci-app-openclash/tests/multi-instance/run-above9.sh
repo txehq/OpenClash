@@ -3,7 +3,7 @@
 # 1, 2, 9, 10, 13, 20 and 21 run together: 1 serves every source, each other one a single client
 # address, 10.40.0.(100+N). tests/vm/inside/suite.sh runs the steps in order, with the clients and
 # the reboot between them:
-#   run-above9.sh <step...>   numbers fingerprint are helpers, the others print PASS/FAIL lines
+#   run-above9.sh <step...>   numbers and pids are helpers, the others print PASS/FAIL lines
 D=$(dirname "$0")
 . "$D/lib.sh"
 RS=/usr/share/openclash/openclash_instance.sh
@@ -40,6 +40,8 @@ numbers() {
    done
 }
 
+pids() { local n; for n in $(existing); do core_pid "$n"; done; }
+
 # what removing another instance must not change of instance n: process, files, rules, route
 fingerprint() {
    local n="$1" m t
@@ -64,7 +66,7 @@ a01_default_limit() {
    T=a01
    local out
    out=$(sh "$RS" add 10 2>&1); rc=$?
-   if [ "$rc" != 0 ] && echo "$out" | grep -q 'above the instance limit 9' && [ ! -f /etc/config/openclash_10 ]; then pass "add 10 refused by default: $out"
+   if [ "$rc" != 0 ] && echo "$out" | grep -q 'above the instance limit 9' && [ "$(echo "$out" | wc -l)" = 1 ] && [ ! -f /etc/config/openclash_10 ]; then pass "add 10 refused by default: $out"
    else fail "add 10 without settings: rc=$rc $out"; fi
 }
 
@@ -196,6 +198,20 @@ a05_refusals() {
    /etc/init.d/openclash_11 start >/dev/null 2>&1
    wait_started 11 && pass "and starts when nothing clashes" || fail "instance 11 with its own numbers: $(grep 'Not Started' /tmp/openclash_11.log | tail -1)"
    sh "$RS" remove 11 >/dev/null 2>&1 && [ -z "$(core_pid 11)" ] && [ ! -e /etc/openclash_11 ] || fail "remove 11"
+   sh "$RS" plan 11 >/dev/null && pass "a removed instance leaves nothing that clashes" || fail "plan 11: $(sh "$RS" plan 11)"
+   # a new instance has no leftovers: the same rule and route from elsewhere are a clash
+   ip rule add fwmark "$m" lookup "$t"
+   out=$(sh "$RS" add 11 2>&1) && fail "add 11 over a foreign rule" || pass "add, foreign rule: $(echo "$out" | head -1)"
+   ip rule del fwmark "$m" lookup "$t"
+   ip rule add fwmark 0x4001/0xff00 lookup 77
+   out=$(sh "$RS" plan 11 2>&1) && fail "masked rule missed" || pass "add, masked rule: $(echo "$out" | head -1)"
+   ip rule del fwmark 0x4001/0xff00 lookup 77
+   # 13 disabled but still running counts
+   uci set openclash_13.config.enable=0; uci commit openclash_13
+   out=$(uci set openclash_20.config.dns_port="$(opt 13 dns_port)"; uci commit openclash_20; sh "$RS" check 20)
+   echo "$out" | grep -q 'of instance 20 is also used by instance 13' && pass "a disabled instance that runs: $(echo "$out" | head -1)" || fail "disabled but running 13 missed: $out"
+   uci set openclash_20.config.dns_port=20104; uci commit openclash_20
+   uci set openclash_13.config.enable=1; uci commit openclash_13
 }
 
 a06_settings() {
@@ -260,6 +276,16 @@ a08_remove_two() {
    done
    [ "pid1 $(core_pid 1)" = "$(cat /tmp/a08.1)" ] && pass "instance 1 kept $(cat /tmp/a08.1)" || fail "instance 1 core changed"
    sh "$RS" check-ranges >/dev/null 2>&1 && pass "check-ranges matches" || fail "check-ranges: $(sh "$RS" check-ranges 2>&1 | head -2)"
+}
+
+a09_firewall() {
+   # fw4 fails as a whole, and the router has no firewall, when one include lost its path
+   T=a09
+   local n bad="" out
+   for n in $(existing); do [ "$(uci -q get "firewall.openclash$(sfx "$n").path")" = "/var/etc/openclash$(sfx "$n").include" ] || bad="$bad $n"; done
+   [ -z "$bad" ] && pass "every instance has its firewall include" || fail "firewall include without a path: instance$bad"
+   out=$(fw4 print 2>&1 >/dev/null) && nft list chain inet fw4 input >/dev/null 2>&1 && pass "fw4 renders and is loaded" || fail "fw4: $(echo "$out" | head -1)"
+   out=$(sh "$RS" check-ranges 2>&1) && pass "$out" || fail "check-ranges: $(echo "$out" | head -2 | tr '\n' ' ')"
 }
 
 for t in "$@"; do "$t"; done

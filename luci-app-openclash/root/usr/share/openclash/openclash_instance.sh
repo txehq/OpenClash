@@ -14,6 +14,7 @@
 # add and remove print the instance number on success.
 
 OC_INSTANCE=1
+unset OC_INSTANCE_LOADED # never from the environment: the functions are needed here
 . /usr/share/openclash/instance.sh
 . /usr/share/openclash/ranges.sh
 
@@ -146,7 +147,9 @@ remove_instance() {
    fi
    sed -i "/#openclash_$n-cron-task/d;/#openclash_$n-overwrite-download/d" /etc/crontabs/root 2>/dev/null
    crontab /etc/crontabs/root >/dev/null 2>&1
-   uci -q delete "firewall.openclash_$n" && uci -q commit firewall
+   mkdir -p /tmp/lock
+   # the lock of set_firewall in the init script
+   (flock -x 885; uci -q delete "firewall.openclash_$n" && uci -q commit firewall) 885>/tmp/lock/openclash_firewall_uci.lock
    # the UCI file goes last: a remove that was cut short can be run again. [!0-9]: removing 2
    # leaves the files of 20 alone (TXE-13739)
    rm -rf "/etc/openclash_$n" "/tmp/openclash_$n" "/tmp/openclash_$n"[!0-9]* "/tmp/yaml_${n}_"* "/tmp/lock/openclash_$n"[!0-9]*

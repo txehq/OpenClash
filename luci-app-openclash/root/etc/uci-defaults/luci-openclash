@@ -267,9 +267,11 @@ for n in $(oc_instance_list | sed 1d); do
 	[ "$n" -le 9 ] && [ -f "/etc/config/openclash_$n" ] && [ -x "/etc/init.d/openclash_$n" ] && [ -n "$(uci -q get openclash_$n.config.enable | grep 1)" ] && (/etc/init.d/openclash_$n restart >/dev/null 2>&1 &)
 done
 #those from 10 up may be many: one after another (TXE-13739)
-(for n in $(oc_instance_list); do
-	[ "$n" -ge 10 ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ] && /etc/init.d/openclash_$n restart
-done >/dev/null 2>&1 &)
+mkdir -p /tmp/lock
+(flock -x 886
+for n in $(oc_instance_list); do
+	[ "$n" -ge 10 ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ] && /etc/init.d/openclash_$n restart 886>&-
+done) >/dev/null 2>&1 886>/tmp/lock/openclash_start_extra.lock &
 fi
 
 [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1

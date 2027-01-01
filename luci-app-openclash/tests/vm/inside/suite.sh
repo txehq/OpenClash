@@ -172,15 +172,18 @@ same() {
 }
 # the package's own scripts stop, back up, delete, restore and start every instance
 plain_install() { # <check> <n...>
-   local check=$1 before; shift; before=$(numbers)
-   step "$check" plain 900 "opkg install --force-reinstall /tmp/oc-hot.ipk"
+   local check=$1 before pids p; shift; before=$(numbers); pids=$(vm "$A9 pids")
+   step "$check" plain 900 "opkg install --force-reinstall /tmp/oc-hot.ipk; echo opkg=\$?"
+   grep -qx opkg=0 <<< "$OUT" || { result FAIL "$check" "opkg failed"; return; }
+   for p in $pids; do vm "kill -0 $p" 2>/dev/null && { result FAIL "$check" "core $p was not stopped"; return; }; done
    same "$check" "$before" "plain reinstall (backup and restore)" "$@"
 }
 reboot_vm() { # <check> <n...>
    local check=$1 before i boot; shift; before=$(numbers)
    boot=$(vm "cat /proc/sys/kernel/random/boot_id")
    vm "sync; reboot" >/dev/null 2>&1
-   for i in $(seq 1 90); do sleep 2; [ "$(vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || echo "$boot")" != "$boot" ] && break; done
+   for i in $(seq 1 90); do sleep 2; [ "$(vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || echo "$boot")" != "$boot" ] && { boot=""; break; }; done
+   [ -z "$boot" ] || { result FAIL "$check" "the VM did not reboot"; return; }
    same "$check" "$before" "reboot" "$@"
 }
 
@@ -193,8 +196,10 @@ part_above9() {
    a9 600 a08_remove_two
    clients clients-without-2 1 9 10 13 20 21
    plain_install reinstall 1 9 10 13 20 21
+   a9 120 a09_firewall
    clients clients-after-reinstall 1 9 10 13 20 21
    reboot_vm reboot 1 9 10 13 20 21
+   a9 120 a09_firewall
    clients clients-after-reboot 1 9 10 13 20 21
 }
 
@@ -203,8 +208,8 @@ part_stock() {
    local before; before=$(vm "uci show openclash | grep -E '_port=|fakeip_range|config_path|enable='; ip rule show | grep fwmark")
    hot_install
    [ -n "$before" ] && [ "$(vm "uci show openclash | grep -E '_port=|fakeip_range|config_path|enable='; ip rule show | grep fwmark")" = "$before" ] && result PASS stock-unchanged "ports, range, config and mark of instance 1 as on stock" || result FAIL stock-unchanged "instance 1 changed"
-   OUT=$(vm "[ ! -e /etc/config/openclash_instances ] && sh /usr/share/openclash/openclash_instance.sh settings")
-   grep -qx limit=9 <<< "$OUT" && result PASS default-limit "limit 9, no settings file" || result FAIL default-limit "not 9: $OUT"
+   OUT=$(vm "[ ! -e /etc/config/openclash_instances ] && sh /usr/share/openclash/openclash_instance.sh settings 2>&1; echo rc=\$?")
+   grep -qx limit=9 <<< "$OUT" && [ "$(wc -l <<< "$OUT")" = 7 ] && grep -qx rc=0 <<< "$OUT" && result PASS default-limit "limit 9, no settings file" || result FAIL default-limit "not 9: $OUT"
    plain_install reinstall 1
    reboot_vm reboot 1
    clients clients 1
@@ -221,7 +226,7 @@ part_p1() {
    step two-instances two 600 "sh /root/mi-tests/rollout-b.sh"
    vm "uci set openclash_2.config.enable_redirect_dns=2; uci -q delete openclash_2.config.instance_src_cidr; uci add_list openclash_2.config.instance_src_cidr=10.40.0.102/32; uci commit openclash_2"
    step two-instances two2 300 "/etc/init.d/openclash_2 restart"
-   cores 1 2
+   OUT=$(cores 2); [ -z "$OUT" ] || echo "not up:$OUT"
    clients p1-clients 1 2
    local uci1 uci2 rules
    uci1=$(vm "md5sum /etc/config/openclash /etc/config/openclash_2"); rules=$(vm "ip rule show | grep fwmark | sort")
