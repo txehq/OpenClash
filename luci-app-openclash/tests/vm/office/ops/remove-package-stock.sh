@@ -1,8 +1,4 @@
-# stock OpenClash removed with opkg: what a removal does without us
+# stock OpenClash removed with opkg: what a removal does without us. Fails like remove-package
+proves removed
 allow_openclash_gone
-why="TXE-13741 removing OpenClash takes the catch-all with it, as in stock"
-known_clash_away "$why"
-for p in "dns * whoami.test A*" "exit *" "process dnsmasq/*" "process nginx/instance1 workers" "broken http to nginx"; do
-   known "$p" "$why"
-done
-op() { on_router 120 "opkg remove luci-app-openclash"; }
+op() { package_remove; }

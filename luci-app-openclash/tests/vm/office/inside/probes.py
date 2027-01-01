@@ -3,12 +3,12 @@
 the client's network namespace until <out.json>.stop exists.
 
 Every probe asks every 50 ms and notes when each answer arrived (CLOCK_MONOTONIC, one clock for
-the whole container); gaps.py turns the times into the longest gap. Kinds:
+the whole container); compare.py turns the times into the longest gap. Kinds:
   tcp      one connection to an echo; a reset, an EOF or 15 s of silence is a break, then it
            connects again
   udp      one socket to a UDP echo
   dns      one socket, the same query each time (no cache on the way); "answers" lists every
-           different answer
+           different answer and when it first came
   http     one keep-alive connection, one request at a time
   connect  a new TCP connection to an echo each time
 """
@@ -154,8 +154,8 @@ class Probe(threading.Thread):
     def dns(self):
         def take(d):
             a = answer(d)
-            if a not in self.answers:
-                self.answers.append(a)
+            if all(a != b for _, b in self.answers):
+                self.answers.append((now(), a))
         self.datagrams(lambda: query(self.detail, self.sent & 0xFFFF), take)
 
     def http(self):

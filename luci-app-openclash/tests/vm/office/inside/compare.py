@@ -1,21 +1,37 @@
 #!/usr/bin/env python3
 """compare.py <dir>: did an operation change anything that existed? (TXE-13741)
 
-<dir> holds before/ and after/ (router.txt of collect.sh, clients.json of clients.py), optionally
-probes/*.json and marks (probes.py and one.sh), and the operation's own files:
-  allow   "<pattern>\t<reason>" per line: changes the operation is meant to make
-  known   the same, the reason starts with a ticket id: recorded failures. Each must still be there:
-          one that is gone fails the run like a new one does, so that the record stays true. A
-          third field "sometimes" is for what does not happen in every run: it may be gone
-  want    the same, for a self-test: changes that must be found
-A pattern has to match all of "<category> <item>" or all of "<category> <item>: <what changed>";
-* is its only wildcard.
+<dir> holds before/ and after/ (router.txt of collect.sh, clients.json of clients.py, sockets of
+sockets.py), probes/*.json and marks (probes.py and one.sh), and what the operation declared and did
+(../inside/lib.sh writes these files):
+  proves    the proofs the operation has to give, in order; proof: the ones it gave, "<name>\t<evidence>".
+            They have to be the same. An operation that declares none is refused, unless it is a
+            self-test, whose proof is that its change is found
+  away      "<from>\t<to>\t<evidence>": when a restart of the router took it away. Only this excuses
+            an interruption, and only with the proof "rebooted" (or in a self-test)
+  reported  "<status>\t<message>": a command that ended with an error and said why
+  allow     "<pattern>\t<reason>": changes the operation is meant to make
+  known     "<pattern>\t<ticket and reason>[\t<count>|\tsometimes]": recorded failures. Each must still be
+            there, as often as recorded (once without a count): a run without it fails like one with a
+            new failure, so that the record stays true. "sometimes" may be missing
+  want      as allow, for a self-test: changes that must be found
 
-It compares meaning. Left out, because they change while nothing does: nftables handles and
-counters, lease expiry times, IPv6 lifetimes, and the order in which the kernel, nft, ubus or a
-directory lists things. The order of the rules in an nftables chain is kept: it decides what a
-packet meets. Everything else that differs is printed with what changed, one line per change.
-A source that could not be read, or an office that did not work before the operation, fails.
+A pattern has to match all of "<category> <item>" or all of "<category> <item>: <what changed>".
+* matches anything, <n> a number, <2-7.5> a number in that range. What a pattern may not do:
+  - a known failure is one exact symptom: with a * it needs a count, and for an interruption, a
+    broken connection, an answer to the DNS probe or an error message it is the whole line, without *;
+    the numbers of the first three are ranges
+  - allow cannot excuse an interruption, a broken connection or an error message
+  - a loss (gone, not running, no answer) is covered only by a pattern that says so
+  - nothing excuses a source that was not read, a missing proof, a failed operation, a probe that gets
+    no answers at the end, or a restart of the router without the proof "rebooted"
+A pattern that breaks this fails the run.
+
+It compares meaning. Left out is what was seen to change while nothing does: counters, timers and
+lifetimes that run down, nftables handles, UDP sockets that go away by themselves (sockets.py), and the
+order in which the kernel, nft, ubus or a directory lists things. The order of the rules in an nftables
+chain is kept: it decides what a packet meets. Everything else that differs is printed with what
+changed, one line per change. An office that did not work before the operation fails.
 
 The last line is VERDICT PASS, VERDICT KNOWN (only the recorded failures, all of them) or VERDICT
 FAIL. Exit 1 for FAIL, else 0.
@@ -27,15 +43,26 @@ import os
 import re
 import sys
 
-ASKERS = ("dnsmasq", "AdGuardHome", "mosdns", "clash", "ntpd")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sockets import query_ports  # noqa: E402
+
 GAP_LIMIT = float(os.environ.get("OFFICE_GAP_LIMIT", "0.5"))
 # the categories of the router's own state, by section of collect.sh
 CATEGORIES = ("interface", "address", "route", "policy-rule", "nft", "process", "lease", "config",
               "file", "listener", "sysctl", "package", "clash")
+# every section collect.sh writes: one that is missing, failed or empty, or that is not in this
+# list, is unread, whether or not a category below uses it
+SECTIONS = ("boot", "link", "addr", "route4", "route6", "rule4", "rule6", "nft", "nfttables", "services",
+            "procs", "leases", "uci", "files", "listen", "ports", "sysctl", "packages", "clash", "disk")
+MAY_BE_EMPTY = ("leases",)
+# a probe notices a dead connection after 15 s of silence and then connects again: an interruption
+# that began while the router was away may show this much later
+AWAY_TAIL = 20
 # what the office must look like before an operation: a broken office compares equal to itself
 SHAPE = {
     "clash openclash mode": r"rule",
     "clash openclash selection of PROXY": r"exit-A",
+    "clash openclash exit": r"exit=203\.0\.113\.201",
     "lease client printer": r"ip=192\.0\.2\.20 .*dns=192\.0\.2\.1 .*",
     "lease client laptop": r"ip=192\.0\.2\.1\d\d .*dns=192\.0\.2\.1 .*",
     "lease client lab": r"ip=198\.51\.100\.1\d\d .*dns=203\.0\.113\.210 .*",
@@ -96,13 +123,13 @@ def sections(text):
     return out
 
 
-def section(secs, name, may_be_empty=False):
+def section(secs, name):
     if name not in secs:
         raise Unread("section %s is missing or cut short" % name)
     rc, text = secs[name]
     if rc:
         raise Unread("its command failed (rc=%d)" % rc)
-    if not text.strip() and not may_be_empty:
+    if not text.strip() and name not in MAY_BE_EMPTY:
         raise Unread("its command printed nothing")
     return text
 
@@ -118,22 +145,32 @@ def drop(d, *keys):
     return {k: v for k, v in d.items() if k not in keys}
 
 
+def lifetime(v):
+    """how long something lives runs down; whether it ends does not"""
+    return "forever" if v in (None, 4294967295) else "limited"
+
+
 def short(v):
     return v if isinstance(v, str) else json.dumps(v, sort_keys=True)
 
 
 # --- one reader per category: {item: value}, a value that is a list is compared line by line ----
 
+# the timers of a bridge and its ports: what is left of them, not how they are set
+TIMERS = ("hello_timer", "tcn_timer", "topology_change_timer", "gc_timer", "message_age_timer",
+          "forward_delay_timer", "hold_timer")
+
+
 def interface(s):
     out = {}
     for l in as_json(s, "link"):
         if not l:
             continue
-        d = drop(l, "stats", "stats64", "ifname", "txqlen", "num_tx_queues", "num_rx_queues")
+        d = drop(l, "stats", "stats64", "ifname")
         for info in d.get("linkinfo", {}).values():
             if isinstance(info, dict):
-                for k in [k for k in info if "timer" in k]:
-                    del info[k]     # bridge timers count down
+                for k in TIMERS:
+                    info.pop(k, None)
         out[l["ifname"]] = ["%s=%s" % (k, short(v)) for k, v in sorted(d.items())]
     return out
 
@@ -142,7 +179,7 @@ def address(s):
     out = {}
     for l in as_json(s, "addr"):
         if l:
-            out[l["ifname"]] = sorted(short(drop(a, "valid_life_time", "preferred_life_time"))
+            out[l["ifname"]] = sorted(short(dict(a, **{k: lifetime(a.get(k)) for k in ("valid_life_time", "preferred_life_time")}))
                                       for a in l.get("addr_info", []))
     return out
 
@@ -151,9 +188,7 @@ def route(s):
     out = {}
     for fam in ("route4", "route6"):
         for r in as_json(s, fam):
-            if r.get("type") == "multicast" and r.get("dst", "").startswith("ff"):
-                continue
-            r = drop(r, "expires", "cache", "used", "error")
+            r = dict(r, **({"expires": "limited"} if "expires" in r else {}))
             k = "IPv%s table %s %s%s" % (fam[-1], r.get("table", "main"), r["dst"],
                                          " dev " + r["dev"] if "dev" in r else "")
             out.setdefault(k, []).append(short(drop(r, "dst", "table")))
@@ -247,10 +282,12 @@ def process(s):
 
 def lease(s):
     out = {}
-    for l in section(s, "leases", may_be_empty=True).split("\n"):
+    for l in section(s, "leases").split("\n"):
         f = l.split()
-        if f and f[0] != "duid":
-            out["of %s" % f[1]] = "%s name %s client id %s" % (f[2], f[3], f[4])
+        if f and f[0] == "duid":
+            out["server id"] = f[1]
+        elif f:     # an expiry of 0 is a lease without an end
+            out["of %s" % f[1]] = "%s name %s client id %s%s" % (f[2], f[3], f[4], " for ever" if f[0] == "0" else "")
     return out
 
 
@@ -270,18 +307,24 @@ def files(s):
     return {f: h for h, f in (l.split(None, 1) for l in section(s, "files").split("\n"))}
 
 
-def listener(s):
-    out = {}
+def listener(s, watched=None):
+    """every listening socket. A UDP socket on a port the kernel hands out may be a query under way
+    or a service: sockets.py watched which of them went away by themselves. Without its word (None,
+    between the two snapshots before the operation) they are left out"""
+    out, high = {}, query_ports(section(s, "listen"), section(s, "ports"))
     for l in section(s, "listen").split("\n"):
         f = l.split()
         if not f or f[0][:3] not in ("tcp", "udp"):
             continue
         port = f[3].rsplit(":", 1)[1]
-        who = l.split("/", 1)[1].split()[0] if re.search(r"\d+/\S", l) else "?"
-        # a UDP socket of these on an ephemeral port is a query or a connection under way
-        if f[0].startswith("udp") and port.isdigit() and int(port) >= 32768 and who in ASKERS:
-            continue
-        out["%s %s" % (f[0], f[3])] = who
+        if f[0].startswith("udp") and port in high:
+            if watched is None:
+                continue
+            if port not in watched:
+                raise Unread("nobody watched whether UDP port %s is a listener" % port)
+            if watched[port] == "passing":
+                continue
+        out["%s %s" % (f[0], f[3])] = l.split("/", 1)[1].split()[0] if re.search(r"\d+/\S", l) else "?"
     return out
 
 
@@ -289,7 +332,7 @@ def sysctl(s):
     out = {}
     for l in section(s, "sysctl").split("\n"):
         k, _, v = l.partition(" = ")
-        if not re.search(r"nf_conntrack_count$|\.stable_secret$|random|tcp_fastopen_key|\.route\.flush$", k):
+        if not re.search(r"nf_conntrack_count$", k):
             out[k] = v
     return out
 
@@ -305,6 +348,9 @@ def clash(s):
         if len(f) < 3:
             out["%s API" % f[0]] = f[1] if len(f) > 1 else ""
             continue
+        if f[1] == "exit":
+            out["%s exit" % f[0]] = f[2]
+            continue
         try:
             d = json.loads(f[2])
         except ValueError:
@@ -316,8 +362,7 @@ def clash(s):
         else:
             if "mode" not in d:
                 raise Unread("%s configs has no mode" % f[0])
-            for k in ("mode", "allow-lan", "ipv6", "port", "socks-port", "redir-port", "tproxy-port", "mixed-port"):
-                out["%s %s" % (f[0], k)] = short(d.get(k))
+            out.update(("%s %s" % (f[0], k), short(v)) for k, v in d.items())
     return out
 
 
@@ -326,19 +371,27 @@ READERS = {"interface": interface, "address": address, "route": route, "policy-r
            "listener": listener, "sysctl": sysctl, "package": package, "clash": clash}
 
 
-def snapshot(router_text, clients):
-    """-> ({category: {item: value}}, {category: reason it could not be read})"""
+def snapshot(router_text, clients, watched=None):
+    """-> ({category: {item: value}}, {category or section: reason it could not be read})"""
     data, unread = {}, {}
     secs = sections(router_text)
     if not router_text.rstrip().endswith("=== done"):
         unread["router"] = "collect.sh did not finish"
+    for name in SECTIONS:
+        try:
+            section(secs, name)
+        except Unread as e:
+            unread["section " + name] = str(e)
+    for name in set(secs) - set(SECTIONS):
+        unread["section " + name] = "compare.py does not know it"
     for cat in CATEGORIES:
         try:
-            data[cat] = READERS[cat](secs)
+            data[cat] = READERS[cat](secs, watched) if cat == "listener" else READERS[cat](secs)
         except Unread as e:
             unread[cat] = str(e)
         except (KeyError, IndexError, ValueError, TypeError, AttributeError) as e:
             unread[cat] = "cannot be parsed: %s %s" % (type(e).__name__, e)
+    data["boot"] = {"router": secs.get("boot", (1, ""))[1]}
     for cat, items in clients.get("results", {}).items():
         data.setdefault(cat, {}).update(items)
     for l in clients.get("unread", ["clients.json has no list of unread checks"]):
@@ -349,20 +402,22 @@ def snapshot(router_text, clients):
 # --- comparing ---------------------------------------------------------------------------------
 
 def changes(a, b):
-    """-> [(category, item, what changed)]"""
+    """-> [(category, item, what changed)], in full: only what is printed is clipped"""
     out = []
     for cat in sorted(set(a) | set(b)):
         x, y = a.get(cat, {}), b.get(cat, {})
         for item in sorted(set(x) | set(y)):
             if item not in y:
-                out.append((cat, item, "gone (was: %s)" % clip(x[item])))
+                out.append((cat, item, "gone (was: %s)" % flat(x[item])))
             elif item not in x:
-                out.append((cat, item, "new: %s" % clip(y[item])))
+                out.append((cat, item, "new: %s" % flat(y[item])))
             elif x[item] != y[item]:
-                if isinstance(x[item], list):
+                if cat == "process" and isinstance(x[item], list):
+                    out.append((cat, item, "%d -> %d, %d of them new" % (len(x[item]), len(y[item]), len(set(y[item]) - set(x[item])))))
+                elif isinstance(x[item], list):
                     out += [(cat, item, w) for w in line_changes(x[item], y[item], cat == "nft")]
                 else:
-                    out.append((cat, item, "%s -> %s" % (clip(x[item]), clip(y[item]))))
+                    out.append((cat, item, "%s -> %s" % (x[item], y[item])))
     return out
 
 
@@ -375,22 +430,25 @@ def line_changes(x, y, nft_rules):
     out = []
     for op, i, j, k, n in difflib.SequenceMatcher(None, [plain(l) for l in x], [plain(l) for l in y], False).get_opcodes():
         if op == "equal":
-            out += ["%s leaves out the other instances' sources: %s" % ("now" if p == plain(p) else "no longer", clip(plain(p)))
+            out += ["%s leaves out the other instances' sources: %s" % ("now" if p == plain(p) else "no longer", plain(p))
                     for p, q in zip(x[i:j], y[k:n]) if p != q]
         else:
-            out += ["removed: " + clip(l) for l in x[i:j]] + ["added: " + clip(l) for l in y[k:n]]
+            out += ["removed: " + l for l in x[i:j]] + ["added: " + l for l in y[k:n]]
     return out
 
 
+def flat(v):
+    return "; ".join(v) if isinstance(v, list) else str(v)
+
+
 def clip(v):
-    v = "; ".join(v) if isinstance(v, list) else str(v)
-    return v if len(v) < 240 else v[:240] + "..."
+    return v if len(v) < 400 else v[:400] + "..."
 
 
 def rebuilt_tables(before, after):
     """tables that were deleted and made again: harmless to meaning, worth knowing"""
     def read(t):
-        return dict(re.findall(r"^table (\S+ \S+).*# handle (\d+)", sections(t).get("nfttables", (1, ""))[1], re.M))
+        return dict(re.findall(r"^table (\S+ \S+).*# handle (\d+)", section(sections(t), "nfttables"), re.M))
     a, b = read(before), read(after)
     return sorted(t for t in a if t in b and a[t] != b[t])
 
@@ -406,77 +464,170 @@ def longest_gap(rx, start, end):
 
 
 def probe_report(probes, marks, limit):
-    """-> ([change], [table line])"""
+    """-> ([(category, name, what, first moment, last moment)], [table line]); moments in seconds from
+    the start of the operation. Every silence above the limit is one line, and so is every kind of
+    broken connection. A probe without answers at its end is "lost", which nothing excuses."""
     out, table = [], []
-    op, done = marks["op"], marks["settled"]
+    op = marks["op"]
     for name, p in sorted(probes.items()):
-        rx = sorted(p["rx"])
+        rx, end = sorted(p["rx"]), p["end"]
         quiet, _ = longest_gap(rx, p["start"] + 1, op) if rx else (float("inf"), 0)
-        gap, at = longest_gap(rx, op, done) if rx else (float("inf"), op)
-        breaks = [b for b in p["breaks"] if op <= b[0]]    # a probe notes one only until it is stopped
-        early = [b for b in p["breaks"] if b[0] < op]
+        gap, at = longest_gap(rx, op, end) if rx else (float("inf"), op)
+        breaks = [(t - op, why) for t, why in p["breaks"] if t >= op]
+        early = len(p["breaks"]) - len(breaks)
+        usual = {a for t, a in p["answers"] if t < op}
         table.append((name, quiet, gap, at - op, p["sent"], len(rx), breaks))
-        if not rx or quiet > limit or early:
-            out.append(("unread", "probe " + name, "it was not steady before the operation: gap %.2f s, %d breaks" % (quiet, len(early))))
+        if not rx or quiet > limit or early or len(usual) > 1:
+            out.append(("unread", "probe " + name, "it was not steady before the operation: gap %.2f s, %d breaks, %d answers"
+                        % (quiet, early, len(usual)), 0, 0))
             continue
-        if gap > limit:
-            end = " and had not come back at the end" if not any(t > at for t in rx) else ""
-            out.append(("gap", name, "%.2f s without an answer, from %+.1f s%s" % (gap, at - op, end)))
-        if breaks and p["kind"] != "connect":
-            out.append(("broken", name, "the connection broke %dx, first at %+.1f s: %s" % (len(breaks), breaks[0][0] - op, breaks[0][1])))
-        elif breaks:
-            out.append(("broken", name, "%d new connections failed, first at %+.1f s: %s" % (len(breaks), breaks[0][0] - op, breaks[0][1])))
-        if len(p["answers"]) > 1:
-            out.append(("dns", "answers to the probe " + name, "changed while it ran: " + " | ".join(p["answers"])))
+        points = [max([t for t in rx if t <= op] or [op])] + [t for t in rx if t > op]
+        for a, b in zip(points, points[1:]):
+            if b - a > limit:
+                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, a - op), a - op, b - op))
+        if end - points[-1] > limit:
+            out.append(("lost", name, "no answer from %+.1f s until the end, %.1f s later" % (points[-1] - op, end - points[-1]), 0, 0))
+        for why in sorted({w for _, w in breaks}):
+            ts = [t for t, w in breaks if w == why]
+            out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why), ts[0], ts[-1]))
+        for t, a in p["answers"]:
+            if t >= op and a not in usual:
+                out.append(("dns", "answers to the probe " + name, "%s, first at %+.1f s" % (a, t - op), t - op, t - op))
     return out, table
+
+
+def while_away(event, away):
+    """the reason when an interruption began while the router was away for a proven restart"""
+    _, _, _, first, last = event
+    return next((why for a, b, why in away if a - 0.5 <= first <= b + AWAY_TAIL and last <= b + 2 * AWAY_TAIL), None)
 
 
 # --- verdict -----------------------------------------------------------------------------------
 
+NUMBER = r"[-+]?\d+(?:\.\d+)?"
+PLACEHOLDER = re.compile(r"(\*|<n>|<[\d.]+-[\d.]+>)")
+TRAFFIC = ("gap ", "broken ", "dns answers to the probe ")
+# something is not there any more: only a pattern with one of these words covers that
+LOSS = ("gone", "-> 0", "not running", "no-answer", "no answer", "no connection", "no lease", "no advertisement", "no address",
+        "empty answer", "connection broke", "SERVFAIL", "NXDOMAIN", "REFUSED")
+# what nothing excuses
+NEVER = ("unread ", "lost ", "proof ", "boot ", "operation status")
+
+
+class Pattern:
+    def __init__(self, line):
+        self.text, _, rest = line.partition("\t")
+        self.why, _, self.times = rest.partition("\t")
+        self.ranges, rx = [], ""
+        for part in PLACEHOLDER.split(self.text):
+            if part == "*":
+                rx += ".*"
+            elif part == "<n>":
+                rx += NUMBER
+            elif PLACEHOLDER.fullmatch(part):
+                self.ranges.append([float(x) for x in part[1:-1].split("-")])
+                rx += "(%s)" % NUMBER
+            else:
+                rx += re.escape(part)
+        self.rx = re.compile(rx + r"\Z", re.S)
+
+    def _fits(self, text):
+        m = self.rx.match(text)
+        return bool(m) and all(lo <= float(g) <= hi for g, (lo, hi) in zip(m.groups(), self.ranges))
+
+    def match(self, item, what=None):
+        if what is None:
+            return self._fits(item)
+        if is_loss(what) and not any(w in self.text for w in LOSS):
+            return False
+        return self._fits("%s: %s" % (item, what)) or self._fits(item)
+
+    def refused(self, kind):
+        """why this pattern may not be used, or None"""
+        t = self.text
+        if kind == "want":
+            return None
+        if t.startswith(NEVER):
+            return "nothing excuses this"
+        if kind == "allow":
+            if t.startswith(TRAFFIC) or t.startswith("operation "):
+                return "only a proven restart of the router excuses an interruption, and only a known failure an error"
+            return "it matches everything" if t.split(" ")[0].strip("*") == "" else None
+        if t.split(" ")[0].strip("*") == "":
+            return "it has to name a category"
+        if t.startswith(TRAFFIC + ("operation ",)):
+            if "*" in t or ": " not in t:
+                return "a known interruption or error is the whole line, without *"
+            if "<n>" in t and not t.startswith("operation "):
+                return "a known interruption gives its measured times as ranges"
+        elif "*" in t and not self.times.isdigit():
+            return "with a * it needs the count of what it matches"
+        return None
+
+
+def is_loss(what):
+    return what.startswith("gone (was: ") or bool(re.match(r"\d+ -> 0, ", what)) or "-> no address" in what or what.endswith(LOSS)
+
+
 def patterns(text):
-    out = []
-    for l in text.split("\n"):
-        if l.strip():
-            pat, _, why = l.partition("\t")
-            out.append((pat, why, re.compile(".*".join(re.escape(x) for x in pat.split("*")) + r"\Z", re.S)))
-    return out
+    return [Pattern(l) for l in text.split("\n") if l.strip()]
 
 
 def verdict(found, unread, allow, want, known=()):
     """-> (ok, [line])"""
-    lines, bad, used, still = [], [], set(), set()
+    lines, bad, used, still = [], [], set(), {}
+    refused = [("pattern \"%s\"" % p.text, "refused: " + p.refused(kind)) for kind, ps in (("allow", allow), ("known", known), ("want", want))
+               for p in ps if p.refused(kind)]
+    allow, known = ([p for p in ps if not p.refused(k)] for k, ps in (("allow", allow), ("known", known)))
     for cat, item, what in found:
         text = "%s %s" % (cat, item)
-        was = [k for k in known if k[2].match(text) or k[2].match("%s: %s" % (text, what))]
-        if was:
-            still.update(k[0] for k in was)
-            lines.append("KNOWN      %s: %s   [%s]" % (text, what, was[0][1].replace("\t", ", ")))
+        if text.startswith(NEVER):
+            bad.append((text, what))
             continue
-        hit = next((a for a in allow if a[2].match(text) or a[2].match("%s: %s" % (text, what))), None)
+        was = [k for k in known if k.match(text, what)]
+        if was:
+            still[was[0].text] = still.get(was[0].text, 0) + 1
+            lines.append("KNOWN      %s: %s   [%s]" % (text, clip(what), was[0].why))
+            continue
+        hit = next((a for a in allow if a.match(text, what)), None)
         if hit:
-            used.add(hit[0])
-            lines.append("expected   %s: %s   [%s]" % (text, what, hit[1]))
+            used.add(hit.text)
+            lines.append("expected   %s: %s   [%s]" % (text, clip(what), hit.why))
         else:
             bad.append((text, what))
-    bad += [("unread " + k, v) for k, v in sorted(unread.items())]
-    for pat, why, _ in allow:
-        if pat not in used:
-            lines.append("note       nothing matched the expected change \"%s\" (%s)" % (pat, why))
-    gone = ["GONE       the known failure \"%s\" is no longer there (%s)" % (pat, why)
-            for pat, why, _ in known if pat not in still and not why.endswith("\tsometimes")]
+    bad += [("unread " + k, v) for k, v in sorted(unread.items())] + refused
+    lines += ["note       nothing matched the expected change \"%s\" (%s)" % (p.text, p.why) for p in allow if p.text not in used]
+    gone = []
+    for p in known:
+        n, recorded = still.get(p.text, 0), int(p.times) if p.times.isdigit() else 1
+        if p.times == "sometimes" and n <= 1 or n == recorded:
+            continue
+        gone.append("GONE       the known failure \"%s\" is %s (%s)" % (p.text, "no longer there" if not n else
+                    "there %d times, not %d" % (n, recorded), p.why))
     if not want:
-        lines += ["CHANGED    %s: %s" % b for b in bad] + gone
+        lines += ["CHANGED    %s: %s" % (t, clip(w)) for t, w in bad] + gone
         return not bad and not gone, lines
-    ok = True
-    for pat, why, rx in want:
-        hits = [b for b in bad if rx.match(b[0])]
+    ok = not gone
+    for p in want:
+        hits = [b for b in bad if p.match(b[0])]
         ok &= bool(hits)
-        lines += ["caught     %s: %s" % h for h in hits] or ["MISSED     \"%s\" was not found (%s)" % (pat, why)]
-    for b in bad:
-        if not any(rx.match(b[0]) for _, _, rx in want):
+        lines += ["caught     %s: %s" % (t, clip(w)) for t, w in hits] or ["MISSED     \"%s\" was not found (%s)" % (p.text, p.why)]
+    for t, w in bad:
+        if not any(p.match(t) for p in want):
             ok = False
-            lines.append("CHANGED    %s: %s   [not what this self-test changed]" % b)
-    return ok, lines
+            lines.append("CHANGED    %s: %s   [not what this self-test changed]" % (t, clip(w)))
+    return ok, lines + gone
+
+
+def check_proof(declared, given, selftest):
+    """-> [(category, item, what)]: did the operation prove that it happened?"""
+    out = [("proof", n, "the operation gave no evidence for it") for n, e in given if not e.strip()]
+    names = [n for n, _ in given]
+    if not declared and not selftest:
+        out.append(("proof", "missing", "refused: the operation does not say how it proves that it happened (proves ...)"))
+    elif names != declared:
+        out.append(("proof", "missing", "the operation has to prove \"%s\", and proved \"%s\"" % (" ".join(declared), " ".join(names))))
+    return out
 
 
 def check_shape(data):
@@ -496,7 +647,8 @@ def load(d):
         clients = json.loads(read(os.path.join(d, "clients.json")))
     except ValueError:
         clients = {}
-    return read(os.path.join(d, "router.txt")), clients
+    watched = dict(l.split() for l in read(os.path.join(d, "sockets")).split("\n") if len(l.split()) == 2)
+    return read(os.path.join(d, "router.txt")), clients, watched
 
 
 def main(d, steady_only=False):
@@ -507,6 +659,8 @@ def main(d, steady_only=False):
         except OSError:
             return ""
     before, after = load(os.path.join(d, "before")), load(os.path.join(d, "after"))
+    if steady_only:
+        before, after = before[:2], after[:2]
     a, ua = snapshot(*before)
     b, ub = snapshot(*after)
     unread = {"%s (before)" % k: v for k, v in ua.items()}
@@ -520,28 +674,51 @@ def main(d, steady_only=False):
         if k.endswith(" API") and v != "disabled":
             unread["clash %s (before)" % k] = v
     found = [(t.split(" ", 1)[0], t.split(" ", 1)[1], w) for t, w in found] + changes(a, b)
-    table = []
+    table, lines = [], []
     if not steady_only:
+        want = text("want").strip()
+        given = [(l.split("\t", 1) + [""])[:2] for l in text("proof").split("\n") if l.strip()]
+        found += check_proof(text("proves").split(), given, want)
+        restarted = [e for n, e in given if n == "rebooted"]
+        if restarted:
+            if a["boot"] == b["boot"]:
+                found.append(("proof", "rebooted", "both snapshots are from the same boot"))
+            found = [f for f in found if f[0] != "boot"]
+            lines.append("expected   boot router: %s   [the operation restarts it]" % restarted[-1])
+        for l in text("reported").split("\n"):
+            if l.strip():
+                found.append(("operation", "reported", "rc=%s: %s" % tuple((l.split("\t", 1) + [""])[:2])))
         try:
             probes = {}
             for p in sorted(glob.glob(os.path.join(d, "probes", "*.json"))):
                 with open(p) as f:
                     probes.update(json.load(f))
             marks = json.loads(text("marks"))
+            away = [(float(t0) - marks["op"], float(t1) - marks["op"], why) for t0, t1, why in
+                    (l.split("\t") for l in text("away").split("\n") if l.strip())] if restarted or want else []
             from probes import PROBES
             for n in PROBES:
                 if n not in probes:
                     unread["probe " + n] = "it left no result"
             more, table = probe_report(probes, marks, GAP_LIMIT)
-            found += more
-            if marks.get("rc"):
-                found.append(("operation", "status", "it failed (rc=%s)" % marks["rc"]))
-        except (ValueError, KeyError) as e:
+            for e in more:
+                why = while_away(e, away) if e[0] not in ("lost", "unread") else None
+                if why:
+                    lines.append("expected   %s %s: %s   [%s]" % (e[0], e[1], clip(e[2]), why))
+                else:
+                    found.append(e[:3])
+            if marks["rc"]:
+                found.append(("operation", "status", "it failed (rc=%s)%s" % (marks["rc"], {
+                    124: ": it did not end in time", 125: ": the router did not take a command", 126: ": the router restarted under it",
+                    127: ": the router lacks a command it uses"}.get(marks["rc"], ""))))
+        except (ValueError, KeyError, TypeError, IndexError) as e:
             unread["probes"] = "no readable result: %s %s" % (type(e).__name__, e)
-    ok, lines = verdict(found, unread, patterns(text("allow")), patterns(text("want")), patterns(text("known")))
+    ok, more = verdict(found, unread, patterns(text("allow")), patterns(text("want")), patterns(text("known")))
+    lines += more
     print("\n".join(lines))
-    for t in rebuilt_tables(before[0], after[0]):
-        print("note       nftables table %s was deleted and made again" % t)
+    if not any(k.startswith("section nfttables") for k in unread):
+        for t in rebuilt_tables(before[0], after[0]):
+            print("note       nftables table %s was deleted and made again" % t)
     if table:
         print("long-lived traffic (limit %.2f s):" % GAP_LIMIT)
         print("  %-44s %9s %9s %8s %6s %6s %s" % ("probe", "calm gap", "op gap", "from", "sent", "rcvd", "breaks"))
@@ -553,7 +730,7 @@ def main(d, steady_only=False):
     print("VERDICT %s: %d unexpected, %d expected%s%s" % (
         "FAIL" if not ok else "KNOWN" if n["KNOWN"] else "PASS", n["CHANGED"] + n["MISSED"] + n["GONE"], n["expected"],
         ", %d caught" % n["caught"] if text("want") else "",
-        ", %d known (%s)" % (n["KNOWN"], ", ".join(sorted({w.split()[0] for _, w, _ in patterns(text("known"))})))
+        ", %d known (%s)" % (n["KNOWN"], ", ".join(sorted({p.why.split()[0] for p in patterns(text("known"))})))
         if text("known") else ""))
     return 0 if ok else 1
 

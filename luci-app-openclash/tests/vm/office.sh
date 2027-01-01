@@ -6,6 +6,7 @@
 # all self-tests, "operations" all others. --package: the package to test, default the release
 # v0.48.002_p1. Exits 0 only if none failed; recorded known failures are counted apart, and one that
 # is gone is a failure. Logs: $OCVM_DIR/office-runs/<time>/.
+# --tests runs the tests of the check itself instead, without a VM.
 set -uo pipefail
 . "$(dirname "$0")/common-host.sh"
 PKG=$OCVM_DIR/dl/luci-app-openclash_0.48.002_p1_all.ipk JOBS=8 KEEP=0 OPS=()
@@ -16,9 +17,13 @@ while [ $# -gt 0 ]; do
       --jobs) JOBS=${2:-}; shift ;;
       --keep) KEEP=1 ;;
       --list) for o in $(list); do echo "$o: $(sed -n '1s/^# //p' "$VMD/office/ops/$o.sh")"; done; exit 0 ;;
+      --tests)
+         rc=0
+         for t in test_compare test_ops; do docker run --rm --label "$LABEL" -v "$SRC:/src:ro" "$IMAGE" python3 "/src/vm/office/$t.py" || rc=1; done
+         exit "$rc" ;;
       selftests) mapfile -t -O "${#OPS[@]}" OPS < <(list | grep '^selftest-') ;;
       operations) mapfile -t -O "${#OPS[@]}" OPS < <(list | grep -v '^selftest-') ;;
-      -*) sed -n '2,8s/^# //p' "$0"; exit 2 ;;
+      -*) sed -n '2,9s/^# //p' "$0"; exit 2 ;;
       *) [ -f "$VMD/office/ops/$1.sh" ] || { echo "no operation $1; --list prints them"; exit 2; }; OPS+=("$1") ;;
    esac
    shift
@@ -57,7 +62,7 @@ fails=0
       v=$(grep '^VERDICT FAIL' "$RUN/$o.log" | tail -1); v=${v:-$(grep -E '^VERDICT (PASS|KNOWN)' "$RUN/$o.log" | tail -1)}
       v=${v:-VERDICT FAIL: no result}
       echo "${v#VERDICT } [$o] $(sed -n '1s/^# //p' "$VMD/office/ops/$o.sh")"
-      grep -E '^(CHANGED|MISSED|GONE|caught) ' "$RUN/$o.log" | sed 's/^/     /'
+      grep -E '^(CHANGED|MISSED|GONE|caught) ' "$RUN/$o.log" | awk -v o="$o" '{ if (NR <= 40) print "     " $0 } END { if (NR > 40) print "     ... " NR - 40 " more in " o ".log" }'
    done
 } > "$RUN/summary.txt"
 cat "$RUN/summary.txt"

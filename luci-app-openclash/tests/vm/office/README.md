@@ -9,7 +9,7 @@ bash luci-app-openclash/tests/vm/office.sh                  # every operation an
 bash luci-app-openclash/tests/vm/office.sh install reboot   # some of them
 bash luci-app-openclash/tests/vm/office.sh --package <ipk>  # another package than v0.48.002_p1
 bash luci-app-openclash/tests/vm/office.sh --list
-python3 luci-app-openclash/tests/vm/office/test_compare.py  # the comparer's tests, no VM
+bash luci-app-openclash/tests/vm/office.sh --tests          # the tests of the check itself, no VM
 ```
 
 `OCVM_DIR` is the state directory, as for `up.sh`. Container names start with its last part, so
@@ -59,14 +59,20 @@ there is no Wi-Fi.
 | listener, sysctl, package, clash | listening sockets, network sysctls, installed packages, each instance's mode and group selection |
 | gap, broken | the long-lived traffic |
 
-Meaning is compared, not text. Not counted as a change: nftables handles and counters, lease expiry
-times, IPv6 lifetimes, and the order of tables, chains, set elements, leases and routes. The order
-of the rules inside a chain counts, because it decides what happens to a packet. A table that was
-deleted and made again with the same content is printed as a note. All other differences are
-printed, one line each, and fail the check.
+Meaning is compared, not text. Left out is only what was seen to change while nothing does: nftables
+handles and counters, the time left of leases, addresses, routes and bridge timers, the number of
+tracked connections, and the order of tables, chains, set elements, leases and routes. Whether something expires at all is compared, and
+so are queue lengths and the order of the rules inside a chain. A UDP socket on a port of the kernel's
+own range can be a DNS query or a service; `inside/sockets.py` watches each one for up to 100 s, and only
+what goes away by itself is left out. A table that was deleted and made again with the same content is
+printed as a note. All other differences are printed, one line each, and fail the check.
 
-Three more things fail it:
+Six more things fail it, and nothing can excuse them:
 
+- **No proof.** The operation did not prove that it happened (below).
+- **A failed operation.** A command failed, did not end in time or could not be started.
+- **A probe without answers at the end.** An interruption may be known; one that lasts may not.
+- **A restart of the router** that the operation did not prove as its own.
 - **Unread.** A source that is missing, empty, cut short or whose command failed is `unread`, also
   when it is unread in both snapshots.
 - **An office that did not work before.** The first snapshot has to match `SHAPE` in
@@ -88,6 +94,7 @@ the DNS chain of the LAN for no more than 0.20 s (about 200 runs of the twelve p
 - an interruption longer than 0.5 s always fails the run, and is reported to about 0.05 s for UDP, DNS and new
   connections. TCP waits for its next retransmission, so an interruption of 1 s is reported as 1.5 to
   1.7 s on an open connection (`selftest-gap`);
+- every interruption above the limit is a line of its own, not only the longest;
 - a shorter one is visible in the printed table from about 0.1 s (0.2 s for the LAN's DNS chain), but
   does not fail the run;
 - a connection that is closed or reset fails the run however short it was.
@@ -98,27 +105,59 @@ An operation is a file in `ops/`. Its name is the name to run, its first line sa
 
 ```sh
 # an engineer suspended
+proves suspended                                           # the evidence op has to give; required
 allow "nft inet oc_office set blocked" "the engineer's address is blocked"   # meant to change
 prepare() { hot_install "$PACKAGE" && create_engineer; }   # before the first snapshot; optional
-op() { on_router 60 "oc-office suspend alice"; }           # between the two snapshots
+op() {                                                     # between the two snapshots
+   on_router 60 "oc-office suspend alice"
+   prove suspended vm "oc-office show alice | grep 'state: suspended'"
+}
 ```
 
-- It starts on a fresh office with stock OpenClash. `$PACKAGE` is the package under test,
-  `$RELEASE` the release v0.48.002_p1, `$STOCK` stock 0.48.002.
-- `op` returns when the operation is done. If it returns non-zero the run fails.
-- `on_router <seconds> <command>` runs a command on the router and returns its status. Other
-  helpers (`hot_install`, `instance2_add`, `reboot_router`, ...) are in `inside/lib.sh`.
-- `allow "<category> <item>" "<reason>"` names a change the operation is meant to make. The text is
-  what the report prints before the colon, and `*` matches anything. Allow only what the operation
-  is for. An interruption or a restarted service it is not for is a finding. `unread` cannot be
-  allowed.
-- `known "<category> <item>" "<ticket> <reason>"` records a failure that has a ticket. The run then
-  ends with `KNOWN` instead of `FAIL`, as long as it is still there: **when nothing matches a line any
-  more, the run fails** (`GONE`; so give what matters a line without a wildcard) until the line is removed, and anything else that changes fails it too. What an
-  operation returns is compared as `operation status`. `sometimes` is the same for what does not
-  happen in every run: it may be missing.
-- A self-test (`selftest-*.sh`) makes one deliberate change and uses `want` instead. It passes only
-  if each wanted change was found and nothing else was.
+It starts on a fresh office with stock OpenClash. `$PACKAGE` is the package under test, `$RELEASE` the
+release v0.48.002_p1, `$STOCK` stock 0.48.002. `prepare` and `op` run under `set -e`: the first
+command that fails ends them and fails the run. `inside/compare.py` enforces the rules below.
+
+**Proof.** `proves <name>...` lists what `op` has to prove, in order. An operation without it is
+refused, and one that gives other proofs fails. `prove <name> <command...>` gives one: the command
+has to succeed, and what it prints is the evidence. Read the evidence from the router after the fact; the status of the
+command that did the work is not evidence. These helpers of `inside/lib.sh` give it themselves:
+
+| helper | proves | evidence |
+|---|---|---|
+| `hot_install <ipk>`, `opkg_install <ipk> [option]`, `hot_rollback`, `install_with <ipk> <command...>` | `installed` | a new record of opkg with this version, and the package's file on the router |
+| `package_remove` | `removed` | opkg's record and the files are gone |
+| `instance2_add`, `instance2_restart`, `instance2_remove` | `instance-added`, `-restarted`, `-removed` | the core's process, and that its API answers |
+| `reboot_router` | `rebooted` | another boot id, then the office and instance 1 work |
+| `install_killed <ipk> [opkg]` | `install-cut` | opkg stopped while it replaces files, its record still the old one, then killed |
+| `install_power_cut <ipk>` | `install-cut` `rebooted` | the same, then the power cut and another boot id |
+| `fill_disk <mount> <file> <KiB left>`, `free_disk <mount> <file>` | `disk-full`, `disk-freed` | the free space, and that the file was there until then |
+
+**Commands on the router.** `on_router <seconds> <command>` runs one detached from ssh and returns its
+status; 124 is a timeout, 125 a command that could not be started, 126 a router that restarted, 127 a command the router does not have (its busybox has no `pkill`, `stat` or `usleep`, and `sleep` takes whole seconds only). `vm
+<command>` is plain ssh.
+
+**Changes that are meant.** `allow "<category> <item>" "<reason>"`. The text is what the report prints
+before the colon, or all of it; `*` matches anything and `<n>` a number. Allow only what the operation is
+for.
+  - It never covers a loss: that something is gone or does not run has to be in the pattern (`...: gone*`).
+    So an allowance for a restarted service (`allow_replaced "<service>/*" "<reason>"`) requires that it runs again.
+  - It cannot cover an interruption or a broken connection. Only `reboot_router` and
+    `install_power_cut` excuse one, for as long as the router was proven to be away.
+
+**Known failures.** `known "<category> <item>: <what changed>" "<ticket> <reason>" [<count>]` records a failure
+that has a ticket. The run then ends with `KNOWN` instead of `FAIL`, as long as it is there, exactly as
+often (once without a count). **When it is gone the run fails** (`GONE`) until the line is removed.
+  - It is one exact symptom. With a `*` it needs the count.
+  - For `gap`, `broken` and the answers to the DNS probe it is the whole line without `*`, with the measured numbers as ranges:
+    `gap tcp through Clash: <15-20> s without an answer, from <0-3> s`.
+  - For a command that is known to end with an error, put `reports` in front of it:
+    `reports on_router 60 "..."`. Its status and last line are then `operation reported: rc=1: <line>`, which has to be a
+    known failure. A timeout never is.
+  - `sometimes` is the same for one exact line that does not appear in every run.
+
+**Self-tests** (`selftest-*.sh`) make one deliberate change and use `want` instead of `proves`. One passes
+only if each wanted change was found and nothing else was.
 
 A new kind of state (another daemon's, another table's) goes into `collect.sh` as a section and into
-`compare.py` as a reader, with a self-test.
+`compare.py` as a reader (and into its `SECTIONS`), with a self-test.

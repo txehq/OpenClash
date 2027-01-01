@@ -20,18 +20,26 @@ OC_VM_MEM=${OC_VM_MEM:-1024}
 
 created() { grep -qxF "$1" "$OCVM_DIR/.created" 2>/dev/null || echo "$1" >> "$OCVM_DIR/.created"; }
 
-# fetch_pins <pins file>: every download it lists, in $OCVM_DIR/dl, checked by sha256
+# fetch_pins <pins file>: every download it lists, in $OCVM_DIR/dl, checked by sha256. Succeeds only
+# when it read the list and verified every line of it. Callers use "|| exit", which turns "set -e"
+# off in here: each step that can fail says so itself
 fetch_pins() {
-   local n=0 sum file url f got
-   while read -r sum file url; do
+   local list n=0 all=0 sum file url more f got
+   list=$(cat "$1") || { echo "cannot read the pins $1"; return 1; }
+   while read -r sum file url more; do
       case "$sum" in ''|'#'*) continue ;; esac
+      all=$((all + 1))
+      [[ "$sum" =~ ^[0-9a-f]{64}$ && "$file" != */* && "$url" == https://* && -z "$more" ]] || { echo "not a pin: $sum $file $url"; return 1; }
       f="$OCVM_DIR/dl/$file"
-      if [ -f "$f" ] && [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$sum" ]; then n=$((n + 1)); continue; fi
-      curl -fsSL --retry 8 --retry-all-errors --retry-delay 2 -o "$f.part" "$url" || { echo "download failed: $url"; return 1; }
-      got=$(sha256sum < "$f.part" | cut -d' ' -f1)
-      if [ "$got" != "$sum" ]; then echo "sha256 mismatch: $file: got $got, pinned $sum"; rm -f "$f.part"; return 1; fi
-      mv "$f.part" "$f"; n=$((n + 1))
-   done < "$1"
+      if [ -f "$f" ] && got=$(sha256sum < "$f") && [ "${got%% *}" = "$sum" ]; then n=$((n + 1)); continue; fi
+      # a transfer that stalls is tried again like one that fails
+      curl -fsSL --retry 8 --retry-all-errors --retry-delay 2 --speed-limit 1000 --speed-time 20 -o "$f.part" "$url" || { echo "download failed: $url"; return 1; }
+      got=$(sha256sum < "$f.part") || { echo "cannot read $f.part"; return 1; }
+      if [ "${got%% *}" != "$sum" ]; then echo "sha256 mismatch: $file: got ${got%% *}, pinned $sum"; rm -f "$f.part"; return 1; fi
+      mv "$f.part" "$f" || { echo "cannot put $file in place"; return 1; }
+      n=$((n + 1))
+   done <<< "$list"
+   [ "$all" -gt 0 ] && [ "$n" = "$all" ] || { echo "$n of $all pins of $1 verified"; return 1; }
    echo "$n files, every sha256 as pinned"
 }
 

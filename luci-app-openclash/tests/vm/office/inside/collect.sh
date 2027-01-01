@@ -38,6 +38,9 @@ clash_api() { # selection and mode of every instance, from the core's own API
       echo "$u proxies $(echo "$out" | tr -d '\n')"
       out=$(curl -sf -m 5 -H "Authorization: Bearer $sec" "http://127.0.0.1:$port/configs") || { echo "$u no-answer"; n=1; continue; }
       echo "$u configs $(echo "$out" | tr -d '\n')"
+      # where a connection given to this instance leaves from, whoever its clients are
+      port=$(uci -q get $u.config.mixed_port) sec=$(uci -q get "$u.@authentication[0].username"):$(uci -q get "$u.@authentication[0].password")
+      echo "$u exit $(curl -sf -m 8 -U "$sec" -x "http://127.0.0.1:$port" http://203.0.113.200/ || echo no connection)"
       n=1
    done
    [ "$n" = 1 ] || echo "no-instance"
@@ -49,6 +52,7 @@ sysctls() { # an unset stable_secret cannot be read; any other error is one
    echo "$o" | grep -E '^net\.(ipv4|ipv6|netfilter|bridge)\.'
 }
 
+sec boot cat /proc/sys/kernel/random/boot_id
 sec link ip -j -d link show
 sec addr ip -j addr show
 sec route4 ip -j -4 route show table all
@@ -63,6 +67,7 @@ sec leases cat /tmp/dhcp.leases
 sec uci uci show
 sec files files
 sec listen netstat -lntup
+sec ports cat /proc/sys/net/ipv4/ip_local_port_range /proc/net/udp /proc/net/udp6
 sec sysctl sysctls
 sec packages opkg list-installed
 sec clash clash_api
