@@ -184,11 +184,13 @@ vm "uci set oc-office.office.enabled=0; uci commit oc-office; /etc/init.d/oc-off
 snapshot /work/turned-off
 check "turned off, nothing of them is left" bash -c "diff <(sed '/^== uci/,/^== users/d' /work/installed) <(sed '/^== uci/,/^== users/d' /work/turned-off) | grep '^[<>]' | grep -vE '/etc/(config/oc-office|oc-office/)' | { ! grep .; }"
 check "two networks are made again" networks
+vm "cat /etc/config/oc-office" > /work/settings # for what follows
 vm "opkg remove openclash-office" > /work/remove1.log 2>&1
 snapshot /work/removed1
 check "removing the package takes them along, and the router is as before the install" same /work/before /work/removed1
 check "the flows through instance 1 never broke" flows
-vm "opkg install /tmp/office.ipk && uci set oc-office.office.enabled=1 && uci commit oc-office" > /work/install2.log 2>&1
+vm "opkg install /tmp/office.ipk" > /work/install2.log 2>&1
+vm "cat > /etc/config/oc-office; uci set oc-office.office.enabled=1; uci commit oc-office" < /work/settings
 
 echo "== fake: the same package on the pretend router"
 vm '/etc/init.d/oc-office stop; sleep 1; cp /usr/sbin/oc-officed /tmp/oc-officed.real
