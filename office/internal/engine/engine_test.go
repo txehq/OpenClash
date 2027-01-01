@@ -55,7 +55,9 @@ func (w *syncWriter) Write(p []byte) (int, error) {
 	return w.b.Write(p)
 }
 
-func open(t testing.TB, dir string, start bool) *rig {
+func open(t testing.TB, dir string, start bool) *rig { return openBoot(t, dir, start, "boot-1") }
+
+func openBoot(t testing.TB, dir string, start bool, boot string) *rig {
 	t.Helper()
 	st, err := store.Open(filepath.Join(dir, "state"))
 	if err != nil {
@@ -63,7 +65,7 @@ func open(t testing.TB, dir string, start bool) *rig {
 	}
 	r := &rig{t: t, st: st, router: fake.New(filepath.Join(dir, "world.json")), live: &live.Static{}, log: &bytes.Buffer{}}
 	r.router.AddControl()
-	r.e = engine.New(engine.Options{Store: st, Log: officelog.Open(filepath.Join(dir, "state", "log.jsonl"), time.Now),
+	r.e = engine.New(engine.Options{BootID: boot, Store: st, Log: officelog.Open(filepath.Join(dir, "state", "log.jsonl"), time.Now),
 		Config: config.Default(), Backends: r.router.Backends(), Live: r.live, Now: time.Now,
 		Logger: slog.New(slog.NewTextHandler(&syncWriter{b: r.log}, nil))})
 	if start {
@@ -375,10 +377,10 @@ func TestStepOrder(t *testing.T) {
 		}
 	}
 	record("stop", "Network.Block", "Instances.Stop")
-	record("start", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Network.Open")
-	record("reload", "Profiles.Import", "Network.Block", "Instances.Reload", "Rules.Apply", "Profiles.ExitIP", "Network.Open")
+	record("start", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Open")
+	record("reload", "Profiles.Import", "Network.Block", "Instances.Reload", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Open")
 	record("suspend", "Network.Block", "WiFi.Disable", "Instances.Stop")
-	record("resume", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Open")
+	record("resume", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Instances.Inspect", "Network.Open")
 	record("delete", "Network.Block", "WiFi.Delete", "Instances.Remove", "Network.Remove")
 }
 
@@ -745,7 +747,7 @@ func TestReboot(t *testing.T) {
 			i.Running = n == 10
 		}
 	})
-	r = open(t, dir, true)
+	r = openBoot(t, dir, true, "boot-2")
 	r.idle()
 	if !r.openNet(on) || r.openNet(off) {
 		t.Errorf("open: %v %v", r.openNet(on), r.openNet(off))
@@ -961,7 +963,7 @@ func TestReconcileChecksTheExit(t *testing.T) {
 	r := open(t, dir, true)
 	id := r.create("Alex", false)
 	r.close()
-	r = open(t, dir, false)
+	r = openBoot(t, dir, false, "boot-2")
 	r.e.RetryEvery = 20 * time.Millisecond
 	r.fail("Profiles.ExitIP", "no answer")
 	if err := r.e.Start(); err != nil {
@@ -1123,7 +1125,7 @@ func TestReconcileBlocksFirst(t *testing.T) {
 	r := open(t, dir, true)
 	r.create("Alex", false)
 	r.close()
-	r = open(t, dir, false)
+	r = openBoot(t, dir, false, "boot-2")
 	var mu sync.Mutex
 	var calls []string
 	r.router.Before = func(_ context.Context, call string, _ int) error {
@@ -1273,10 +1275,13 @@ func TestBusyStartIsReconciledLater(t *testing.T) {
 	r.router.Edit(func(w *fake.World) { w.Nets = nil })
 	started, goOn := make(chan struct{}), make(chan struct{})
 	var once sync.Once
+	var looks atomic.Int64
 	r.router.Before = func(_ context.Context, call string, _ int) error {
 		switch call {
-		case "Network.SetOfficeAccess":
-			<-started
+		case "Network.Inspect": // the look before the reconciliation
+			if looks.Add(1) == 2 {
+				<-started
+			}
 		case "Rules.Apply":
 			once.Do(func() { close(started); <-goOn })
 		}
@@ -1329,4 +1334,276 @@ func TestCompanyRollbackWithUnreadableRules(t *testing.T) {
 	if r.openNet(a) || r.st.Get().Engineers[a].Fault == "" {
 		t.Error("withdrawn company rules stay in force on an open network")
 	}
+}
+
+// ---- a restart of the daemon ----
+
+// crowd sets up three engineers with rules of both kinds.
+func (r *rig) crowd() (ids []string) {
+	for _, n := range []string{"Alex", "Blake", "Casey"} {
+		ids = append(ids, r.create(n, false))
+	}
+	op, err := r.e.SetCompanyRules("admin", 0, rule("company.example.com"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	if _, err := r.e.SetPersonal(ids[1], 0, rule("mine.example.com"), false); err != nil {
+		r.t.Fatal(err)
+	}
+	return ids
+}
+
+// calls lists what was called on the router since this daemon was made.
+func (r *rig) calls() (out []string) {
+	r.router.Edit(func(w *fake.World) { out = slices.Clone(w.Calls) })
+	return out
+}
+
+func (r *rig) call(name, id string) string {
+	return fmt.Sprintf("%s %d", name, r.st.Get().Engineers[id].Alloc.Instance)
+}
+
+func TestRestartLeavesHealthyEngineersAlone(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	ids := r.crowd()
+	r.close()
+	for range 2 { // the second restart may come while the first is still checking exits
+		r = open(t, dir, false)
+		ops := len(r.st.Get().Ops)
+		if err := r.e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids {
+			eventually(t, "the exit is checked again", func() bool { return slices.Contains(r.calls(), r.call("Profiles.ExitIP", id)) })
+		}
+		r.idle()
+		for _, c := range r.calls() {
+			name, _, _ := strings.Cut(c, " ")
+			if !slices.Contains([]string{"Network.SetOfficeAccess", "Network.Inspect", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP"}, name) {
+				t.Errorf("a restart called %s", c)
+			}
+		}
+		if n := len(r.st.Get().Ops); n != ops {
+			t.Errorf("%d new operations", n-ops)
+		}
+		r.consistent()
+		r.close()
+	}
+}
+
+func TestRestartBlocksOnlyWhoDoesNotMatch(t *testing.T) {
+	world := func(fn func(w *fake.World, i *fake.Instance, n *fake.Net)) func(*rig, string, string) {
+		return func(r *rig, _, id string) {
+			a := r.st.Get().Engineers[id].Alloc
+			r.router.Edit(func(w *fake.World) { fn(w, w.Instances[a.Instance], w.Nets[a.CIDR.String()]) })
+		}
+	}
+	unreadable := func(call string) func(*rig, string, string) {
+		return func(r *rig, _, id string) {
+			n := r.st.Get().Engineers[id].Alloc.Instance
+			var once sync.Once
+			r.router.Before = func(_ context.Context, c string, i int) (err error) {
+				if c == call && i == n {
+					once.Do(func() { err = errors.New("no answer") })
+				}
+				return err
+			}
+		}
+	}
+	for name, change := range map[string]func(r *rig, dir, id string){
+		"another process":      world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Starts++ }),
+		"no process":           world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Running = false }),
+		"other configuration":  world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Loaded++ }),
+		"other rules":          world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Rules.Personal = rule("odd.example.com") }),
+		"network gone":         world(func(w *fake.World, _ *fake.Instance, n *fake.Net) { n.VLAN = 999 }),
+		"network unreadable":   unreadable("Network.Inspect"),
+		"instance unreadable":  unreadable("Instances.Inspect"),
+		"core does not answer": unreadable("Instances.Healthy"),
+		"rules unreadable":     unreadable("Rules.InForce"),
+		"exit check fails":     unreadable("Profiles.ExitIP"),
+		"a fault before": func(r *rig, _, id string) {
+			_ = r.st.Update(func(s *store.State) error { s.Engineers[id].Fault = "reload failed"; return nil })
+		},
+		"personal rules unreadable": func(r *rig, dir, id string) {
+			if err := os.WriteFile(filepath.Join(dir, "state", "rules", id+".json"), []byte("{broken"), 0o600); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			r := open(t, dir, true)
+			ids := r.crowd()
+			r.close()
+			r = open(t, dir, false)
+			r.e.RetryEvery = 20 * time.Millisecond
+			change(r, dir, ids[1])
+			if err := r.e.Start(); err != nil {
+				t.Fatal(err)
+			}
+			block := r.call("Network.Block", ids[1])
+			if name != "exit check fails" && !slices.Contains(r.calls(), block) {
+				t.Errorf("not blocked when Start returns: %v", r.calls())
+			}
+			eventually(t, "blocked", func() bool { return slices.Contains(r.calls(), block) })
+			if name == "personal rules unreadable" {
+				eventually(t, "a fault", func() bool { return r.st.Get().Engineers[ids[1]].Fault != "" })
+				if r.openNet(ids[1]) {
+					t.Error("open with rules nobody can read")
+				}
+			} else if name != "network gone" {
+				eventually(t, "open again after the check", func() bool {
+					return r.openNet(ids[1]) && r.st.Get().Engineers[ids[1]].Fault == ""
+				})
+			}
+			for _, c := range r.calls() {
+				for _, other := range []string{ids[0], ids[2]} {
+					for _, call := range []string{"Network.Block", "Network.Open", "Instances.Start", "Instances.Stop", "Instances.Reload", "Rules.Apply"} {
+						if c == r.call(call, other) {
+							t.Errorf("another engineer: %s", c)
+						}
+					}
+				}
+			}
+			if !r.openNet(ids[0]) || !r.openNet(ids[2]) {
+				t.Error("another engineer is cut off")
+			}
+		})
+	}
+}
+
+// After a boot nobody counts as open, whatever the router says. The same when the boot id
+// cannot be read.
+func TestRebootBlocksEveryone(t *testing.T) {
+	for _, boot := range []string{"boot-2", ""} {
+		dir := t.TempDir()
+		r := open(t, dir, true)
+		ids := r.crowd()
+		r.close()
+		r = openBoot(t, dir, false, boot)
+		if err := r.e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		calls := r.calls()
+		r.idle()
+		for _, id := range ids {
+			if !slices.Contains(calls, r.call("Network.Block", id)) {
+				t.Errorf("boot %q: %s is not blocked when Start returns: %v", boot, id, calls)
+			}
+		}
+		r.consistent()
+	}
+}
+
+// killedDuring returns the files as they are while call runs for one engineer, which is what
+// a kill at that moment leaves.
+func killedDuring(t *testing.T, call string, act func(r *rig, id string)) (string, []string) {
+	t.Helper()
+	dir, left := t.TempDir(), t.TempDir()
+	r := open(t, dir, true)
+	ids := r.crowd()
+	n := r.st.Get().Engineers[ids[1]].Alloc.Instance
+	taken := make(chan struct{})
+	var once sync.Once
+	r.router.Before = func(_ context.Context, c string, i int) error {
+		if c == call && i == n {
+			once.Do(func() {
+				time.Sleep(100 * time.Millisecond) // the others finish their steps
+				if err := os.CopyFS(left, os.DirFS(dir)); err != nil {
+					t.Error(err)
+				}
+				close(taken)
+			})
+		}
+		return nil
+	}
+	act(r, ids[1])
+	<-taken
+	return left, ids
+}
+
+func TestKillInTheMiddleBlocksOnlyThatEngineer(t *testing.T) {
+	for name, c := range map[string]struct {
+		call string
+		act  func(r *rig, id string)
+	}{
+		"reload":                       {"Instances.Reload", func(r *rig, id string) { r.do(id, "reload") }},
+		"before the block of a reload": {"Profiles.Import", func(r *rig, id string) { r.do(id, "reload") }},
+		"follow": {"Follow.Copy", func(r *rig, id string) {
+			_, err := r.e.Begin(id, "follow_on", "admin", func(p *store.Engineer) error { p.Follow = true; return nil })
+			if err != nil {
+				t.Error(err)
+			}
+		}},
+		"company rules": {"Rules.Apply", func(r *rig, _ string) {
+			if _, err := r.e.SetCompanyRules("admin", 1, rule("two.example.com")); err != nil {
+				t.Error(err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, ids := killedDuring(t, c.call, c.act)
+			r := open(t, dir, true)
+			if !slices.Contains(r.calls(), r.call("Network.Block", ids[1])) {
+				t.Errorf("not blocked when Start returns: %v", r.calls())
+			}
+			r.idle()
+			for _, c := range r.calls() {
+				if c == r.call("Network.Block", ids[0]) || c == r.call("Network.Block", ids[2]) {
+					t.Errorf("another engineer: %s", c)
+				}
+			}
+			r.consistent()
+		})
+	}
+}
+
+// The list was set and then the router restarted, before the end was written.
+func TestRecoveredAccessListIsSetAgain(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, false)
+	list := []backend.AccessRule{{Address: "192.0.2.10", Protocol: "tcp", Port: 443}}
+	err := r.st.Update(func(s *store.State) error {
+		s.Ops["op_x"] = &store.Op{ID: "op_x", Kind: "office_access", State: store.Running, Attempt: 1, Created: time.Now(),
+			Access: &store.OfficeAccess{Rev: 1, Rules: list}, Steps: []store.Step{{Name: "set_access", State: store.Done}}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.want("op_x", store.Done)
+	r.router.Edit(func(w *fake.World) {
+		if !slices.Equal(w.Access, list) || r.st.Get().Access.Rev != 1 {
+			t.Errorf("in force %v, stored %v", w.Access, r.st.Get().Access)
+		}
+	})
+}
+
+// A stop that was accepted cuts off even when its progress cannot be written.
+func TestStopWithABrokenDisk(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	id := r.create("Alex", false)
+	var repair func()
+	var once sync.Once
+	r.st.Hook = func(p string) {
+		if p == "after write state.json" {
+			once.Do(func() { repair = breakDisk(t, dir) })
+		}
+	}
+	op := r.do(id, "stop")
+	eventually(t, "blocked", func() bool { return !r.openNet(id) })
+	repair()
+	r.want(op, store.Failed)
+	if _, err := r.e.Retry(id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	r.consistent()
 }

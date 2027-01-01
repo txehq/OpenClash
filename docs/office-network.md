@@ -43,6 +43,15 @@ crash or reboot the daemon goes on from the step that was cut off; every step ca
 An operation that ends with an open network starts over from its first step, because a reboot may
 have undone the earlier ones.
 
+A restart of the daemon interrupts nobody. Blocked and open are states of the kernel, so they hold
+while the daemon is down. When it starts it takes over what is there. An engineer stays online,
+untouched, when the kernel's boot id is the one their network was opened under, the network is open,
+the core is the same process with the same configuration, and the stored rules are in force. Only
+their exit is checked again, in the background, and only they are blocked if that fails. An engineer
+for whom something differs, cannot be read or was in the middle of a change is blocked until they
+have been checked. After a reboot that is everyone. The office allow-list is the one thing all
+share: if the daemon cannot set it, it blocks everyone, because nobody knows which list is in force.
+
 ## Numbering
 
 `/etc/config/oc-office`, section `office`:
@@ -92,8 +101,7 @@ have undone the earlier ones.
   rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
   scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
 - The real exit address is checked before a network is opened, after a reboot too. There the check
-  is repeated every minute until it passes. A restart of the daemon therefore cuts every engineer
-  off for the seconds this takes.
+  is repeated every minute until it passes.
 - No network is opened before the stored office allow-list is known to be in force.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.

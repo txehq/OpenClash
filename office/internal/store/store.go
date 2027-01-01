@@ -51,7 +51,16 @@ type Engineer struct {
 	Fault         string          `json:"fault,omitempty"`   // why an online engineer is unhealthy
 	Warning       string          `json:"warning,omitempty"` // e.g. the last refresh failed
 	LastOp        string          `json:"last_op,omitempty"`
+	Opened        *Opened         `json:"opened,omitempty"`
 	Created       time.Time       `json:"created"`
+}
+
+// Opened is what an engineer's network was opened on. A daemon that starts compares it with
+// what it finds.
+type Opened struct {
+	Boot    string `json:"boot"`
+	Process string `json:"process"`
+	Config  string `json:"config"`
 }
 
 // Operation and step states.

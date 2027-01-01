@@ -60,6 +60,7 @@ type Options struct {
 	Backends backend.Set
 	Live     live.Reader
 	Now      func() time.Time
+	BootID   string // of the kernel; empty when it cannot be read
 	Logger   *slog.Logger
 }
 
@@ -100,59 +101,6 @@ func again(op *store.Op) {
 	}
 }
 
-// Start continues the operations the last process left, then brings every engineer to
-// their recorded state: a reboot has removed the networks and stopped the instances.
-func (e *Engine) Start() error {
-	err := e.Store.Update(func(s *store.State) error {
-		for _, op := range s.Ops {
-			if op.State == store.Running && !isShared(op.Kind) {
-				again(op)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	var left sync.WaitGroup
-	for id, op := range e.Store.Get().Ops {
-		if op.State == store.Running {
-			left.Add(1)
-			e.wg.Add(1)
-			go func() { defer e.wg.Done(); defer left.Done(); e.run(id) }()
-		}
-	}
-	e.wg.Add(1)
-	go func() {
-		defer e.wg.Done()
-		left.Wait()
-		if e.ctx.Err() != nil || len(e.Backends.Missing()) > 0 {
-			return
-		}
-		if err := e.ensureAccess(e.ctx); err != nil { // open_network tries again
-			e.Logger.Error("the office allow-list could not be set", "error", e.scrub(err.Error()))
-		}
-		for id, eng := range e.Store.Get().Engineers {
-			kind := map[string]string{store.Online: "reconcile", store.Stopped: "keep_blocked", store.Suspended: "keep_blocked"}[eng.State]
-			if kind == "" {
-				if eng.State == store.Deleting { // its deletion failed and waits for a retry
-					e.blockLater(id, 0)
-				}
-				continue
-			}
-			if _, err := e.Begin(id, kind, "system", nil); err != nil {
-				e.Logger.Warn("not reconciled yet", "engineer", id, "reason", err.Error())
-				if kind == "reconcile" {
-					e.reconcileLater(id, true)
-				} else {
-					e.blockLater(id, e.RetryEvery)
-				}
-			}
-		}
-	}()
-	return nil
-}
-
 // reconcileLater repeats a failed reconciliation: after a reboot the internet connection may
 // come up later than this service. It gives way to anything else that happened meanwhile,
 // unless the first one did not even begin.
@@ -167,12 +115,15 @@ func (e *Engine) reconcileLater(engineer string, first bool) {
 				return
 			}
 			p := eng(e, engineer)
-			if p == nil || p.State != store.Online || !first && !strings.HasPrefix(p.Fault, "reconcile ") {
+			if p == nil || p.State != store.Online || !first && !strings.HasPrefix(p.Fault, "reconcile ") && !strings.HasPrefix(p.Fault, "recheck ") {
 				return
+			}
+			if first && e.mismatch(p) == "" {
+				return // something else has opened it properly
 			}
 			_, err := e.Begin(engineer, "reconcile", "system", nil)
 			var busy *Error
-			if err == nil || !errors.As(err, &busy) || busy.Code != "busy" {
+			if err == nil || errors.As(err, &busy) && busy.Code != "busy" {
 				return // when it fails again, it comes back here by itself
 			}
 		}
@@ -631,9 +582,16 @@ func (e *Engine) run(id string) {
 	// unwritten is for a write that failed: err is not nil
 	unwritten := func(err error) {
 		giveUp()
-		if !errors.Is(err, errGone) {
-			e.failLater(op)
+		if errors.Is(err, errGone) {
+			return
 		}
+		switch {
+		case k.during != "": // accepted, so the person must be offline
+			_ = e.cutOff(eng(e, op.Engineer), k.during != store.Stopped)
+		case op.Kind == "keep_blocked":
+			e.blockLater(op.Engineer, e.RetryEvery)
+		}
+		e.failLater(op)
 	}
 	for i, st := range op.Steps {
 		if st.State == store.Done {
@@ -903,10 +861,20 @@ func (e *Engine) step(ctx context.Context, name, engineer string) (msg string, e
 		}
 		return "", change(func(p *store.Engineer) { p.ExitIP = ip })
 	case "open_network":
-		if err := e.ensureAccess(ctx); err != nil {
+		run, err := b.Instances.Inspect(ctx, a)
+		if err != nil {
 			return "", err
 		}
-		return "", b.Network.Open(ctx, a)
+		if run.Process == "" {
+			return "", refuse(http.StatusConflict, "instance_down", "the instance is not running")
+		}
+		if err := e.openNetwork(ctx, a); err != nil {
+			return "", err
+		}
+		// a crash before this is written finds the operation running, and blocks
+		return "", change(func(p *store.Engineer) {
+			p.Opened = &store.Opened{Boot: e.BootID, Process: run.Process, Config: run.Config}
+		})
 	case "block":
 		return "", b.Network.Block(ctx, a)
 	case "end_sessions":

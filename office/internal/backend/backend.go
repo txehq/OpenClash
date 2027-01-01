@@ -12,6 +12,15 @@
 //   - Never put a secret in an error. Return *Error for text an administrator should read;
 //     any other error is shown as "internal error" and only logged, scrubbed.
 //   - Touch only what belongs to the given allocation.
+//   - Work without the daemon. It may crash or be upgraded at any time, and engineers keep
+//     their internet meanwhile. What a part has set up stays in force as it is, and nothing
+//     may open, or stay open, because the daemon is not there to close it (see Network).
+//
+// On its start the daemon takes over what it finds. An engineer stays open without any call
+// that changes something when the boot is the same, Network.Inspect says open,
+// Instances.Inspect gives the process and configuration recorded when the network was opened,
+// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked. So the
+// three must look at the router, not at what the part remembers, and give an error when in doubt.
 package backend
 
 import (
@@ -27,8 +36,21 @@ type Error struct{ Message string }
 
 func (e *Error) Error() string { return e.Message }
 
+// Running is the core process of an instance.
+type Running struct {
+	// Process is empty when no core runs. Otherwise it names this one process and no other of
+	// the same boot, such as the process id with its start time.
+	Process string
+	// Config is a fingerprint of the configuration this process has loaded: numbers, profile
+	// and settings, without the rules of package rules and without proxy choices.
+	Config string
+}
+
 // Instances controls OpenClash instances 10 and up. The numbers in the allocation are the
 // daemon's decision: ports, mark, route table and fake-IP pool are written as given.
+//
+// A core that is started again without the daemon, by procd or by hand, must come up with the
+// configuration and rules last applied, or not at all. No instance starts by itself at boot.
 type Instances interface {
 	// Ensure creates the instance, stopped, or corrects its settings.
 	Ensure(ctx context.Context, a numbering.Alloc) error
@@ -39,6 +61,8 @@ type Instances interface {
 	Stop(ctx context.Context, a numbering.Alloc) error
 	// Healthy is a quick check: nil when the core runs and answers.
 	Healthy(ctx context.Context, a numbering.Alloc) error
+	// Inspect says which core process runs and with what. It changes nothing.
+	Inspect(ctx context.Context, a numbering.Alloc) (Running, error)
 	// Remove stops the instance and erases its files, profile included.
 	Remove(ctx context.Context, a numbering.Alloc) error
 }
@@ -46,6 +70,15 @@ type Instances interface {
 // Network owns the engineer interfaces and the feature's own firewall table. What an
 // instance's core sends itself leaves from the router, not from the engineer's interface:
 // the filter must keep that away from private networks as well (see Rules).
+//
+// Blocked and open are states of the kernel, not of a program. While the daemon is down:
+//   - a blocked network stays blocked and an open one stays as limited as it was. No timer,
+//     lease or helper process is needed to keep the filter in force;
+//   - an open network leads only into its own instance and to the allow-list. When the core
+//     dies or is replaced there is no internet, never another way out;
+//   - a reload of firewall4, netifd or dnsmasq neither removes nor bypasses the filter. If the
+//     table is removed all the same, the networks have no forwarding left;
+//   - after a boot no engineer network exists or forwards anything until the daemon opens it.
 type Network interface {
 	// Ensure creates the VLAN interface, DHCP and filter. A new network is blocked; one that
 	// exists keeps being open or blocked.
@@ -54,9 +87,13 @@ type Network interface {
 	Block(ctx context.Context, a numbering.Alloc) error
 	// Open lets the network reach its own instance and the office allow-list.
 	Open(ctx context.Context, a numbering.Alloc) error
+	// Inspect reports whether the network is open, with its interface, addresses and filter
+	// complete and exactly as Open leaves them for this allocation. It changes nothing.
+	Inspect(ctx context.Context, a numbering.Alloc) (open bool, err error)
 	// Remove also removes what all networks share, such as the table, with the last of them.
 	Remove(ctx context.Context, a numbering.Alloc) error
-	// SetOfficeAccess replaces the allow-list for every engineer network.
+	// SetOfficeAccess replaces the allow-list for every engineer network, in one step.
+	// Connections that the new list allows are not disturbed.
 	SetOfficeAccess(ctx context.Context, list []AccessRule) error
 }
 
@@ -103,6 +140,8 @@ type Rules interface {
 	// Apply replaces the company and personal rules, reads them back and checks DNS and
 	// traffic. After an error the daemon applies the previous set again.
 	Apply(ctx context.Context, a numbering.Alloc, s rules.Set) error
+	// InForce reads the rules back and reports whether they are exactly these.
+	InForce(ctx context.Context, a numbering.Alloc, s rules.Set) (bool, error)
 	// ProfileTarget says where the profile's own rules send host: proxy, direct or reject.
 	ProfileTarget(ctx context.Context, a numbering.Alloc, host string) (string, error)
 }

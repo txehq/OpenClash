@@ -16,6 +16,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -86,7 +87,11 @@ func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, lo
 	}
 	defer st.Close()
 	officeLog := officelog.Open(filepath.Join(p.state, "log.jsonl"), time.Now)
-	e := engine.New(engine.Options{Store: st, Log: officeLog, Config: cfg, Problems: problems,
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		log.Warn("the boot id cannot be read: everyone is blocked until they are checked", "error", err.Error())
+	}
+	e := engine.New(engine.Options{BootID: strings.TrimSpace(string(boot)), Store: st, Log: officeLog, Config: cfg, Problems: problems,
 		Backends: parts, Live: reader, Now: time.Now, Logger: log})
 
 	admin, portal, err := listen(p.run)

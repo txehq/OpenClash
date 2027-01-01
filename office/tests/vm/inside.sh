@@ -145,6 +145,14 @@ check "a later instance 2 takes its fake-IP range" has 'OpenClash instance 2 use
 vm "rm /etc/config/openclash_2"
 check "then nothing but the missing sign-in is left" vm "oc-office preflight | grep -c '\"message\"' | grep -qx 1 && oc-office preflight | grep -q 'nobody can sign in'"
 
+# kill -9 while nothing runs: nobody is cut off, and no core is started again
+vm "rm -f /tmp/closed /tmp/stop; (while [ ! -e /tmp/stop ]; do grep -q '\"open\": false' /tmp/fake-world.json && touch /tmp/closed; usleep 20000; done) >/dev/null 2>&1 &
+   grep '\"starts\"' /tmp/fake-world.json > /tmp/starts; pidof oc-officed-fake > /tmp/pid0; kill -9 \$(pidof oc-officed-fake)"
+check "after kill -9 with nothing running procd starts it again" until_ok 20 "oc-office engineers | grep -q '\"state\": \"online\"' && [ \"\$(pidof oc-officed-fake)\" != \"\$(cat /tmp/pid0)\" ]"
+sleep 3
+vm "touch /tmp/stop"
+check "and the engineer was online the whole time, on the same core" vm "[ ! -e /tmp/closed ] && grep -q '\"open\": true' /tmp/fake-world.json && grep '\"starts\"' /tmp/fake-world.json | cmp -s - /tmp/starts"
+
 # kill -9 while operations run; procd starts it again and the journal goes on
 vm 'for n in blake casey; do echo https://sub.example.net/x | oc-office add $n $n@example.com >/dev/null & done; wait; kill -9 $(pidof oc-officed-fake)'
 check "after kill -9 procd brings it back and everyone is online" until_ok 30 "[ \$(oc-office engineers | grep -c '\"state\": \"online\"') = 3 ]"

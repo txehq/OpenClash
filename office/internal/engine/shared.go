@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/rules"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
@@ -282,10 +283,25 @@ func (e *Engine) setFault(engineer, fault string) {
 func (e *Engine) ensureAccess(ctx context.Context) error {
 	e.access.Lock()
 	defer e.access.Unlock()
+	return e.accessKnown(ctx)
+}
+
+// accessKnown is ensureAccess for a caller that holds access.
+func (e *Engine) accessKnown(ctx context.Context) error {
 	if e.known {
 		return nil
 	}
 	return e.storedAccess(ctx)
+}
+
+// openNetwork opens under the same lock as the check, so that no other list comes between.
+func (e *Engine) openNetwork(ctx context.Context, a numbering.Alloc) error {
+	e.access.Lock()
+	defer e.access.Unlock()
+	if err := e.accessKnown(ctx); err != nil {
+		return err
+	}
+	return e.Backends.Network.Open(ctx, a)
 }
 
 // storedAccess sets the stored allow-list. The caller holds access.
@@ -310,12 +326,19 @@ func (e *Engine) restoreAccess() {
 	defer cancel()
 	if err := e.Backends.Network.SetOfficeAccess(ctx, nil); err != nil {
 		e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(err.Error()))
-		for id, p := range e.Store.Get().Engineers {
-			if p.State != store.Online {
+		s := e.Store.Get()
+		for id, p := range s.Engineers {
+			e.closeAfter(kind{serves: true}, id) // first, and without writing anything
+			if p.State == store.Online {
+				if _, err := e.Begin(id, "reconcile", "system", nil); err != nil {
+					e.reconcileLater(id, true)
+				}
 				continue
 			}
-			if _, err := e.Begin(id, "reconcile", "system", nil); err != nil {
-				e.reconcileLater(id, true)
+			for _, o := range running(s, id) { // it may have opened the network a moment ago
+				if kinds[o.Kind].serves {
+					e.reconcileLater(id, true)
+				}
 			}
 		}
 	}

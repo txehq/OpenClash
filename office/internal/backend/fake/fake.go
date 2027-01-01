@@ -26,6 +26,8 @@ type Instance struct {
 	Running bool              `json:"running"`
 	Starts  int               `json:"starts"` // how often the core was started
 	Profile bool              `json:"profile"`
+	Import  int               `json:"import"` // how often a profile was imported
+	Loaded  int               `json:"loaded"` // the import the running core has loaded
 	Rules   rules.Set         `json:"rules"`
 	Now     map[string]string `json:"now"`
 	Nodes   []string          `json:"nodes"` // nodes of its one group, "Main"
@@ -194,6 +196,7 @@ func (f instances) Start(ctx context.Context, a numbering.Alloc) error {
 		if !i.Running {
 			i.Running = true
 			i.Starts++
+			i.Loaded = i.Import
 		}
 		return nil
 	})
@@ -207,6 +210,7 @@ func (f instances) Reload(ctx context.Context, a numbering.Alloc) error {
 		}
 		i.Running = true
 		i.Starts++
+		i.Loaded = i.Import
 		return nil
 	})
 }
@@ -225,6 +229,16 @@ func (f instances) Healthy(ctx context.Context, a numbering.Alloc) error {
 		_, err := w.running(a)
 		return err
 	})
+}
+
+func (f instances) Inspect(ctx context.Context, a numbering.Alloc) (out backend.Running, err error) {
+	err = f.call(ctx, "Instances.Inspect", a.Instance, func(w *World) error {
+		if i, ok := w.Instances[a.Instance]; ok && i.Running {
+			out = backend.Running{Process: fmt.Sprintf("start %d", i.Starts), Config: fmt.Sprintf("import %d, %v", i.Loaded, i.Alloc)}
+		}
+		return nil
+	})
+	return out, err
 }
 
 func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
@@ -271,6 +285,15 @@ func (f network) Open(ctx context.Context, a numbering.Alloc) error {
 		n.Open = true
 		return nil
 	})
+}
+
+func (f network) Inspect(ctx context.Context, a numbering.Alloc) (open bool, err error) {
+	err = f.call(ctx, "Network.Inspect", a.Instance, func(w *World) error {
+		n, ok := w.Nets[a.CIDR.String()]
+		open = ok && n.Open && n.VLAN == a.VLAN
+		return nil
+	})
+	return open, err
 }
 
 func (f network) Remove(ctx context.Context, a numbering.Alloc) error {
@@ -331,6 +354,7 @@ func (f profiles) Import(ctx context.Context, a numbering.Alloc, link secret.Tex
 			return bad("there is no subscription link")
 		}
 		i.Profile = true
+		i.Import++
 		return nil
 	})
 }
@@ -352,6 +376,16 @@ func (f ruler) Apply(ctx context.Context, a numbering.Alloc, s rules.Set) error 
 		}
 		return err
 	})
+}
+
+func (f ruler) InForce(ctx context.Context, a numbering.Alloc, s rules.Set) (same bool, err error) {
+	err = f.call(ctx, "Rules.InForce", a.Instance, func(w *World) error {
+		i, err := w.running(a)
+		// as text: a list read from the file may be nil where the other is empty
+		same = err == nil && fmt.Sprint(i.Rules) == fmt.Sprint(s)
+		return err
+	})
+	return same, err
 }
 
 func (f ruler) ProfileTarget(ctx context.Context, a numbering.Alloc, _ string) (string, error) {

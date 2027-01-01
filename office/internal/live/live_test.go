@@ -90,6 +90,9 @@ func TestFakeIPRangeOfTheProfile(t *testing.T) {
 		"dns:\n  fake-ip-range: *pool\n":                                              "",
 		"a:\n  fake-ip-range: 198.19.8.1/21\ndns:\n  fake-ip-range: 198.19.16.1/21\n": "",
 		"missing": "",
+		`dns: {"x": "#", "fake-ip-range": "198.19.8.1/21"}`:                          "",
+		`dns: {"fake-ip-range": "198.19.8.1/21", "fake-ip-range": "198.19.16.1/21"}`: "",
+		"dns:\n  ? fake-ip-range\n  : 198.19.8.1/21\n":                               "",
 	} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "profile.yaml")
