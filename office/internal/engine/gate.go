@@ -93,13 +93,18 @@ func (g *gate) close(to backend.Access) int {
 func (g *gate) closeNow(to backend.Access) int {
 	to = min(to, g.want)
 	epoch := g.decide(to)
+	g.start(to)
+	return epoch
+}
+
+// start starts the goroutine for a closed position, if it isn't there. The caller holds mu.
+func (g *gate) start(to backend.Access) {
 	if g.void || g.closing[to] {
-		return epoch
+		return
 	}
 	g.closing[to] = true
 	g.e.wg.Add(1)
 	go func() { defer g.e.wg.Done(); g.keepClosing(to) }()
-	return epoch
 }
 
 // closeFrom is close for someone who watches since epoch. It does nothing after a newer decision.
@@ -229,6 +234,30 @@ func (g *gate) renewAt(ctx context.Context, epoch int) (int, error) {
 	}
 	g.mu.Unlock()
 	return g.closeAt(ctx, epoch, backend.PortalOnly)
+}
+
+// last is the last decision, and whether the router is known to have it. An opening is not known.
+func (g *gate) last() (epoch int, want backend.Access, done bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.epoch, g.want, g.done
+}
+
+// again carries out the decision of epoch to close once more, because the router does not have it any
+// longer, and waits for the result of a try. It is no new decision.
+func (g *gate) again(ctx context.Context, epoch int) error {
+	g.mu.Lock()
+	if g.epoch != epoch || g.want == backend.Open || g.void {
+		g.mu.Unlock()
+		return errNewer
+	}
+	want := g.want
+	g.done, g.err = false, nil
+	g.tell()
+	g.start(want)
+	g.mu.Unlock()
+	_, err := g.closeAt(ctx, epoch, want)
+	return err
 }
 
 // openAt opens for someone who started from epoch, unless something newer was decided. It returns

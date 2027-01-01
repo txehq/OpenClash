@@ -421,6 +421,9 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 	case "invalid_token":
 		s.signInFailed(w)
 		return
+	case "too_many_sign_ins":
+		s.message(w, http.StatusTooManyRequests, message{Heading: "Too many sign-ins with this account", Text: "Your rules stay as they are. Try again in an hour."})
+		return
 	case "sign_in_unavailable":
 		s.signInDown(w, err)
 		return

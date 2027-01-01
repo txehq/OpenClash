@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -34,6 +35,8 @@ func (tokens) Verify(_ context.Context, token, nonce string) (idtoken.Claims, er
 	switch {
 	case token == "down":
 		return idtoken.Claims{}, idtoken.ErrUnavailable
+	case token == "often":
+		return idtoken.Claims{}, idtoken.ErrTooMany
 	case nonce != "n" || token == "" || token == "forged":
 		return idtoken.Claims{}, fmt.Errorf("%w: %s", idtoken.ErrInvalid, token)
 	}
@@ -195,6 +198,32 @@ func TestAdminRoutes(t *testing.T) {
 	r.want(a("POST", "/v1/engineers/eng_nobody/stop", ""), 404, "not_found")
 	r.want(a("POST", p+"/explode", ""), 404, "not_found")
 
+	r.want(a("PUT", p+"/subscription", `{"subscription":"x"}`), 400, "bad_request")
+	r.done(a("PUT", p+"/subscription", `{"subscription":"`+link+`2"}`))
+	r.want(a("PUT", "/v1/engineers/eng_nobody/subscription", `{"subscription":"`+link+`"}`), 404, "not_found")
+	r.want(a("POST", "/v1/engineers/eng_nobody/wifi-password/show", ""), 404, "not_found")
+	for range 2 { // the one of the set-up, and a new one
+		w := httptest.NewRecorder() // not through send: this answer, and no other, holds the password
+		r.admin.ServeHTTP(w, httptest.NewRequest("POST", "http://x"+p+"/wifi-password/show", nil))
+		want := `{"password":"` + r.st.Get().Engineers[id].WiFiPassword.Reveal() + `"}`
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != want || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("show: %d %v", w.Code, w.Header())
+		}
+		r.want(a("POST", p+"/wifi-password/show", ""), 409, "already_shown")
+		r.done(a("POST", p+"/wifi-password/replace", ""))
+	}
+	if got = r.want(a("GET", p, ""), 200, ""); got.body["wifi_password"] != "ready" {
+		t.Error(got.raw)
+	}
+
+	if got = r.want(a("GET", "/v1/control", ""), 200, ""); got.body["state"] != "not_set_up" {
+		t.Error(got.raw)
+	}
+	r.want(a("PUT", "/v1/control/profile", `{"subscription":""}`), 400, "bad_request")
+	r.done(a("PUT", "/v1/control/profile", `{"subscription":"`+link+`"}`))
+	if got = r.want(a("GET", "/v1/control", ""), 200, ""); got.body["state"] != "online" || got.body["exit_ip"] == "" {
+		t.Error(got.raw)
+	}
 	got = r.want(a("GET", "/v1/control/selections", ""), 200, "")
 	if !strings.Contains(got.raw, `"name":"Main"`) {
 		t.Error(got.raw)
@@ -211,7 +240,9 @@ func TestAdminRoutes(t *testing.T) {
 	r.want(a("PUT", "/v1/company-rules", `{"rev":1,"rules":[{"type":"domain","value":"a.example.com","target":"REJECT"}]}`), 422, "target_not_allowed")
 	r.done(a("POST", "/v1/reload-all", ""))
 
-	r.want(a("GET", "/v1/office-access", ""), 200, "")
+	if got = r.want(a("GET", "/v1/office-access", ""), 200, ""); got.body["in_force"] != true || got.body["rev"] != 0.0 {
+		t.Error(got.raw)
+	}
 	r.done(a("PUT", "/v1/office-access", `{"rev":0,"rules":[{"address":"192.0.2.10","protocol":"tcp","port":443}]}`))
 	r.want(a("PUT", "/v1/office-access", `{"rev":0,"rules":[]}`), 409, "stale_rev")
 	r.want(a("PUT", "/v1/office-access", `{"rev":1,"rules":[{"address":"10.40.2.1","protocol":"tcp","port":443}]}`), 400, "bad_request")
@@ -221,6 +252,21 @@ func TestAdminRoutes(t *testing.T) {
 		t.Error(got.raw)
 	}
 	r.want(a("GET", "/v1/ops/op_nothing", ""), 404, "not_found")
+	got = r.want(a("GET", "/v1/ops", ""), 200, "")
+	seen := map[string]int{}
+	for _, o := range got.body["ops"].([]any) {
+		seen[fmt.Sprint(o.(map[string]any)["kind"], " ", o.(map[string]any)["state"])]++
+	}
+	if want := map[string]int{"reload_all done": 1, "company_rules done": 1, "office_access done": 1, "control_select done": 1, "control_profile done": 1}; !maps.Equal(seen, want) {
+		t.Errorf("%v", seen)
+	}
+	if got = r.want(a("GET", p, ""), 200, ""); got.body["devices"] != 0.0 {
+		t.Error(got.raw)
+	}
+	r.router.Edit(func(w *fake.World) { w.Fail["Network.Devices"] = "not known" })
+	if got = r.want(a("GET", p, ""), 200, ""); got.body["devices"] != nil || got.body["state"] != "online" {
+		t.Error(got.raw)
+	}
 	r.want(a("GET", p+"/delete-preview", ""), 200, "")
 	r.want(a("DELETE", p, `{"confirm_name":"alexa"}`), 400, "confirm_mismatch")
 	r.done(r.send(r.admin, "DELETE", p, `{"confirm_name":"alex"}`, api.ActorHeader, "Office Admin"))
@@ -230,6 +276,23 @@ func TestAdminRoutes(t *testing.T) {
 	first := got.body["entries"].([]any)[0].(map[string]any)
 	if first["who"] != "alex" || first["by"] != "Office Admin" || first["action"] != "delete" || first["result"] != "done" {
 		t.Error(first)
+	}
+	r.noSecrets()
+}
+
+// The portal's socket has none of the administrator's routes, whoever asks.
+func TestPortalHasNoAdminRoutes(t *testing.T) {
+	r := newRig(t)
+	id := r.add("alex")
+	p, in := "/v1/engineers/"+id, `{"subscription":"`+link+`"}`
+	for _, header := range [][]string{nil, r.session("alex")} {
+		for _, c := range [][3]string{{"PUT", p + "/subscription", in}, {"POST", p + "/wifi-password/show"}, {"POST", p + "/wifi-password/replace"},
+			{"GET", "/v1/control"}, {"PUT", "/v1/control/profile", in}, {"GET", p}} {
+			r.want(r.send(r.portal, c[0], c[1], c[2], header...), 404, "not_found")
+		}
+	}
+	if e := r.st.Get().Engineers[id]; e.WiFiShown || e.LastOp == "" {
+		t.Error("something happened")
 	}
 	r.noSecrets()
 }
@@ -293,6 +356,7 @@ func TestPortalRoutes(t *testing.T) {
 	r.want(p("POST", "/v1/session", `{"id_token":"forged","nonce":"n"}`), 401, "invalid_token")
 	r.want(p("POST", "/v1/session", `{"id_token":"alex","nonce":"other"}`), 401, "invalid_token")
 	r.want(p("POST", "/v1/session", `{"id_token":"down","nonce":"n"}`), 503, "sign_in_unavailable")
+	r.want(p("POST", "/v1/session", `{"id_token":"often","nonce":"n"}`), 429, "too_many_sign_ins")
 	r.want(p("POST", "/v1/session", `{"id_token":"stranger","nonce":"n"}`), 403, "no_profile")
 	r.want(p("GET", "/v1/me", ""), 401, "session_expired")
 	s := r.session("alex")

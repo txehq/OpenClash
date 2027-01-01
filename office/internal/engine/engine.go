@@ -10,12 +10,14 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base32"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -53,6 +55,7 @@ const (
 	atOnceFor    = 15 * time.Second // after which a start that hangs does not count any more
 	readLimit    = 20 * time.Second // for a look at the router
 	startLimit   = 10 * time.Second // for that at the start, before the gate closes
+	emptyLimit   = 10 * time.Second // for emptying the allow-list, before everyone is closed
 	sureAfter    = 5 * time.Second  // a core that does not answer is asked once more
 	keepOps      = 24 * time.Hour   // how long a finished operation can be asked for
 	keepVersions = 20               // rule versions kept for undo
@@ -80,7 +83,9 @@ type Engine struct {
 	wg        sync.WaitGroup
 	admission sync.Mutex    // held while an operation is decided and written, never during a call
 	places    chan struct{} // for heavy work
+	reads     chan struct{} // for the looks that come every minute
 	access    access
+	control   control
 
 	mu      sync.Mutex
 	workers map[string]*worker
@@ -104,7 +109,7 @@ type Engine struct {
 func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
-		places: make(chan struct{}, atOnce), access: access{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, turns: map[string]chan struct{}{}, taken: map[string]bool{},
+		places: make(chan struct{}, atOnce), reads: make(chan struct{}, readsAtOnce), access: access{wake: make(chan struct{}, 1), busy: make(chan struct{}, 1)}, control: control{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, turns: map[string]chan struct{}{}, taken: map[string]bool{},
 		RetryEvery: time.Minute, CheckEvery: time.Minute, StepTimeout: 2 * time.Minute, PauseLimit: 10 * time.Second, Hook: func(string) {}}
 }
 
@@ -141,7 +146,11 @@ type kind struct {
 	blocked bool // a failure is "blocked", not "failed"
 	serves  bool // it ends with an open network: a failure closes it again
 	light   bool // it does not touch the network: it waits for what runs
+	gentle  bool // the network stays open, and a failure brings back the last working profile
+	trial   bool // it runs the core behind a closed gate, and stops it again
 }
+
+var reloadSteps = []string{"prepare_profile", "load_profile", "follow", "check_profile", "keep_profile", "open_network"}
 
 var kinds = map[string]kind{
 	"create": {after: store.Online, serves: true,
@@ -150,8 +159,11 @@ var kinds = map[string]kind{
 		steps: []string{"start_instance", "apply_rules", "follow", "check_exit", "open_network"}},
 	"resume": {from: []string{store.Suspended}, after: store.Online, serves: true,
 		steps: []string{"start_instance", "apply_rules", "follow", "check_exit", "create_wifi", "open_network"}},
-	"reload": {from: []string{store.Online}, serves: true,
-		steps: []string{"prepare_profile", "load_profile", "follow", "check_profile", "keep_profile", "open_network"}},
+	"reload":   {from: []string{store.Online}, serves: true, gentle: true, steps: reloadSteps},
+	changeLink: {from: []string{store.Online}, serves: true, gentle: true, steps: reloadSteps},
+	changeLinkWhileStopped: {from: []string{store.Stopped, store.Suspended}, serves: true, trial: true,
+		steps: []string{"prepare_profile", "load_profile", "check_profile", "keep_profile", "stop_instance"}},
+	replaceWiFi: {from: []string{store.Online, store.Stopped, store.Suspended}, light: true, steps: []string{"replace_wifi"}},
 	"stop": {from: []string{store.Online}, during: store.Stopped,
 		steps: []string{"block", "stop_instance"}},
 	"suspend": {from: []string{store.Online, store.Stopped}, during: store.Suspended, blocked: true,
@@ -162,15 +174,22 @@ var kinds = map[string]kind{
 		steps: []string{"block", "end_sessions", "delete_wifi", "erase", "release_slot"}},
 }
 
-// shared operations concern everyone; their steps are made when they are accepted.
 const (
-	reloadAll     = "reload_all"
-	companyRules  = "company_rules"
-	officeAccess  = "office_access"
-	controlSelect = "control_select"
+	changeLink             = "change_subscription"
+	changeLinkWhileStopped = "change_subscription_stopped"
+	replaceWiFi            = "replace_wifi_password"
 )
 
-var sharedKinds = []string{reloadAll, companyRules, officeAccess, controlSelect}
+// shared operations concern everyone; their steps are made when they are accepted.
+const (
+	reloadAll      = "reload_all"
+	companyRules   = "company_rules"
+	officeAccess   = "office_access"
+	controlSelect  = "control_select"
+	controlProfile = "control_profile"
+)
+
+var sharedKinds = []string{reloadAll, companyRules, officeAccess, controlSelect, controlProfile}
 
 func isShared(kind string) bool { return slices.Contains(sharedKinds, kind) }
 
@@ -178,6 +197,26 @@ func isShared(kind string) bool { return slices.Contains(sharedKinds, kind) }
 func appliesRules(kind string) bool {
 	return kind == reloadAll || kind == companyRules || kinds[kind].serves
 }
+
+// Recent lists the operations that run, and of each kind that concerns everyone the one that ended
+// last, newest first.
+func (e *Engine) Recent() []*store.Op {
+	last := map[string]*store.Op{}
+	var out []*store.Op
+	for _, o := range e.Store.Get().Ops {
+		switch l := last[o.Kind]; {
+		case o.State == store.Running:
+			out = append(out, o)
+		case isShared(o.Kind) && (l == nil || o.Ended.After(l.Ended)):
+			last[o.Kind] = o
+		}
+	}
+	out = slices.AppendSeq(out, maps.Values(last))
+	slices.SortFunc(out, func(a, b *store.Op) int { return cmp.Or(b.Created.Compare(a.Created), strings.Compare(a.ID, b.ID)) })
+	return out
+}
+
+func ofControl(kind string) bool { return kind == controlSelect || kind == controlProfile }
 
 // running returns the operation that runs for an engineer, or the shared ones for "".
 func running(s *store.State, engineer string) []*store.Op {
@@ -200,7 +239,8 @@ func conflict(s *store.State, kind string) error {
 		}
 		if op.Kind == companyRules && appliesRules(kind) ||
 			kind == companyRules && appliesRules(op.Kind) ||
-			op.Kind == kind && isShared(kind) {
+			op.Kind == kind && isShared(kind) ||
+			ofControl(op.Kind) && ofControl(kind) {
 			return refuse(http.StatusConflict, "busy", "another change is running; try again when it has finished")
 		}
 	}
@@ -264,8 +304,13 @@ func (e *Engine) admit(decide func(*store.State) error, then func()) error {
 
 // Begin accepts an operation on one engineer and starts it. change runs in the same write.
 func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) error) (string, error) {
+	return e.begin(engineer, name, by, "", change)
+}
+
+func (e *Engine) begin(engineer, name, by string, link secret.Text, change func(*store.Engineer) error) (string, error) {
 	k := kinds[name]
 	op := e.newOp(name, engineer, by, k.steps)
+	op.Link = link
 	var cut []officelog.Entry
 	err := e.admit(func(s *store.State) error {
 		eng, ok := s.Engineers[engineer]
@@ -277,6 +322,9 @@ func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) e
 		}
 		if err := conflict(s, name); err != nil {
 			return err
+		}
+		if last := s.Ops[eng.LastOp]; k.trial && last != nil && last.State == store.Blocked {
+			return refuse(http.StatusConflict, "unfinished", "the last operation has not cut this person off completely; retry it first")
 		}
 		if change != nil {
 			if err := change(eng); err != nil {
@@ -300,7 +348,10 @@ func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) e
 		// a follow change must not hide a failed operation that still waits for its retry
 		last := s.Ops[eng.LastOp]
 		unfinished := last != nil && (last.State == store.Failed || last.State == store.Blocked)
-		if !(unfinished && k.light) {
+		if !(unfinished && k.light && last.Kind != name) {
+			if last != nil {
+				last.Link = "" // nobody can retry it any more
+			}
 			eng.LastOp = op.ID
 		}
 		e.addOp(s, op)
@@ -324,7 +375,7 @@ func (e *Engine) accepted(engineer, name string) {
 	case w == nil:
 	case k.during != "":
 		w.redo()
-	case name == "reload": // the network stays open, and a change of rules is not cut in half
+	case k.gentle: // the network stays open, and a change of rules is not cut in half
 		_, shut := w.gate.now()
 		w.again(shut)
 	default:
@@ -349,8 +400,12 @@ func (e *Engine) BeginShared(name, by string, make func(*store.State, *store.Op)
 }
 
 func (e *Engine) launchShared(id string) {
-	if op := e.Store.Get().Ops[id]; op == nil || op.Kind == officeAccess {
+	switch op := e.Store.Get().Ops[id]; {
+	case op == nil || op.Kind == officeAccess:
 		e.access.again()
+		return
+	case op.Kind == controlProfile:
+		e.control.again()
 		return
 	}
 	e.wg.Add(1)
@@ -375,6 +430,11 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 		}
 		return "", refuse(http.StatusConflict, "nothing_to_retry", "the last operation did not fail")
 	}
+	return e.rerun(engineer, by, last, nil)
+}
+
+// rerun runs an engineer's last operation again. change runs in the same write.
+func (e *Engine) rerun(engineer, by string, last *store.Op, change func(*store.Engineer)) (string, error) {
 	err := e.admit(func(s *store.State) error {
 		op, now := s.Ops[last.ID], s.Engineers[engineer]
 		if op == nil || now == nil || now.LastOp != last.ID || len(running(s, engineer)) > 0 ||
@@ -383,6 +443,9 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 		}
 		if err := conflict(s, op.Kind); err != nil {
 			return err
+		}
+		if change != nil {
+			change(now)
 		}
 		op.State, op.Ended, op.By = store.Running, time.Time{}, by
 		op.Attempt++
@@ -510,6 +573,9 @@ func (e *Engine) finish(id string, fn func(*store.State, *store.Op)) error {
 		fn(s, o)
 		o.Ended = e.Now().UTC()
 		o.Company, o.Access, o.Selection = nil, nil, nil
+		if o.State == store.Done || o.Engineer == "" { // an engineer's can be retried
+			o.Link = ""
+		}
 		entry.Result, entry.Key = o.State, fmt.Sprintf("%s/%d/%s", o.ID, o.Attempt, o.State)
 		e.record(entry)
 	})
@@ -523,16 +589,28 @@ func (e *Engine) record(entry officelog.Entry) {
 
 // Preflight lists everything that keeps the feature from being used as configured.
 func (e *Engine) Preflight(ctx context.Context) []config.Problem {
-	out := slices.Clone(e.Problems)
-	for _, m := range e.Backends.Missing() {
+	return preflight(ctx, e.Options, e.Store.Get(), e.snapshot)
+}
+
+// PreflightOffline is Preflight without a daemon. It only reads; of o it uses Config, Problems,
+// Backends and Live.
+func PreflightOffline(ctx context.Context, o Options, s *store.State) []config.Problem {
+	ctx, cancel := context.WithTimeout(ctx, readLimit)
+	defer cancel()
+	return preflight(ctx, o, s, o.Live.Snapshot)
+}
+
+func preflight(ctx context.Context, o Options, s *store.State, snapshot func(context.Context) (live.Snapshot, error)) []config.Problem {
+	out := slices.Clone(o.Problems)
+	for _, m := range o.Backends.Missing() {
 		out = append(out, config.Problem{Code: "not_ready", Message: "this version has no " + m + " yet"})
 	}
-	if e.Config.Issuer == "" || e.Config.ClientID == "" {
+	if o.Config.Issuer == "" || o.Config.ClientID == "" {
 		out = append(out, config.Problem{Code: "config", Field: "issuer", Message: "issuer and client_id are not set: nobody can sign in to the portal"})
 	}
-	snap, err := e.snapshot(ctx)
+	snap, err := snapshot(ctx)
 	if err != nil {
-		return append(out, config.Problem{Code: "live_read_failed", Message: "the router's state cannot be read: " + e.scrub(err.Error())})
+		return append(out, config.Problem{Code: "live_read_failed", Message: "the router's state cannot be read: " + secret.Scrub(err.Error(), s.Secrets()...)})
 	}
-	return append(out, numbering.Check(e.Config, snap, e.Store.Get().Allocs())...)
+	return append(out, numbering.Check(o.Config, snap, s.Allocs())...)
 }

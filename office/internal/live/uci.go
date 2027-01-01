@@ -205,7 +205,7 @@ func readInstances(dir string, snap *Snapshot) error {
 			}
 			for _, key := range []string{"proxy_port", "tproxy_port", "mixed_port", "socks_port", "http_port", "dns_port", "cn_port"} {
 				if p, err := strconv.Atoi(s.Get(key, "")); err == nil {
-					snap.Ports = append(snap.Ports, Port{p, where})
+					snap.Ports = append(snap.Ports, Port{Number: p, Where: where})
 				}
 			}
 			def := ""

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -22,14 +23,15 @@ import (
 // Router reads the running system: links, addresses, routes and policy rules over netlink,
 // listening ports from /proc, marks from "nft list ruleset", and the UCI files.
 type Router struct {
-	ConfigDir string // /etc/config
-	ProcDir   string // /proc
-	NFT       string // the nft command; empty skips it (no firewall4)
+	ConfigDir  string // /etc/config
+	ProcDir    string // /proc
+	PortalUser string // whose sockets are the portal's
+	NFT        string // the nft command; empty skips it (no firewall4)
 }
 
 // NewRouter is the Reader of the daemon.
 func NewRouter() *Router {
-	r := &Router{ConfigDir: "/etc/config", ProcDir: "/proc"}
+	r := &Router{ConfigDir: "/etc/config", ProcDir: "/proc", PortalUser: "ocportal"}
 	if p, err := exec.LookPath("nft"); err == nil {
 		r.NFT = p
 	}
@@ -66,8 +68,12 @@ func (r *Router) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err := readPolicyRules(&snap); err != nil {
 		return snap, fmt.Errorf("read the policy rules: %w", err)
 	}
+	portal := ""
+	if u, err := user.Lookup(r.PortalUser); err == nil && u.Uid != "0" {
+		portal = u.Uid
+	}
 	for _, f := range []string{"tcp", "tcp6", "udp", "udp6"} {
-		if err := readPorts(&snap, filepath.Join(r.ProcDir, "net", f), f); err != nil {
+		if err := readPorts(&snap, filepath.Join(r.ProcDir, "net", f), f, portal); err != nil {
 			return snap, fmt.Errorf("read the open ports: %w", err)
 		}
 	}
@@ -171,12 +177,15 @@ func readPolicyRules(snap *Snapshot) error {
 	if err != nil {
 		return err
 	}
-	const tableAttr, markAttr, maskAttr = 15, 10, 16 // FRA_TABLE, FRA_FWMARK, FRA_FWMASK
+	const iifAttr, tableAttr, markAttr, maskAttr = 3, 15, 10, 16 // FRA_IIFNAME, FRA_TABLE, FRA_FWMARK, FRA_FWMASK
 	for _, m := range msgs {
 		if m.Header.Type != syscall.RTM_NEWRULE || len(m.Data) < syscall.SizeofRtMsg {
 			continue
 		}
 		attrs := parseAttrs(m.Data[syscall.SizeofRtMsg:])
+		if strings.HasPrefix(string(attrs[iifAttr]), "oceng") {
+			continue // ours
+		}
 		table := uint32(m.Data[4])
 		if t := attrs[tableAttr]; len(t) == 4 {
 			table = binary.NativeEndian.Uint32(t)
@@ -224,7 +233,7 @@ func parseAttrs(b []byte) map[int][]byte {
 	return out
 }
 
-func readPorts(snap *Snapshot, path, proto string) error {
+func readPorts(snap *Snapshot, path, proto, portal string) error {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil // no IPv6
@@ -240,12 +249,27 @@ func readPorts(snap *Snapshot, path, proto string) error {
 		if len(w) < 4 || !(strings.HasPrefix(proto, "tcp") && w[3] == "0A" || strings.HasPrefix(proto, "udp") && w[3] == "07") {
 			continue
 		}
-		_, hex, _ := strings.Cut(w[1], ":")
+		addr, hex, _ := strings.Cut(w[1], ":")
 		if p, err := strconv.ParseUint(hex, 16, 16); err == nil {
-			snap.Ports = append(snap.Ports, Port{int(p), "a running program (" + strings.TrimSuffix(proto, "6") + ")"})
+			snap.Ports = append(snap.Ports, Port{Number: int(p), Where: "a running program (" + strings.TrimSuffix(proto, "6") + ")",
+				Portal: portal != "" && len(w) > 7 && w[7] == portal, Addr: procAddr(addr), UDP: strings.HasPrefix(proto, "udp")})
 		}
 	}
 	return sc.Err()
+}
+
+// procAddr reads an address of /proc/net: words of 4 bytes, each printed as a number of this machine.
+func procAddr(s string) netip.Addr {
+	var b []byte
+	for ; len(s) >= 8; s = s[8:] {
+		n, err := strconv.ParseUint(s[:8], 16, 32)
+		if err != nil {
+			return netip.Addr{}
+		}
+		b = binary.NativeEndian.AppendUint32(b, uint32(n))
+	}
+	a, _ := netip.AddrFromSlice(b)
+	return a.Unmap()
 }
 
 // The terse listing leaves out what named sets and maps hold; when one holds marks, or a rule
@@ -362,9 +386,28 @@ func allMarks(elements string) bool {
 	return true
 }
 
+// withoutOurs drops what this feature has put into the firewall: its own table, and its rules in
+// that of firewall4. They compare marks with masks that cover every free slot.
+func withoutOurs(ruleset string) string {
+	var out []string
+	ours := false
+	for _, line := range strings.Split(ruleset, "\n") {
+		switch {
+		case line == "table inet oc_office {":
+			ours = true
+		case ours:
+			ours = line != "}"
+		case !strings.Contains(line, ` comment "oc-office`):
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // parseMarks adds every mark that a firewall rule or set names. It is an error when one
 // cannot be told: a mark in use must not be given to an engineer.
 func parseMarks(snap *Snapshot, ruleset string) error {
+	ruleset = withoutOurs(ruleset)
 	ruleset = nftWrapped.ReplaceAllString(nftQuoted.ReplaceAllString(ruleset, `""`), ", ")
 	lines := strings.Split(ruleset, "\n")
 	sets, err := readSets(lines)

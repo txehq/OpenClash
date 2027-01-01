@@ -5,10 +5,10 @@ their own OpenClash instance, subscription and exit address; a page in LuCI to a
 people; and a portal where they edit their personal rules.
 
 This document is the agreed design. The source is in [`office/`](../office/README.md). Built so
-far: the daemon, its state and journal, the numbering checks, both sockets, the command line and the
-portal.
+far: the daemon, its state and journal, the numbering checks, both sockets, the command line, the
+portal and the LuCI pages.
 The parts that change a router (instances, networks, Wi-Fi passwords, profile import, rules,
-selection follow) and the LuCI pages come later. Until they are there the daemon
+selection follow) come later. Until they are there the daemon
 refuses to set anyone up.
 
 ## Hard rules
@@ -54,7 +54,7 @@ is no such failure: what cannot be written is logged, and the network stays as i
 for whom something differs, cannot be read or was in the middle of a change is blocked until they
 have been checked. After a reboot that is everyone. Each is checked on their own, so one whose
 instance hangs delays nobody else. The office allow-list is the one thing all
-share: if the daemon cannot set it, it blocks everyone, because nobody knows which list is in force.
+share, see below for when it cannot be set.
 
 ## Numbering
 
@@ -73,6 +73,8 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 | `issuer`, `client_id` | empty | the OpenID Connect sign-in of the portal |
 | `portal_host` | empty | the portal's name |
 
+The portal's own section is [below](#portal).
+
 - Instance 10 is the control instance; it serves nobody and is where an administrator makes
   choices that others follow. Engineer slot s uses instance 10 + s.
 - 198.19.0.0/16 holds 32 pools of /21: control and 31 engineers. Instances 2 to 9 already own
@@ -82,6 +84,15 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   firewall marks, `/etc/config/network` and every OpenClash instance. When one of these cannot
   be read, nobody is set up. A new engineer gets the lowest free slot; if that one clashes, they
   are refused and the slot is not skipped.
+- The firewall adds the bit 0x10000 to an engineer's mark for connections, and 0x20000 to the control
+  instance's. The check tries these marks too, and refuses a `mark_base` that has one of the bits.
+- The ports of the portal are checked while it is turned on.
+- What the feature itself has made is not a clash: its firewall table, rules with a comment that
+  starts with `oc-office`, policy rules for its interfaces, and the portal's sockets, which are
+  known by their user.
+- The portal finds the engineer networks by `cidr_base` and `max_engineers`. When one was changed so
+  that an engineer's network is no longer where the portal looks, the check says so for each of them.
+  Nobody is moved and others can still be added.
 - An engineer has a permanent random id. Slot, instance, VLAN and network are replaceable and are
   stored with the person, so a changed setting moves nobody. Rules and sessions belong to the id.
 
@@ -99,6 +110,9 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   The portal's name resolves there to the router, outside fake-IP.
 - Wi-Fi: one network name with a private password for each person, which leads to their VLAN. The
   router asks the Wi-Fi controller for it; a guided manual step is the fallback.
+- An administrator can see a password once, and after that only replace it. A replaced password may
+  be known to others, so the daemon repeats the change until the controller has it, and the new one
+  can't be seen before. For someone suspended it waits until they are resumed.
 
 ## Profiles, rules, follow
 
@@ -110,12 +124,38 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   nobody, and the portal doesn't show it.
 - The core of everyone who is online is looked at every minute. One that has died, was started
   again by something else, or twice in a row does not answer is blocked and brought back.
+- Everyone's network and gate are looked at every minute too, also of those who are stopped or
+  suspended: a restart of the network, or somebody who flushes a firewall table, can change them.
+  Each engineer is looked at separately, and one answer that is slow delays nobody else. The looks are
+  spread over the minute by slot, and at most 16 are made at once; one that takes longer than a second
+  does not count for that. Waiting for a place is not a missing answer.
+  - More access than was decided is closed at once.
+  - When something is missing, or there is less access, only this engineer's network is made again.
+    Their core goes on running when it is still the one that was checked. A repair that fails is tried
+    again every minute, and the network stays closed until then.
+  - A look that gets no answer is repeated after five to ten seconds. After three in a row without one,
+    an open network is closed: nobody knows then what it allows. It opens again once it can be read. For
+    somebody who is stopped or suspended the page shows a warning.
+  - The page shows it while it lasts, and the 90-day log has what was done.
+- The allow-list is set again every minute, in case something outside has changed it. One failure
+  changes nothing. After three in a row nobody knows which list is in force: from then on no network opens,
+  and the daemon tries to empty the list. Networks that are open stay so for the ten seconds this
+  may take. If it fails or gives no answer, everyone is blocked until one of the two lists is set.
+- When something outside has changed a network, the allow-list may have changed with it. So nothing opens,
+  not that network nor any other, before the list was set again after that. Any network that was not
+  there counts as such a change, also a new engineer's.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
   to bring them back every minute until it works. A failed reload alone is not such a case.
-- No network is opened while it is not known that the stored office allow-list is in force. When a
-  change of the list fails, networks that are open stay open while the stored list is set again:
-  until then one of the two lists is in force, and an administrator has set both. If it can
-  neither be set again nor emptied, everyone is blocked. Each of these tries has two minutes.
+- The office allow-list: when the daemon starts, or after a change that failed, it sets the stored
+  list. If that fails it sets an empty one. Then nobody reaches the office, everyone keeps their
+  internet, and it tries the stored list again every minute (`in_force` is false meanwhile).
+  - This is safe: a list counts as set only when it was read back, an empty one allows less than any
+    other, and setting a list is one step. So the router has the empty or the stored list, and never
+    one that was withdrawn.
+  - If not even an empty list can be set, nobody knows which one is in force, and everyone is
+    blocked. No network is opened before one of the two is known to be there.
+  - While a change is under way, networks that are open stay open: an administrator has set both
+    lists. That change has two minutes.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.
 - Rule types are `domain`, `domain_suffix` (the name and everything below it) and `ip_cidr`
@@ -145,6 +185,14 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
     the last working profile can't be restored. The result says so.
   - A stop, suspend or delete during a reload blocks at once.
   - A daemon that was killed in a reload loads the last working profile, then repeats the reload.
+- A new subscription link goes the same way as a reload, with the new link. It replaces the stored one
+  only when its profile has passed every check; otherwise the link and the profile stay as they
+  were. For someone stopped or suspended the core runs behind the closed network for the checks, and
+  is stopped again. For someone whose set-up failed, the set-up is repeated with the new link.
+- The control instance has a subscription link of its own, with the same checks. It serves nobody, so
+  it may restart for them. The daemon starts it after a boot and when it has died. While it is down,
+  followers keep their choices. A change of its profile changes nobody's choices by itself: they are
+  copied at the next choice, start or reload.
 - Reload All does the same for everyone online and reports each result. Two profiles at a time are
   fetched or loaded. One that hangs gives up its place after 15 seconds.
 
@@ -172,7 +220,8 @@ The section `portal` of `/etc/config/oc-office` turns it on:
 | `enabled` | 0 | the portal runs when this and `office.enabled` are 1 |
 | `certificate`, `key` | empty | PEM files, in a directory with nothing else in it |
 | `port`, `http_port` | 19443, 19080 | its ports on the router's address in each engineer network |
-| `listen`, `listen_http` (lists) | empty | more addresses with a port, such as 192.0.2.1:8443 |
+| `dns_port` | 19053 | the same for DNS |
+| `listen`, `listen_http` (lists) | empty | more addresses with a port, such as 192.0.2.1:8443; the check covers them too |
 
 - **Address.** It is at `https://<portal_host>`. It listens on the router's address of every slot,
   taken or not, from its start, so a new engineer needs no restart. It never listens on all
@@ -205,6 +254,37 @@ The section `portal` of `/etc/config/oc-office` turns it on:
   replaced until they apply one of the two. The same happens with a page from an earlier
   sign-in, which may have been another person's.
 
+## Pages in LuCI
+
+Services > Office Network: Engineers, Control, Company rules, Reload.
+
+- **The entry appears without a restart.** LuCI rebuilds its menu when a file in
+  `/usr/share/luci/menu.d` comes or goes. The rights of an account are read at its login, so whoever is
+  signed in during the install stays signed in and sees the entry after the next login. `uhttpd`
+  and `rpcd` keep running. Removing the package removes the entry the same way.
+- **Who may use them.** The package has an access right of its own, `openclash-office`. `root` and every
+  account with all rights have it. In `/etc/config/rpcd` an account can get it as `read`, which shows
+  everything but the secrets, or as `write`. Someone with `write` has what the admin socket gives.
+  LuCI itself needs `unauthenticated` and `luci-base` as `read` too, or it says "Session expired" on every
+  page.
+- **How they reach the daemon.** Every request is a POST to one address with LuCI's request token, so
+  another site can neither read nor change anything. `/usr/lib/lua/luci/openclash_office.lua` checks
+  the right, looks the call up in a fixed list, checks the form of the id, and passes the JSON between
+  the browser and `admin.sock`. It puts no value from a request into a command. The daemon's
+  90-day log gets the name of the LuCI account.
+- **Secrets.** A Wi-Fi password is fetched by a click, once, and is in the page until Hide or until the
+  page is left. A subscription link goes in and never comes out; leaving the page empties its field. Neither is in an address, a log
+  or the browser's storage. LuCI has plain HTTP by default, which anyone on the same network can
+  read: use it over HTTPS.
+- **While `enabled` is 0** the pages say what turning it on does, show the check of the router, and
+  have a button for it. Nothing else can be done there.
+- **Operations** belong to the daemon. They go on when the page is closed, and the page shows them
+  again later.
+- **Off only when it is done.** An engineer's state says what is wanted. Until the operation behind it is `done`, the
+  pages call a stop, suspension or deletion unfinished and show the daemon's message, which says what
+  may still work. An operation the daemon no longer has is "Unknown", and a part of somebody who is gone
+  is "Deleted", never "Done".
+
 ## Socket API
 
 JSON over HTTP. An error is `{"error":{"code","message","field?"}}`. A long operation answers 202
@@ -218,28 +298,41 @@ with `{"op":"<id>"}`.
 | `POST /v1/engineers` | `{name,email,subscription,follow}`; answers `{op,id}` |
 | `POST /v1/engineers/{id}/{stop,start,suspend,resume,reload,retry}` | |
 | `PUT /v1/engineers/{id}/follow` | `{follow}` |
+| `PUT /v1/engineers/{id}/subscription` | `{subscription}`; stored once it has passed the checks |
+| `POST /v1/engineers/{id}/wifi-password/show` | answers `{password}`, once for each password |
+| `POST /v1/engineers/{id}/wifi-password/replace` | makes a new one |
 | `GET /v1/engineers/{id}/delete-preview` | what goes and what stays |
 | `DELETE /v1/engineers/{id}` | `{confirm_name}` |
+| `GET /v1/control` | `{state,exit_ip,fault}`; the state is `not_set_up`, `online` or `unhealthy` |
+| `PUT /v1/control/profile` | `{subscription}`; sets the control instance up, or changes its link |
 | `GET /v1/control/selections` | `{groups:[{name,now,options}]}` |
 | `PUT /v1/control/selections` | `{group,node}` |
 | `GET`, `PUT /v1/company-rules` | `{rev,rules:[{type,value,target}]}` |
 | `POST /v1/reload-all` | |
-| `GET`, `PUT /v1/office-access` | `{rev,rules:[{address,protocol,port}]}` |
+| `GET`, `PUT /v1/office-access` | `{rev,rules:[{address,protocol,port}]}`; `GET` adds `in_force` |
 | `GET /v1/preflight` | `{ok,problems:[{code,field?,slot?,message}]}` |
+| `GET /v1/ops` | `{ops:[...]}`: what runs, and of each kind that concerns everyone the last that ended |
 | `GET /v1/ops/{id}` | `{state,steps:[{name,state,message?}]}`, kept for a day |
 | `GET /v1/log` | `{entries:[{time,who,who_id,by,action,result}]}` |
 
 A caller may name the administrator for the log in the header `X-Office-Actor`. The subscription
-link and the Wi-Fi password are never returned.
+link is never returned. The Wi-Fi password is returned by `show` only; an engineer's
+`wifi_password` says `pending` (the controller does not have it yet), `ready` or `shown`. Each
+`show` is in the 90-day log, without the password.
+
+`devices` of an engineer is the number of connected devices. It is absent when that is not known.
+
+`retry` after a failed change of the link tries the new link again. Only a change of follow or of the
+Wi-Fi password in between leaves that possible.
 
 Engineer states: `setup_incomplete`, `online`, `stopped`, `suspended`, `deleting`, `unhealthy`.
 Operation states: `running`, `done`, `failed`, `blocked` (failed, and the person stays cut off
 until a retry succeeds).
 
 Codes: `bad_request`, `not_found`, `wrong_state`, `busy`, `stale_rev`, `invalid_rule`,
-`target_not_allowed`, `email_in_use`, `confirm_mismatch`, `nothing_to_retry`, `instance_down`,
+`target_not_allowed`, `email_in_use`, `confirm_mismatch`, `password_pending`, `already_shown`, `unfinished`, `nothing_to_retry`, `instance_down`,
 `no_free_slot`, `clash`, `capacity`, `config`, `live_read_failed`, `not_ready`, `restarting`,
-`forbidden`, `internal`.
+`too_many_sign_ins`, `forbidden`, `internal`.
 
 ### portal.sock
 
@@ -268,7 +361,7 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
   cannot be reached either, so this is for those who are signed in already.
 - Suspend: no internet, Wi-Fi password off, portal blocked, data kept.
 - Delete: block traffic and close connections, end sessions, delete the Wi-Fi password, erase
-  files, release the slot. A failed step leaves the person blocked and the slot reserved until a
+  files, release the slot. Where nothing was made yet, nothing of the router is touched. A failed step leaves the person blocked and the slot reserved until a
   retry succeeds. The sign-in account and shared settings are never deleted.
 - When blocking the traffic fails, the core is still stopped and, for suspend and delete, the
   Wi-Fi password still turned off. The block is repeated every second until it works.
@@ -280,7 +373,8 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
 
 ## Turning it on and removing it
 
-`oc-office preflight` lists what stands in the way. It needs the daemon, which runs when
+`oc-office preflight --offline` lists what stands in the way before anything is turned on. It needs no
+daemon and changes nothing. `oc-office preflight` asks the daemon the same, which runs when
 `oc-office.office.enabled` is 1 and changes nothing by itself. Removing the package first takes
 down every engineer's network, instance and Wi-Fi password, then erases the state. If that fails
 the package stays, so that no network is left without the program that knows it. An upgrade keeps

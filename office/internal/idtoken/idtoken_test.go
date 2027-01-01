@@ -274,7 +274,7 @@ func TestOnePersonCannotFillTheList(t *testing.T) {
 	}
 	full := s.size()
 	for _, v := range []*Verifier{v, s.verifier()} { // also after a restart
-		if err := s.signIn(v, "busy"); !errors.Is(err, ErrUnavailable) {
+		if err := s.signIn(v, "busy"); !errors.Is(err, ErrTooMany) {
 			t.Errorf("sign-in 21: %v", err)
 		}
 	}
