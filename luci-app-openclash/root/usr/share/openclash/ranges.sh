@@ -74,10 +74,12 @@ oc_inst_up() {
 }
 
 # instance 1 serves every source (no guard set) and is up, or is setting up its firewall
-# (OC_RANGES_INST1_START=1 from its set_firewall, before it adds its rules)
+# (OC_RANGES_INST1_START=1 from its set_firewall, before it adds its rules). Its core runs then:
+# an apply-ranges of another instance in that moment must not delete the exclusion sets its
+# rules are about to name, or those rules fail and it serves nobody (TXE-13739)
 oc_inst1_catch_all() {
    oc_has_set openclash_src && return 1
-   [ "$OC_RANGES_INST1_START" = 1 ] || oc_inst_up 1
+   [ "$OC_RANGES_INST1_START" = 1 ] || oc_inst_up 1 || { [ -z "$(oc_cidrs 1)" ] && [ -n "$(oc_core_pids 1)" ]; }
 }
 
 # what the live source sets of the up instances but 1 hold, one element per line

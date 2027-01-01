@@ -153,15 +153,21 @@ clients() {
    done
    [ -z "$bad" ] && result PASS "$check" "each client by its own instance:$good" || result FAIL "$check" "$bad"
 }
-# cores <n...>: wait until these instances run with their rules in place; prints those that do not
+# cores <n...>: wait until these instances run, their last start put the rules in place, and no
+# firewall reload is under way (WAN coming up after a boot starts one); prints those that do not
 cores() {
-   local n i f
+   local n i f quiet=0
    for n in "$@"; do
       f=/tmp/openclash_$n.log; [ "$n" = 1 ] && f=/tmp/openclash.log
-      for i in $(seq 1 90); do vm "tail -n 3 $f 2>/dev/null | grep -q 'Start Successful'" 2>/dev/null && continue 2; sleep 2; done
+      for i in $(seq 1 90); do vm "awk '/OpenClash Start Running/ { ok = 0 } /OpenClash Start Successful/ { ok = 1 } END { exit !ok }' $f" 2>/dev/null && continue 2; sleep 2; done
       echo -n " $n"
    done
-   sleep 5
+   for i in $(seq 1 90); do
+      if vm "ps w | grep -q '[o]penclash.* reload'" 2>/dev/null; then quiet=0; else quiet=$((quiet + 1)); fi
+      [ "$quiet" -ge 10 ] && return 0
+      sleep 1
+   done
+   echo -n " (a firewall reload does not end)"
 }
 # same <check> <numbers before> <detail> <n...>: these instances run, and no number changed
 same() {
@@ -191,7 +197,7 @@ part_above9() {
    prep; hot_install
    a9 900 a01_default_limit a02_mixed a03_numbers a04_luci
    clients clients-of-seven 1 2 9 10 13 20 21
-   a9 900 a05_refusals a06_settings a07_never_catch_all
+   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race
    clients clients-after-refusals 1 2 9 10 13 20 21
    a9 600 a08_remove_two
    clients clients-without-2 1 9 10 13 20 21

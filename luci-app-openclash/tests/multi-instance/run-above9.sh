@@ -278,6 +278,52 @@ a08_remove_two() {
    sh "$RS" check-ranges >/dev/null 2>&1 && pass "check-ranges matches" || fail "check-ranges: $(sh "$RS" check-ranges 2>&1 | head -2)"
 }
 
+a10_fw4_reload() {
+   # a full fw4 reload wipes the rules of every instance; those of 2..9 reload one after
+   # another, those from 10 up after them, all at once
+   T=a10
+   local n p r s t0 last=0 slow="" times="" done=""
+   t0=$(date +%s)
+   fw4 -q reload >/dev/null 2>&1 &
+   while [ $(($(date +%s) - t0)) -lt 10 ] && nft list chain inet fw4 dstnat 2>/dev/null | grep -q openclash; do :; done
+   while s=$(($(date +%s) - t0)); [ "$s" -lt 90 ] && [ "$(echo $done | wc -w)" -lt 7 ]; do
+      r=$(nft list chain inet fw4 dstnat 2>/dev/null)
+      for n in $ALL; do
+         case " $done " in *" $n "*) continue ;; esac
+         p="oc${n}_openclash"; [ "$n" = 1 ] && p="jump openclash"
+         echo "$r" | grep -q "$p" || continue
+         done="$done $n"; times="$times $n:${s}s"
+         [ "$n" = 2 ] || [ "$n" = 9 ] && last=$s
+         [ "$n" -ge 10 ] && [ $((s - last)) -gt 15 ] && slow="$slow $n"
+      done
+      sleep 1
+   done
+   wait
+   [ "$(echo $done | wc -w)" = 7 ] && [ -z "$slow" ] && pass "rules back after a fw4 reload:$times" || fail "rules back after a fw4 reload:$times; over 15 s after 2 and 9:$slow"
+   sleep 5
+   # two reloads at once leave each rule once
+   fw4 -q reload >/dev/null 2>&1 & fw4 -q reload >/dev/null 2>&1 & wait
+   s=0; while [ "$s" -lt 60 ] && ps w | grep -q '[o]penclash.* reload'; do sleep 1; s=$((s + 1)); done; sleep 2
+   r=$(nft list table inet fw4 | grep -E 'oc[0-9]+_|\[oc[0-9]+\]' | grep -E '^\t\t.*(counter|jump)' | sed 's/packets [0-9]* bytes [0-9]*//' | grep 'jump oc' | sort | uniq -d)
+   [ -z "$r" ] && sh "$RS" check-ranges >/dev/null 2>&1 && pass "two reloads at once: no jump twice, check-ranges matches" || fail "two reloads at once: $(echo "$r" | head -2) $(sh "$RS" check-ranges 2>&1 | head -2)"
+}
+
+a11_excl_race() {
+   # instance 1 sets up its rules: its exclusion sets are there, its chains not yet. Another
+   # instance's apply-ranges right then must leave the sets
+   T=a11
+   /etc/init.d/openclash reload revert >/dev/null 2>&1
+   OC_RANGES_INST1_START=1 sh "$RS" apply-ranges >/dev/null 2>&1
+   nft list set inet fw4 openclash_excl >/dev/null 2>&1 || fail "no exclusion set to test with"
+   sh "$RS" apply-ranges >/dev/null 2>&1
+   nft list set inet fw4 openclash_excl >/dev/null 2>&1 && pass "instance 1 keeps its exclusion sets while it sets up its rules" || fail "another instance's apply-ranges deleted the exclusion sets instance 1 is about to use"
+   : > /tmp/openclash.log
+   /etc/init.d/openclash reload manual >/dev/null 2>&1
+   local i=0; while [ "$i" -lt 60 ] && ! grep -q 'Firewall Reload Successful' /tmp/openclash.log; do sleep 1; i=$((i + 1)); done
+   sleep 1
+   nft list chain inet fw4 dstnat | grep -q 'jump openclash$' && sh "$RS" check-ranges >/dev/null 2>&1 && pass "instance 1 has its rules back" || fail "instance 1 after the reload: $(sh "$RS" check-ranges 2>&1 | head -2)"
+}
+
 a09_firewall() {
    # fw4 fails as a whole, and the router has no firewall, when one include lost its path
    T=a09

@@ -137,6 +137,10 @@ add_instance() {
 remove_instance() {
    local n="$1"
    extra_instance "$n" || die "instance $n cannot be removed"
+   # a firewall reload of it in the background (its include) ends first
+   mkdir -p /tmp/lock
+   exec 884>"/tmp/lock/openclash_$n.reload"
+   flock -x 884
    [ -f "/etc/config/openclash_$n" ] || die "instance $n does not exist"
 
    if [ -e "/etc/init.d/openclash_$n" ]; then

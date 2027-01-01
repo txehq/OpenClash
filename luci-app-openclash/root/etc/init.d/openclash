@@ -1363,6 +1363,11 @@ mkdir -p /var/etc
 cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
 ${OC_INIT} reload "firewall"
 EOF
+# fw4 runs the includes one after another, about 6 s each, and only then the next instance has its
+# rules again: those from 10 up reload in the background, one reload per instance at a time (TXE-13739)
+[ "$OC_INSTANCE" -lt 10 ] || cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
+(flock -x 9; ${OC_INIT} reload "firewall" 9>&-) 9>/tmp/lock/openclash${OC_SFX}.reload </dev/null >/dev/null 2>&1 &
+EOF
 
 #common ports
 if [ -n "$common_ports" ] && [ "$common_ports" != "0" ]; then
@@ -4159,6 +4164,8 @@ reload_service()
    if oc_core_running && [ "$enable" == "1" ] && [ "$1" == "firewall" ]; then
       #sleep for avoiding system unready
       sleep 5
+      #stopped or removed meanwhile (an instance from 10 up reloads in the background)
+      [ "$OC_INSTANCE" -lt 10 ] || oc_core_running || return 0
       NOW_TS=$(date +%s)
       LAST_LINE=$(grep "Reload OpenClash Firewall Rules...$" "$LOG_FILE" | tail -n 1)
       LAST_TIME=$(echo "$LAST_LINE" | awk '{print $1" "$2}')
