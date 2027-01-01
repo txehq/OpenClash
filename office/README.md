@@ -134,7 +134,7 @@ port outside the router, not from what the client sees.
 | scenario | |
 |---|---|
 | reloads | fw4 reload and restart, network reload, WAN reconnect, under traffic |
-| core | no core yet, a core that dies |
+| core | no core yet, and nothing else of the router gets its packets; a core that dies |
 | dnsmasq | the router's own dnsmasq keeps its process and configuration, whatever an instance does |
 | isolation | other engineers, the office LAN and the router; TCP, UDP, ICMP, IPv6, forged packets; the table or all of fw4 missing |
 | beside-instance-1 | instance 1 stopped, as a catch-all and as the router's own proxy; strict source checks |

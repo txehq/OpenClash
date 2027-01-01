@@ -9,12 +9,14 @@
 //	netctl beside <slot> <other>   inspect slot while Ensure of the other hangs, with an ip in /tmp/hangs
 //	netctl minute <n> <seconds> [<service>]...   ask for n engineers again and again
 //	netctl hung <slot>        with an nft in /tmp/hangs that never returns
+//	netctl hear <seconds> <port>...   a program that listens on every address, TCP and UDP: what it got
 //	netctl office [<ip> <tcp|udp> <port>]...
 package main
 
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strconv"
@@ -95,6 +97,43 @@ func main() {
 			fmt.Printf("access: %v, opened and blocked in %d ms while nft hangs\n", s, time.Since(t).Milliseconds())
 			stop()
 			<-left
+		}
+	case "hear":
+		got := make(chan string, 1000)
+		for _, port := range args[2:] {
+			u, e := net.ListenPacket("udp4", "0.0.0.0:"+port)
+			l, e2 := net.Listen("tcp4", "0.0.0.0:"+port)
+			if e != nil || e2 != nil {
+				fmt.Println("error:", e, e2)
+				os.Exit(1)
+			}
+			go func() {
+				b := make([]byte, 500)
+				for {
+					if _, from, e := u.ReadFrom(b); e == nil {
+						got <- fmt.Sprint("udp ", port, " from ", from)
+						_, _ = u.WriteTo(b[:1], from)
+					}
+				}
+			}()
+			go func() {
+				for {
+					if c, e := l.Accept(); e == nil {
+						got <- fmt.Sprint("tcp ", port, " from ", c.RemoteAddr(), " to ", c.LocalAddr())
+						_ = c.Close()
+					}
+				}
+			}()
+		}
+		fmt.Println("listening")
+		for end := time.After(time.Duration(slot) * time.Second); ; {
+			select {
+			case l := <-got:
+				fmt.Println(l)
+				continue
+			case <-end:
+			}
+			break
 		}
 	case "watch":
 		n.Watch(context.Background(), func(err error) { fmt.Println("error:", err) })
