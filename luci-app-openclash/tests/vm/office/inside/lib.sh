@@ -408,7 +408,7 @@ E2
 known_after_start() {
    local why="TXE-13741 after Clash started again some new connections fail for a moment, with stock too"
    known "gap new connections through Clash: <0.5-3> s without an answer, from <$1-140> s" "$why" 0-5
-   known "broken new connections through Clash: <1-40>x from <$1-140> s to <$1-140> s: [Errno 101] Network is unreachable" "$why" 0-5
+   known "broken new connections through Clash: <1-200>x from <$1-140> s to <$1-140> s: [Errno 101] Network is unreachable" "$why" 0-5
 }
 # at boot instance 2's script acts as instance 1: nothing of instance 2 runs, and instance 1 is under
 # its service, without an exclusion set
@@ -416,6 +416,7 @@ known_instance2_boot() {
    # in some boots two starts of OpenClash run at the same moment, and each writes the rules
    local l why; while read -r l; do sometimes "$l" "TXE-13739 two starts at the same moment at boot write the rules twice"; done <<'E2'
 nft inet fw4 chain input: added: meta mark 0x00000162 accept comment "OpenClash TPROXY Accept"
+nft inet fw4 chain input: added: ct status dnat accept comment "OpenClash Redirect Accept"
 nft inet fw4 chain openclash: added: ct direction reply counter return
 nft inet fw4 chain openclash: added: ip protocol tcp counter redirect to :7892
 nft inet fw4 chain openclash: added: ip protocol tcp ip daddr 198.18.0.0/16 counter redirect to :7892

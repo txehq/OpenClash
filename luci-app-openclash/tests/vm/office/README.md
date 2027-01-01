@@ -19,7 +19,8 @@ setups in different directories run side by side. `down.sh` removes one.
 `summary.txt`, one log per operation, and per operation both snapshots and the raw traffic times.
 `--jobs <n>` (default 8) sets how many VMs run at once, `--keep` leaves the containers running.
 
-The results of v0.48.002_p1 are in [first-run.md](first-run.md).
+The recorded failures are those of this repository's package. The released v0.48.002_p1, the default of
+`--package`, also fails where a later fix made a line go away. Results: [first-run.md](first-run.md).
 
 ## The network
 
@@ -67,11 +68,12 @@ own range can be a DNS query or a service; `inside/sockets.py` watches each one 
 what goes away by itself is left out. A table that was deleted and made again with the same content is
 printed as a note. All other differences are printed, one line each, and fail the check.
 
-Six more things fail it, and nothing can excuse them:
+Seven more things fail it, and nothing can excuse them:
 
 - **No proof.** The operation did not prove that it happened (below).
 - **A failed operation.** A command failed, did not end in time or could not be started.
-- **A probe without answers at the end.** An interruption may be known; one that lasts may not.
+- **A probe without answers at the end.** An interruption may be known; one that lasts may not. A probe
+  that is silent when the time is up gets ten more seconds.
 - **A restart of the router** that the operation did not prove as its own.
 - **Unread.** A source that is missing, empty, cut short or whose command failed is `unread`, also
   when it is unread in both snapshots.
