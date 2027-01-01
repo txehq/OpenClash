@@ -323,8 +323,9 @@ async function manage(root, id) {
 			return;
 		secret = h('code', { tabindex: 0 }, answer.password);
 		answer = null;
+		e = { ...e, wifi_password: 'shown' };
 		fill(wifi, h('div', { class: 'cbi-section' }, h('h3', {}, _('Wi-Fi password')), h('p', { class: 'office-row' }, secret,
-			button(_('Hide'), 'neutral', errors, async () => { hide(); await refresh(); drawWifi(); })),
+			button(_('Hide'), 'neutral', errors, async () => { drawWifi(); await refresh(); })),
 			h('p', {}, _('Write it down or hand it over now. It is not shown again.'))));
 		secret.focus();
 	}
