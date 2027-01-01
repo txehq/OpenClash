@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/numbering"
+	"github.com/txehq/OpenClash/office/internal/secret"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
 
@@ -82,17 +84,8 @@ func (w *worker) start() {
 			if gone {
 				return
 			}
-			if pause == 0 {
-				continue
-			}
-			var timer <-chan time.Time
-			if pause > 0 {
-				timer = time.After(pause)
-			}
-			select {
-			case <-w.wake:
-			case <-timer:
-			case <-w.e.ctx.Done():
+			if pause != 0 {
+				w.e.rest(w.wake, pause)
 			}
 		}
 	}()
@@ -276,7 +269,7 @@ func (w *worker) upkeep(ctx context.Context, p *store.Engineer) error {
 	}
 	_, err := w.cutOff(ctx, p)
 	if !w.made && p.State != store.Deleting && context.Cause(ctx) == nil { // a reboot removes it
-		no := w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.Network.Ensure(ctx, p.Alloc) })
+		no := do(w.e, ctx, w.e.Backends.Network.Ensure, p.Alloc)
 		w.made = no == nil
 		err = errors.Join(err, no)
 	}
@@ -305,17 +298,33 @@ func (w *worker) serve(ctx context.Context, p *store.Engineer) error {
 			return err
 		}
 	}
-	for _, name := range toServe {
-		if _, err := w.step(ctx, name); err != nil {
-			return w.fault(ctx, "reconcile failed at "+name, err)
+	_, err := w.steps(ctx, "reconcile", toServe)
+	return err
+}
+
+// steps takes an online engineer through all the steps to an open network, or leaves them closed
+// with a fault.
+func (w *worker) steps(ctx context.Context, what string, names []string) (notes string, err error) {
+	for _, name := range names {
+		msg, err := w.step(ctx, name)
+		if err != nil {
+			if err := w.fault(ctx, what+" failed at "+name, err); errors.Is(err, errNewer) || errors.Is(err, errShutdown) {
+				return "", err
+			}
+			return "", refuse(http.StatusInternalServerError, "failed", "%s: %s", name, w.e.explain(err, "step", name, "engineer", w.id))
 		}
+		if msg != "" && notes != "" {
+			msg = "; " + msg
+		}
+		notes += msg
 	}
 	w.setFault("")
-	return nil
+	w.settle()
+	return notes, nil
 }
 
 func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
-	ip, err := look(ctx, w.e.StepTimeout, func(ctx context.Context) (string, error) { return w.e.Backends.Profiles.ExitIP(ctx, p.Alloc) })
+	ip, err := look(ctx, w.e.StepTimeout, w.e.Backends.Profiles.ExitIP, p.Alloc)
 	if err != nil {
 		return w.fault(ctx, "recheck failed at check_exit", err)
 	}
@@ -328,7 +337,7 @@ func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
 
 // shut closes the gate and waits for the result of a try; it is repeated until it works.
 func (w *worker) shut(ctx context.Context) (string, error) {
-	err := w.e.call(ctx, func(ctx context.Context) (err error) { w.at, err = w.gate.closeAt(ctx, w.at); return err })
+	err := do(w.e, ctx, func(ctx context.Context, at int) (err error) { w.at, err = w.gate.closeAt(ctx, at); return err }, w.at)
 	if err == nil || errors.Is(err, errNewer) {
 		return "", err
 	}
@@ -340,8 +349,7 @@ func (w *worker) shut(ctx context.Context) (string, error) {
 // stopped core has no way to the internet.
 func (w *worker) shutOff(ctx context.Context) {
 	if _, err := w.shut(ctx); err != nil && !errors.Is(err, errNewer) && context.Cause(ctx) == nil {
-		err := w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.Instances.Stop(ctx, w.gate.a) })
-		if err != nil {
+		if err := do(w.e, ctx, w.e.Backends.Instances.Stop, w.gate.a); err != nil {
 			w.e.Logger.Error("nor could the instance be stopped", "engineer", w.id, "error", w.e.scrub(err.Error()))
 		}
 	}
@@ -354,13 +362,13 @@ func (w *worker) cutOff(ctx context.Context, p *store.Engineer) (note string, er
 	if errors.Is(err, errNewer) {
 		return "", err
 	}
-	stopped := w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.Instances.Stop(ctx, p.Alloc) })
+	stopped := do(w.e, ctx, w.e.Backends.Instances.Stop, p.Alloc)
 	var wifi error
 	switch p.State {
 	case store.Suspended:
-		wifi = w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.WiFi.Disable(ctx, wifiUser(p)) })
+		wifi = do(w.e, ctx, w.e.Backends.WiFi.Disable, wifiUser(p))
 	case store.Deleting:
-		wifi = w.e.call(ctx, func(ctx context.Context) error { return w.e.Backends.WiFi.Delete(ctx, wifiUser(p)) })
+		wifi = do(w.e, ctx, w.e.Backends.WiFi.Delete, wifiUser(p))
 	}
 	if wifi != nil {
 		note += "; the Wi-Fi password may still work"
@@ -549,15 +557,15 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		e.Hook("after step " + name)
 	}()
 	b, a := e.Backends, p.Alloc
-	do := func(fn func(context.Context) error) (string, error) { return "", e.call(ctx, fn) }
+	fetch := func(ctx context.Context, link secret.Text) error { return b.Profiles.Import(ctx, a, link) }
 	switch name {
 	case "create_instance":
-		return do(func(ctx context.Context) error { return b.Instances.Ensure(ctx, a) })
+		return "", do(e, ctx, b.Instances.Ensure, a)
 	case "import_profile":
-		return do(func(ctx context.Context) error { return b.Profiles.Import(ctx, a, p.Subscription) })
+		return "", do(e, ctx, fetch, p.Subscription)
 	case "refresh_profile":
 		warning := ""
-		if _, err := do(func(ctx context.Context) error { return b.Profiles.Import(ctx, a, p.Subscription) }); err != nil {
+		if err := do(e, ctx, fetch, p.Subscription); err != nil {
 			if context.Cause(ctx) != nil {
 				return "", err
 			}
@@ -566,13 +574,13 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		return msg, w.change(func(p *store.Engineer) { p.Warning = warning })
 	case "create_network":
-		return do(func(ctx context.Context) error { return b.Network.Ensure(ctx, a) })
+		return "", do(e, ctx, b.Network.Ensure, a)
 	case "create_wifi":
-		return do(func(ctx context.Context) error { return b.WiFi.Ensure(ctx, wifiUser(p)) })
+		return "", do(e, ctx, b.WiFi.Ensure, wifiUser(p))
 	case "disable_wifi":
-		return do(func(ctx context.Context) error { return b.WiFi.Disable(ctx, wifiUser(p)) })
+		return "", do(e, ctx, b.WiFi.Disable, wifiUser(p))
 	case "delete_wifi":
-		return do(func(ctx context.Context) error { return b.WiFi.Delete(ctx, wifiUser(p)) })
+		return "", do(e, ctx, b.WiFi.Delete, wifiUser(p))
 	case "start_instance", "reload_instance":
 		// never behind an open gate: a stop before this may still be trying to close it
 		if note, err := w.shut(ctx); err != nil {
@@ -582,23 +590,19 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		if name == "reload_instance" {
 			run = b.Instances.Reload
 		}
-		return "", e.heavy(ctx, func(ctx context.Context) error {
-			return e.call(ctx, func(ctx context.Context) error { return run(ctx, a) })
-		})
+		return "", e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, run, a) })
 	case "stop_instance":
-		return do(func(ctx context.Context) error { return b.Instances.Stop(ctx, a) })
+		return "", do(e, ctx, b.Instances.Stop, a)
 	case "apply_rules":
 		personal, err := e.Store.LoadRules(w.id)
 		if err != nil {
 			return "", err
 		}
-		return do(func(ctx context.Context) error {
-			return b.Rules.Apply(ctx, a, ruleSet(e.companyFor(w.id), personal.Rules))
-		})
+		return "", e.applyRules(ctx, p, e.companyFor(w.id), personal.Rules)
 	case "follow", "follow_now":
 		return w.follow(ctx, p, name == "follow_now")
 	case "check_exit":
-		ip, err := look(ctx, e.StepTimeout, func(ctx context.Context) (string, error) { return b.Profiles.ExitIP(ctx, a) })
+		ip, err := look(ctx, e.StepTimeout, b.Profiles.ExitIP, a)
 		if err != nil {
 			return "", err
 		}
@@ -611,10 +615,10 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		e.Sessions.EndAll(w.id)
 		return "", nil
 	case "erase":
-		if _, err := do(func(ctx context.Context) error { return b.Instances.Remove(ctx, a) }); err != nil {
+		if err := do(e, ctx, b.Instances.Remove, a); err != nil {
 			return "", err
 		}
-		if _, err := do(func(ctx context.Context) error { return b.Network.Remove(ctx, a) }); err != nil {
+		if err := do(e, ctx, b.Network.Remove, a); err != nil {
 			return "", err
 		}
 		if err := e.Store.DeleteRules(w.id); err != nil {
@@ -632,7 +636,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 
 func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 	e := w.e
-	run, err := look(ctx, e.StepTimeout, func(ctx context.Context) (backend.Running, error) { return e.Backends.Instances.Inspect(ctx, p.Alloc) })
+	run, err := look(ctx, e.StepTimeout, e.Backends.Instances.Inspect, p.Alloc)
 	if err != nil {
 		return err
 	}
@@ -640,11 +644,11 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 		return refuse(http.StatusConflict, "instance_down", "the instance is not running")
 	}
 	// it may be gone since a reboot
-	if err := e.call(ctx, func(ctx context.Context) error { return e.Backends.Network.Ensure(ctx, p.Alloc) }); err != nil {
+	if err := do(e, ctx, e.Backends.Network.Ensure, p.Alloc); err != nil {
 		return err
 	}
 	w.made = true
-	if err := e.call(ctx, e.access.wait); err != nil {
+	if err := do(e, ctx, waitFor, &e.access); err != nil {
 		return err
 	}
 	if w.at, err = w.gate.openAt(ctx, w.at); err != nil {
@@ -677,10 +681,10 @@ func (w *worker) follow(ctx context.Context, p *store.Engineer, strict bool) (st
 		return "there is no control instance yet", nil
 	}
 	var missing []string
-	err := w.e.call(ctx, func(ctx context.Context) (err error) {
-		missing, err = w.e.Backends.Follow.Copy(ctx, *control, p.Alloc)
+	err := do(w.e, ctx, func(ctx context.Context, from numbering.Alloc) (err error) {
+		missing, err = w.e.Backends.Follow.Copy(ctx, from, p.Alloc)
 		return err
-	})
+	}, *control)
 	if err != nil {
 		if strict || context.Cause(ctx) != nil {
 			return "", err

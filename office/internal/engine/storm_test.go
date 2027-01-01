@@ -97,6 +97,8 @@ type storm struct {
 	shared bool // what concerns everyone has faults too
 	disk   bool // the disk is full at times
 
+	slowest time.Duration // operation of an engineer without faults
+
 	mu       sync.Mutex
 	d        *life
 	people   map[string]*person
@@ -671,6 +673,9 @@ func (s *storm) check() {
 			continue
 		}
 		text := fmt.Sprintf("%s of %s, who has no faults: %+v", o.Kind, p.name, o.Steps)
+		if o.State == store.Running && ready {
+			s.slowest = max(s.slowest, time.Since(w.at))
+		}
 		if o.State == store.Running && ready && time.Since(w.at) > cleanBound {
 			s.wrong("delayed by others", "after %v: %s", time.Since(w.at), text)
 		}
@@ -742,6 +747,7 @@ func (s *storm) end(d *life) {
 func (s *storm) run() {
 	defer func() {
 		if os.Getenv("OC_STORM_TRACE") != "" {
+			s.t.Logf("the slowest operation of an engineer without faults took %v", s.slowest)
 			s.t.Logf("every event:\n%s", strings.Join(s.trace, "\n"))
 		}
 	}()

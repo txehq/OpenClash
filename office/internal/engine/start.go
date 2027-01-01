@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/rules"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
@@ -98,21 +98,18 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 	ctx, cancel := context.WithTimeout(ctx, readLimit)
 	defer cancel()
 	unread := func(what string, err error) string { return what + " cannot be read: " + e.scrub(err.Error()) }
-	if err := e.access.wait(ctx); err != nil {
+	if err := waitFor(ctx, &e.access); err != nil {
 		return "the office allow-list in force is not known"
 	}
 	b := e.Backends
-	for what, fn := range map[string]func(context.Context) (bool, error){
-		"the gate":    func(ctx context.Context) (bool, error) { return b.Gate.IsOpen(ctx, p.Alloc) },
-		"the network": func(ctx context.Context) (bool, error) { return b.Network.Inspect(ctx, p.Alloc) },
-	} {
-		if ok, err := look(ctx, readLimit, fn); err != nil {
+	for what, fn := range map[string]func(context.Context, numbering.Alloc) (bool, error){"the gate": b.Gate.IsOpen, "the network": b.Network.Inspect} {
+		if ok, err := look(ctx, readLimit, fn, p.Alloc); err != nil {
 			return unread(what, err)
 		} else if !ok {
 			return what + " is not as it should be"
 		}
 	}
-	run, err := look(ctx, readLimit, func(ctx context.Context) (backend.Running, error) { return b.Instances.Inspect(ctx, p.Alloc) })
+	run, err := look(ctx, readLimit, b.Instances.Inspect, p.Alloc)
 	switch {
 	case err != nil:
 		return unread("the instance", err)
@@ -121,7 +118,7 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 	case run.Config != p.Opened.Config:
 		return "the instance runs another configuration"
 	}
-	if _, err := look(ctx, readLimit, func(ctx context.Context) (any, error) { return nil, b.Instances.Healthy(ctx, p.Alloc) }); err != nil {
+	if err := e.healthy(ctx, readLimit, p); err != nil {
 		return "the instance is not healthy: " + e.scrub(err.Error())
 	}
 	personal, err := e.Store.LoadRules(p.ID)
@@ -136,9 +133,9 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 		}
 	}
 	for _, c := range company {
-		same, err := look(ctx, readLimit, func(ctx context.Context) (bool, error) {
-			return b.Rules.InForce(ctx, p.Alloc, ruleSet(c, personal.Rules))
-		})
+		same, err := look(ctx, readLimit, func(ctx context.Context, want rules.Set) (bool, error) {
+			return b.Rules.InForce(ctx, p.Alloc, want)
+		}, ruleSet(c, personal.Rules))
 		if err != nil {
 			return unread("the rules", err)
 		}

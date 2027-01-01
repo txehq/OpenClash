@@ -70,20 +70,15 @@ func (e *Engine) Create(ctx context.Context, by string, in NewEngineer) (id, op 
 	}
 	// Before the lock, because it may take long. Who gets a slot meanwhile is in the store, which
 	// is read below. Who loses one may still be in here, and then this is refused once.
-	snap, err := look(ctx, readLimit, e.Live.Snapshot)
+	snap, err := e.snapshot(ctx)
 	if err != nil {
 		e.Logger.Error("the router's state cannot be read", "error", e.scrub(err.Error()))
 		return "", "", refuse(http.StatusServiceUnavailable, "live_read_failed", "the router's state cannot be read, so clashes cannot be ruled out")
 	}
-	e.admit.Lock()
-	defer e.admit.Unlock()
-	if err := e.closing(); err != nil {
-		return "", "", err
-	}
 	eng := &store.Engineer{ID: newID("eng_"), Name: in.Name, Email: in.Email, State: store.SetupIncomplete,
 		Subscription: in.Link, WiFiPassword: newPassword(), Follow: in.Follow, Created: e.Now().UTC()}
 	o := e.newOp("create", eng.ID, by, kinds["create"].steps)
-	err = e.Store.Update(func(s *store.State) error {
+	err = e.admit(func(s *store.State) error {
 		for _, other := range s.Engineers {
 			if other.Email == in.Email {
 				return &Error{http.StatusConflict, "email_in_use", "another engineer has this email", "email"}
@@ -115,12 +110,8 @@ func (e *Engine) Create(ctx context.Context, by string, in NewEngineer) (id, op 
 		s.Engineers[eng.ID] = eng
 		e.addOp(s, o)
 		return nil
-	})
-	if err != nil {
-		return "", "", err
-	}
-	e.addWorker(eng).start()
-	return eng.ID, o.ID, nil
+	}, func() { e.addWorker(eng).start() })
+	return eng.ID, o.ID, err
 }
 
 // newPassword is a Wi-Fi password without letters that look alike.
@@ -150,11 +141,17 @@ func (e *Engine) Health(ctx context.Context, eng *store.Engineer) string {
 			return store.Unhealthy
 		}
 	}
-	_, err := look(ctx, 3*time.Second, func(ctx context.Context) (any, error) { return nil, e.Backends.Instances.Healthy(ctx, eng.Alloc) })
-	if err != nil {
+	if err := e.healthy(ctx, 3*time.Second, eng); err != nil {
 		return store.Unhealthy
 	}
 	return store.Online
+}
+
+func (e *Engine) healthy(ctx context.Context, limit time.Duration, p *store.Engineer) error {
+	_, err := look(ctx, limit, func(ctx context.Context, a numbering.Alloc) (any, error) {
+		return nil, e.Backends.Instances.Healthy(ctx, a)
+	}, p.Alloc)
+	return err
 }
 
 func noControl() error {
@@ -170,7 +167,7 @@ func (e *Engine) ControlGroups(ctx context.Context) ([]backend.Group, error) {
 	if control == nil {
 		return nil, noControl()
 	}
-	groups, err := look(ctx, readLimit, func(ctx context.Context) ([]backend.Group, error) { return e.Backends.Follow.Groups(ctx, *control) })
+	groups, err := look(ctx, readLimit, e.Backends.Follow.Groups, *control)
 	if err != nil {
 		return nil, refuse(http.StatusConflict, "instance_down", "the control instance cannot be read: %s", e.explain(err))
 	}
@@ -284,8 +281,8 @@ func (e *Engine) checkAccess(in []backend.AccessRule) ([]backend.AccessRule, err
 // matches an engineer nobody has claimed binds them to the issuer and subject; after that
 // only these count.
 func (e *Engine) SignIn(c idtoken.Claims) (handle string, expires time.Time, err error) {
-	e.admit.Lock() // a suspend that is being accepted must not miss this session
-	defer e.admit.Unlock()
+	e.admission.Lock() // a suspend that is being accepted must not miss this session
+	defer e.admission.Unlock()
 	var found *store.Engineer
 	match := func(s *store.State) *store.Engineer {
 		for _, eng := range s.Engineers {
@@ -383,7 +380,7 @@ func (e *Engine) SetPersonal(engineer string, rev int, in []rules.Rule, undo boo
 	case errors.Is(r.err, errNewer):
 		return none, refuse(http.StatusConflict, "busy", "another change is running; try again when it has finished")
 	case errors.Is(r.err, errShutdown):
-		return none, e.closing()
+		return none, errClosing
 	case errors.Is(r.err, context.DeadlineExceeded):
 		return none, refuse(http.StatusInternalServerError, "instance_down", "the rules took too long; your network is blocked until it is checked")
 	case r.err != nil:
@@ -432,9 +429,7 @@ func (w *worker) personal(ctx context.Context, eng *store.Engineer, rev int, in 
 		return none, ruleError(err)
 	}
 	apply := func(personal []rules.Rule) error {
-		return e.call(ctx, func(ctx context.Context) error {
-			return e.Backends.Rules.Apply(ctx, eng.Alloc, ruleSet(s.Company.Rules, personal))
-		})
+		return e.applyRules(ctx, eng, s.Company.Rules, personal)
 	}
 	entry := officelog.Entry{Who: eng.Name, WhoID: eng.ID, By: eng.Name, Action: action, Result: store.Done}
 	if err = apply(next.Rules); err == nil {
@@ -476,7 +471,9 @@ func (e *Engine) CheckHost(ctx context.Context, eng *store.Engineer, host string
 	if layer, rule := ruleSet(e.Store.Get().Company.Rules, personal.Rules).Match(host); rule != nil {
 		return rule.Target, layer, rule, nil
 	}
-	target, err = look(ctx, readLimit, func(ctx context.Context) (string, error) { return e.Backends.Rules.ProfileTarget(ctx, eng.Alloc, host) })
+	target, err = look(ctx, readLimit, func(ctx context.Context, host string) (string, error) {
+		return e.Backends.Rules.ProfileTarget(ctx, eng.Alloc, host)
+	}, host)
 	if err != nil {
 		return "", "", nil, refuse(http.StatusConflict, "instance_down", "your network did not answer: %s", e.explain(err))
 	}

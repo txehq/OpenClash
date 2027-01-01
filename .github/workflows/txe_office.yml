@@ -44,8 +44,12 @@ jobs:
               shellcheck -s sh files/prerm files/postrm
           - name: kill at every step
             run: go test -race -run '^TestKill|^TestCrash' ./internal/engine
+          - name: random faults
+            run: |
+              OC_STORM_SEEDS=150 go test -race -run '^TestStorm$' ./internal/engine
+              OC_STORM_SEEDS=151-1500 go test -run '^TestStorm$' ./internal/engine
           - name: everything else
-            run: go test -race -skip '^TestKill' ./...
+            run: go test -race -skip '^TestKill|^TestCrash|^TestStorm' ./...
     name: test (${{ matrix.name }})
     defaults:
       run:

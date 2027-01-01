@@ -50,7 +50,8 @@ the core is the same process with the same configuration, and the stored rules a
 their exit is checked again, in the background, and only they are blocked if that fails. A full disk
 is no such failure: what cannot be written is logged, and the network stays as it is. An engineer
 for whom something differs, cannot be read or was in the middle of a change is blocked until they
-have been checked. After a reboot that is everyone. The office allow-list is the one thing all
+have been checked. After a reboot that is everyone. Each is checked on their own, so one whose
+instance hangs delays nobody else. The office allow-list is the one thing all
 share: if the daemon cannot set it, it blocks everyone, because nobody knows which list is in force.
 
 ## Numbering
@@ -101,8 +102,9 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 - A profile comes from a subscription link, one for each engineer. Only proxies, proxy groups and
   rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
   scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
-- The real exit address is checked before a network is opened, after a reboot too. There the check
-  is repeated every minute until it passes.
+- The real exit address is checked before a network is opened, after a reboot too.
+- An online engineer for whom something failed is blocked, the page says why, and the daemon tries
+  to bring them back every minute until it works. That includes a failed reload.
 - No network is opened before the stored office allow-list is known to be in force.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.
@@ -122,7 +124,9 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 - Follow copies the control instance's choices by group and node name. Where a name is missing
   the last choice stays and `follow_missing` names the group. Turning follow on catches up at
   once, and so does a restart or reload.
-- Reload All runs two instances at a time and reports each result.
+- A reload blocks the engineer from the moment it is accepted until the instance has been checked.
+- Reload All starts two cores at a time and reports each result. Each engineer is blocked only
+  from when their own turn begins. A core that hangs gives up its place after 15 seconds.
 
 ## Identity
 
@@ -200,9 +204,10 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
   files, release the slot. A failed step leaves the person blocked and the slot reserved until a
   retry succeeds. The sign-in account and shared settings are never deleted.
 - When blocking the traffic fails, the core is still stopped and, for suspend and delete, the
-  Wi-Fi password still turned off. The block is repeated every minute until it works.
+  Wi-Fi password still turned off. The block is repeated every second until it works.
 - These three do not wait for whatever is running for the person, work in the background included:
-  they cancel it. If it does not stop at once, the traffic is blocked before it has.
+  they cancel it. The traffic is blocked at once, even when that work does not stop, and nothing
+  that was begun before can open it again.
 - What stays after a deletion is a log for 90 days: who, by whom, when, the action and its result.
   No link, password, rule or profile.
 

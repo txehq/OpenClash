@@ -18,7 +18,7 @@ people who change it.
 
 ## Adding a part
 
-`backend.Set` has six parts: `Instances`, `Network`, `WiFi`, `Profiles`, `Rules`, `Follow`. The
+`backend.Set` has seven parts: `Instances`, `Gate`, `Network`, `WiFi`, `Profiles`, `Rules`, `Follow`. The
 shipped daemon has none yet, so it answers, checks the numbers and refuses to set anyone up
 (`not_ready`). To add one:
 
@@ -27,10 +27,25 @@ shipped daemon has none yet, so it answers, checks the numbers and refuses to se
    back, `ctx` is obeyed, and no error holds a secret.
 2. Set it in `cmd/oc-officed/main.go`.
 3. When the part needs another step, add its name to `kinds` in `internal/engine/engine.go` and
-   its call to `step`. `TestKillAtEveryStep` then kills the daemon around it too.
+   its call to `step` in `worker.go`. `TestKillAtEveryStep` then kills the daemon around it too.
 
 The fake follows the same rules and refuses what a router would not survive, such as two
 engineers on one VLAN. Keep it in step with the interface.
+
+## How the engine works
+
+- **The gate** (`gate.go`) is one switch for each engineer: may their traffic pass. Each decision
+  raises its epoch. Opening needs the current epoch, which the router's part asks for inside its
+  own lock, so late work cannot open what was closed after it began. A close that fails is
+  repeated until it works or something newer is decided. It depends on nothing else, so keep
+  `backend.Gate` that small.
+- **The worker** (`worker.go`) is one goroutine for each engineer, and the only one that touches
+  their instance, network, Wi-Fi password and rules. It compares the stored state with what is
+  there and takes one step at a time. A request writes what is wanted, closes the gate where it
+  must, cancels the current step and wakes the worker. A restart, a failure and a check all
+  mean: look again. Do not add a second path.
+- **Work for everyone** (`shared.go`) gives each worker a job and waits for the results.
+- No lock is held during a call to the router, and every call has a time limit.
 
 ## Trying the API
 
@@ -47,9 +62,17 @@ Put `{"Gate.Close": "message"}` under `fail` in the world file to make that call
 
 ```
 go test -race ./...                                       # includes a SIGKILL at every step
+OC_STORM_SEEDS=2000 go test -run '^TestStorm$' ./internal/engine
 bash ci/build-package.sh out                              # the package, with the OpenWrt SDK
 bash tests/vm/run.sh out/openclash-office_*.ipk bin/oc-officed-fake
 ```
+
+`TestStorm` runs random requests for several engineers on a fake clock, while calls fail, hang,
+ignore their cancellation or finish late, the disk fills up, and the daemon is killed and started
+again. It checks all the time that nobody passes who must not, and at the end that everyone is as
+wanted. Run it with many seeds after every change of the engine. A failure prints its seed:
+`OC_STORM_SEEDS=7-7` runs only that one, `OC_STORM_TRACE=1` shows every event, and `-count=20`
+helps when it depends on the scheduler.
 
 The last one installs the package on an OpenWrt VM and compares the whole router before, during
 and after (`tests/vm/inside.sh`). It needs Docker and `/dev/kvm`. It uses the harness of

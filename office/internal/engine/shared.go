@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -153,7 +152,7 @@ func (e *Engine) runShared(id string) {
 					if p.State != store.Online { // stopped or deleted since this was accepted
 						return "skipped: no longer online", nil
 					}
-					return w.share(ctx, p, op, what)
+					return w.share(ctx, what)
 				})
 			}
 			if what == "reload" { // of this only one step is heavy
@@ -231,11 +230,22 @@ func (e *Engine) persist(write func() error) error {
 		if err == nil || errors.Is(err, errGone) {
 			return err
 		}
-		select {
-		case <-time.After(e.RetryEvery):
-		case <-e.ctx.Done():
+		if e.rest(nil, e.RetryEvery); e.ctx.Err() != nil {
 			return errShutdown
 		}
+	}
+}
+
+// rest waits until it is woken, for a limited time unless that is negative, or the daemon stops.
+func (e *Engine) rest(wake <-chan struct{}, pause time.Duration) {
+	var timer <-chan time.Time
+	if pause >= 0 {
+		timer = time.After(pause)
+	}
+	select {
+	case <-wake:
+	case <-timer:
+	case <-e.ctx.Done():
 	}
 }
 
@@ -244,59 +254,35 @@ func (e *Engine) selectControl(op *store.Op) error {
 	if control == nil {
 		return noControl()
 	}
-	return e.call(e.ctx, func(ctx context.Context) error { return e.Backends.Follow.Select(ctx, *control, *op.Selection) })
+	return do(e, e.ctx, func(ctx context.Context, sel backend.Selection) error {
+		return e.Backends.Follow.Select(ctx, *control, sel)
+	}, *op.Selection)
 }
 
 // share is one online engineer's part of a shared operation.
-func (w *worker) share(ctx context.Context, p *store.Engineer, op *store.Op, what string) (string, error) {
+func (w *worker) share(ctx context.Context, what string) (string, error) {
 	switch what {
-	case "apply":
-		personal, err := w.e.Store.LoadRules(w.id)
-		if err != nil {
-			return "", err
-		}
-		err = w.e.call(ctx, func(ctx context.Context) error {
-			return w.e.Backends.Rules.Apply(ctx, p.Alloc, ruleSet(op.Company.Rules, personal.Rules))
-		})
-		if context.Cause(ctx) != nil {
-			err = context.Cause(ctx)
-		}
-		return "", err
-	case "follow":
-		msg, err := w.follow(ctx, p, true)
-		if context.Cause(ctx) != nil {
-			err = context.Cause(ctx)
-		}
-		return msg, err
 	case "reload":
-		var notes []string
-		for _, step := range kinds["reload"].steps {
-			msg, err := w.step(ctx, step)
-			if err != nil {
-				if err := w.fault(ctx, "reload failed at "+step, err); errors.Is(err, errNewer) || errors.Is(err, errShutdown) {
-					return "", err
-				}
-				return "", refuse(http.StatusInternalServerError, "failed", "%s: %s", step, w.e.explain(err, "step", step, "engineer", w.id))
-			}
-			if msg != "" {
-				notes = append(notes, msg)
-			}
-		}
-		w.setFault("")
-		w.settle()
-		return strings.Join(notes, "; "), nil
+		return w.steps(ctx, what, kinds["reload"].steps)
+	case "follow":
+		return w.step(ctx, "follow_now")
 	}
-	return "", fmt.Errorf("unknown step %s", what)
+	return w.step(ctx, "apply_rules") // companyFor knows which
 }
 
-// companyFor is the company rules an engineer should run: new ones, once they have got them.
+func (e *Engine) applyRules(ctx context.Context, p *store.Engineer, company, personal []rules.Rule) error {
+	return do(e, ctx, func(ctx context.Context, s rules.Set) error { return e.Backends.Rules.Apply(ctx, p.Alloc, s) },
+		rules.Set{Company: company, Personal: personal})
+}
+
+// companyFor is the company rules an engineer should run: new ones from their step on.
 func (e *Engine) companyFor(engineer string) []rules.Rule {
 	s := e.Store.Get()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, op := range running(s, "") {
 		if op.Kind == companyRules && !e.taken[op.ID] &&
-			slices.ContainsFunc(op.Steps, func(st store.Step) bool { return st.Name == "apply:"+engineer && st.State == store.Done }) {
+			slices.ContainsFunc(op.Steps, func(st store.Step) bool { return st.Name == "apply:"+engineer && st.State != store.Pending }) {
 			return op.Company.Rules
 		}
 	}
@@ -327,12 +313,7 @@ func (e *Engine) takeBack(id string) {
 				if p.State != store.Online {
 					return "", nil
 				}
-				personal, err := e.Store.LoadRules(engineer)
-				if err == nil {
-					err = e.call(ctx, func(ctx context.Context) error {
-						return e.Backends.Rules.Apply(ctx, p.Alloc, ruleSet(e.Store.Get().Company.Rules, personal.Rules))
-					})
-				}
+				_, err := w.step(ctx, "apply_rules")
 				if err != nil {
 					err = w.fault(ctx, notRestored, err)
 				}
@@ -377,8 +358,8 @@ func (a *access) set(known bool, err error) {
 	}
 }
 
-// wait returns nil once the stored list is in force, and an error when the last try has failed.
-func (a *access) wait(ctx context.Context) error {
+// waitFor returns nil once the stored list is in force, and an error when the last try has failed.
+func waitFor(ctx context.Context, a *access) error {
 	for {
 		a.mu.Lock()
 		known, err := a.known, a.err
@@ -403,25 +384,16 @@ func (e *Engine) startAccess() {
 	go func() {
 		defer e.wg.Done()
 		for e.ctx.Err() == nil {
-			pause := e.keepAccess()
-			var timer <-chan time.Time
-			if pause {
-				timer = time.After(e.RetryEvery)
-			}
-			select {
-			case <-e.access.wake:
-			case <-timer:
-			case <-e.ctx.Done():
-			}
+			e.rest(e.access.wake, e.keepAccess())
 		}
 	}()
 }
 
-// keepAccess brings the stored list into force and carries out a change of it. It returns true
-// when it has to be called again later.
-func (e *Engine) keepAccess() bool {
+// keepAccess brings the stored list into force and carries out a change of it. It returns
+// when to do so again, like turn.
+func (e *Engine) keepAccess() time.Duration {
 	set := func(list []backend.AccessRule) error {
-		return e.call(e.ctx, func(ctx context.Context) error { return e.Backends.Network.SetOfficeAccess(ctx, list) })
+		return do(e, e.ctx, e.Backends.Network.SetOfficeAccess, list)
 	}
 	stored := func() error {
 		e.access.set(false, nil)
@@ -482,7 +454,10 @@ func (e *Engine) keepAccess() bool {
 			return err
 		})
 	}
-	return !known
+	if !known {
+		return e.RetryEvery
+	}
+	return -1
 }
 
 func (e *Engine) closeAll() {

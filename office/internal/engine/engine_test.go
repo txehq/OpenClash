@@ -80,7 +80,7 @@ func openBoot(t testing.TB, dir string, start bool, boot string) *rig {
 	return r
 }
 
-func (r *rig) close() { r.e.Close(); r.st.Close() }
+func (r *rig) close() { r.e.Close(); r.router.Detach(); r.st.Close() }
 
 func (r *rig) create(name string, follow bool) string {
 	r.t.Helper()
@@ -2038,9 +2038,10 @@ func TestFaultIsWrittenLater(t *testing.T) {
 	r.e.RetryEvery = 20 * time.Millisecond
 	id := r.create("Alex", false)
 	full := make(chan func(), 1)
+	var once sync.Once
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Instances.Reload" {
-			full <- breakDisk(t, dir)
+		if call == "Instances.Reload" || call == "Instances.Start" { // recovery fails too, so the fault stays
+			once.Do(func() { full <- breakDisk(t, dir) }) // it is tried again later
 			return errors.New("no")
 		}
 		return nil
@@ -2102,47 +2103,38 @@ func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
 	}
 }
 
-// A stop is slow to begin. Meanwhile a suspend took over and a resume is on its way: the stop
-// must not block what the resume opens.
+// A stop is slow to begin. Meanwhile a suspend takes over, and a resume follows: what is left of
+// the stop must not block what the resume opens, however late it comes.
 func TestSupersededStopBlocksNothing(t *testing.T) {
 	r := open(t, t.TempDir(), false)
-	var resuming atomic.Bool
-	starting, goOn, opened := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	begin := make(chan struct{})
+	var closes atomic.Int32
 	r.e.Hook = func(p string) {
 		if p == "run stop" {
 			<-begin
 		}
-		if p == "after step open_network" && resuming.Load() {
-			close(opened)
-			time.Sleep(40 * time.Millisecond)
-		}
 	}
-	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if resuming.Load() {
-			switch call {
-			case "Instances.Start":
-				close(starting)
-				<-goOn
-			case "Gate.Close":
-				<-opened
-			}
+	late := make(chan struct{})
+	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+		if call == "Gate.Close" && closes.Add(1) == 2 { // that of the stop; the first is at the setup
+			<-late
+			return land(context.Background())
 		}
-		return nil
+		return land(ctx)
 	}
 	if err := r.e.Start(); err != nil {
 		t.Fatal(err)
 	}
 	id := r.create("Alex", false)
 	r.do(id, "stop")
-	r.want(r.do(id, "suspend"), store.Done)
-	resuming.Store(true)
-	resume := r.do(id, "resume")
-	<-starting
+	eventually(t, "the stop closes", func() bool { return closes.Load() == 2 })
+	suspend := r.do(id, "suspend")
+	eventually(t, "closed past the stuck call", func() bool { return !r.openNet(id) })
 	close(begin)
-	time.Sleep(40 * time.Millisecond)
-	close(goOn)
-	r.want(resume, store.Done)
+	r.want(suspend, store.Done)
+	r.want(r.do(id, "resume"), store.Done)
+	close(late)
+	time.Sleep(20 * time.Millisecond)
 	r.idle()
 	if !r.openNet(id) {
 		t.Error("the old stop closed the network of a newer resume")

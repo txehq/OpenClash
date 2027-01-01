@@ -116,6 +116,14 @@ func (r *shared) load() {
 	}
 }
 
+// Detach ends the use of the file. A call that the daemon no longer waits for changes only the
+// memory of this router afterwards.
+func (r *shared) Detach() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.file = ""
+}
+
 // Edit reads or changes the world.
 func (r *shared) Edit(fn func(*World)) {
 	r.mu.Lock()

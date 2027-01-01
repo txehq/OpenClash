@@ -43,7 +43,10 @@ func refuse(status int, code, format string, a ...any) *Error {
 	return &Error{Status: status, Code: code, Message: fmt.Sprintf(format, a...)}
 }
 
-var errShutdown = errors.New("shutting down")
+var (
+	errShutdown = errors.New("shutting down")
+	errClosing  = refuse(http.StatusServiceUnavailable, "restarting", "the service is stopping")
+)
 
 const (
 	atOnce       = 2                // instances started or reloaded at the same time
@@ -70,12 +73,12 @@ type Engine struct {
 	Options
 	Sessions *Sessions
 
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	wg     sync.WaitGroup
-	admit  sync.Mutex    // held while an operation is decided and written, never during a call
-	places chan struct{} // for heavy work
-	access access
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	wg        sync.WaitGroup
+	admission sync.Mutex    // held while an operation is decided and written, never during a call
+	places    chan struct{} // for heavy work
+	access    access
 
 	mu      sync.Mutex
 	workers map[string]*worker
@@ -110,9 +113,9 @@ func again(op *store.Op) {
 
 // Close stops after the current step; the journal continues at the next Start.
 func (e *Engine) Close() {
-	e.admit.Lock()
+	e.admission.Lock()
 	e.cancel(errShutdown)
-	e.admit.Unlock()
+	e.admission.Unlock()
 	done := make(chan struct{})
 	go func() { e.wg.Wait(); close(done) }()
 	select {
@@ -226,13 +229,6 @@ func (e *Engine) addOp(s *store.State, op *store.Op) {
 	s.Ops[op.ID] = op
 }
 
-func (e *Engine) closing() error {
-	if e.ctx.Err() != nil {
-		return refuse(http.StatusServiceUnavailable, "restarting", "the service is stopping")
-	}
-	return nil
-}
-
 func (e *Engine) ready() error {
 	if m := e.Backends.Missing(); len(m) > 0 {
 		return refuse(http.StatusServiceUnavailable, "not_ready", "this version cannot do this yet: it has no %s", strings.Join(m, ", "))
@@ -240,20 +236,29 @@ func (e *Engine) ready() error {
 	return nil
 }
 
+// admit decides on a change and writes it. then runs before anything else is decided.
+func (e *Engine) admit(decide func(*store.State) error, then func()) error {
+	if err := e.ready(); err != nil {
+		return err
+	}
+	e.admission.Lock()
+	defer e.admission.Unlock()
+	if e.ctx.Err() != nil {
+		return errClosing
+	}
+	if err := e.Store.Update(decide); err != nil {
+		return err
+	}
+	then()
+	return nil
+}
+
 // Begin accepts an operation on one engineer and starts it. change runs in the same write.
 func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) error) (string, error) {
-	if err := e.ready(); err != nil {
-		return "", err
-	}
 	k := kinds[name]
-	e.admit.Lock()
-	defer e.admit.Unlock()
-	if err := e.closing(); err != nil {
-		return "", err
-	}
 	op := e.newOp(name, engineer, by, k.steps)
 	var cut []officelog.Entry
-	err := e.Store.Update(func(s *store.State) error {
+	err := e.admit(func(s *store.State) error {
 		eng, ok := s.Engineers[engineer]
 		if !ok {
 			return refuse(http.StatusNotFound, "not_found", "there is no such engineer")
@@ -291,18 +296,16 @@ func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) e
 		}
 		e.addOp(s, op)
 		return nil
+	}, func() {
+		e.accepted(engineer, name)
+		if k.during == store.Suspended || k.during == store.Deleting {
+			e.Sessions.EndAll(engineer) // at once, not when the step comes
+		}
+		for _, entry := range cut {
+			e.record(entry)
+		}
 	})
-	if err != nil {
-		return "", err
-	}
-	e.accepted(engineer, name)
-	if k.during == store.Suspended || k.during == store.Deleting {
-		e.Sessions.EndAll(engineer) // at once, not when the step comes
-	}
-	for _, entry := range cut {
-		e.record(entry)
-	}
-	return op.ID, nil
+	return op.ID, err
 }
 
 // accepted tells the engineer's worker of an operation that was written.
@@ -319,16 +322,8 @@ func (e *Engine) accepted(engineer, name string) {
 
 // BeginShared accepts an operation that concerns everyone.
 func (e *Engine) BeginShared(name, by string, make func(*store.State, *store.Op) error) (string, error) {
-	if err := e.ready(); err != nil {
-		return "", err
-	}
-	e.admit.Lock()
-	defer e.admit.Unlock()
-	if err := e.closing(); err != nil {
-		return "", err
-	}
 	op := e.newOp(name, "", by, nil)
-	err := e.Store.Update(func(s *store.State) error {
+	err := e.admit(func(s *store.State) error {
 		if err := conflict(s, name); err != nil {
 			return err
 		}
@@ -337,12 +332,8 @@ func (e *Engine) BeginShared(name, by string, make func(*store.State, *store.Op)
 		}
 		e.addOp(s, op)
 		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	e.launchShared(op.ID)
-	return op.ID, nil
+	}, func() { e.launchShared(op.ID) })
+	return op.ID, err
 }
 
 func (e *Engine) launchShared(id string) {
@@ -372,15 +363,7 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 		}
 		return "", refuse(http.StatusConflict, "nothing_to_retry", "the last operation did not fail")
 	}
-	if err := e.ready(); err != nil {
-		return "", err
-	}
-	e.admit.Lock()
-	defer e.admit.Unlock()
-	if err := e.closing(); err != nil {
-		return "", err
-	}
-	err := e.Store.Update(func(s *store.State) error {
+	err := e.admit(func(s *store.State) error {
 		op, now := s.Ops[last.ID], s.Engineers[engineer]
 		if op == nil || now == nil || now.LastOp != last.ID || len(running(s, engineer)) > 0 ||
 			op.State != store.Failed && op.State != store.Blocked {
@@ -393,12 +376,8 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 		op.Attempt++
 		again(op)
 		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	e.accepted(engineer, last.Kind)
-	return last.ID, nil
+	}, func() { e.accepted(engineer, last.Kind) })
+	return last.ID, err
 }
 
 // errGone: the operation no longer runs, because another took over.
@@ -443,31 +422,31 @@ func (e *Engine) explain(err error, where ...any) string {
 
 func eng(e *Engine, id string) *store.Engineer { return e.Store.Get().Engineers[id] }
 
-// call makes one call on the router, for a limited time.
-func (e *Engine) call(ctx context.Context, fn func(context.Context) error) error {
+// do makes one call on the router that changes something, for a limited time.
+func do[A any](e *Engine, ctx context.Context, fn func(context.Context, A) error, a A) error {
 	ctx, cancel := context.WithTimeout(ctx, e.StepTimeout)
 	defer cancel()
-	return fn(ctx)
+	return fn(ctx, a)
 }
 
 // look makes a call that only reads. It doesn't wait for one that ignores its limit: that can do
 // no harm later.
-func look[T any](ctx context.Context, limit time.Duration, fn func(context.Context) (T, error)) (T, error) {
-	type answer struct {
-		v   T
-		err error
-	}
+func look[T, A any](ctx context.Context, limit time.Duration, fn func(context.Context, A) (T, error), a A) (v T, err error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	got := make(chan answer, 1)
-	go func() { v, err := fn(ctx); got <- answer{v, err} }()
+	got := make(chan func(), 1)
+	go func() { x, no := fn(ctx, a); got <- func() { v, err = x, no } }()
 	select {
-	case a := <-got:
-		return a.v, a.err
+	case take := <-got:
+		take()
+		return v, err
 	case <-ctx.Done():
-		var none T
-		return none, context.Cause(ctx)
+		return v, context.Cause(ctx)
 	}
+}
+
+func (e *Engine) snapshot(ctx context.Context) (live.Snapshot, error) {
+	return look(ctx, readLimit, func(ctx context.Context, _ struct{}) (live.Snapshot, error) { return e.Live.Snapshot(ctx) }, struct{}{})
 }
 
 // heavy runs what loads the router, two at a time. A place is lent for a limited time, so calls
@@ -484,33 +463,19 @@ func (e *Engine) heavy(ctx context.Context, fn func(context.Context) error) erro
 	return fn(ctx)
 }
 
-// finish logs the end of an operation and then writes it. After a crash in between, the
-// last step runs again and the log skips the second entry by its key.
+// finish ends an operation with what fn makes of it. The log comes before the state: after a
+// crash in between the last step runs again, and the log skips the second entry by its key.
 func (e *Engine) finish(id string, fn func(*store.State, *store.Op)) error {
-	s := e.Store.Get()
-	op := s.Ops[id]
-	if op == nil || op.State != store.Running {
-		return errGone
-	}
-	// what fn will make of it, for the log, without changing the shared state
-	trial := *op
-	trial.Steps = slices.Clone(op.Steps)
-	people := map[string]*store.Engineer{}
-	for k, v := range s.Engineers {
-		c := *v
-		people[k] = &c
-	}
-	fn(&store.State{Engineers: people, Ops: map[string]*store.Op{}}, &trial)
-	entry := officelog.Entry{By: op.By, Action: op.Kind, Result: trial.State,
-		Key: fmt.Sprintf("%s/%d/%s", op.ID, op.Attempt, trial.State)}
-	if eng := s.Engineers[op.Engineer]; eng != nil {
-		entry.Who, entry.WhoID = eng.Name, eng.ID
-	}
-	e.record(entry)
 	return e.updateOp(id, func(s *store.State, o *store.Op) {
+		entry := officelog.Entry{By: o.By, Action: o.Kind}
+		if p := s.Engineers[o.Engineer]; p != nil {
+			entry.Who, entry.WhoID = p.Name, p.ID
+		}
 		fn(s, o)
 		o.Ended = e.Now().UTC()
 		o.Company, o.Access, o.Selection = nil, nil, nil
+		entry.Result, entry.Key = o.State, fmt.Sprintf("%s/%d/%s", o.ID, o.Attempt, o.State)
+		e.record(entry)
 	})
 }
 
@@ -529,7 +494,7 @@ func (e *Engine) Preflight(ctx context.Context) []config.Problem {
 	if e.Config.Issuer == "" || e.Config.ClientID == "" {
 		out = append(out, config.Problem{Code: "config", Field: "issuer", Message: "issuer and client_id are not set: nobody can sign in to the portal"})
 	}
-	snap, err := look(ctx, readLimit, e.Live.Snapshot)
+	snap, err := e.snapshot(ctx)
 	if err != nil {
 		return append(out, config.Problem{Code: "live_read_failed", Message: "the router's state cannot be read: " + e.scrub(err.Error())})
 	}

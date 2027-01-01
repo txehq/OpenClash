@@ -112,10 +112,8 @@ func (g *gate) keepClosing(epoch int) {
 			return
 		}
 		g.e.Logger.Error("a network could not be closed", "slot", g.a.Slot, "error", g.e.scrub(err.Error()))
-		select {
-		case <-changed: // only a newer decision changes it now
-		case <-time.After(min(gateEvery, g.e.RetryEvery)):
-		case <-g.e.ctx.Done():
+		// only a newer decision changes it now
+		if g.e.rest(changed, min(gateEvery, g.e.RetryEvery)); g.e.ctx.Err() != nil {
 			return
 		}
 	}
