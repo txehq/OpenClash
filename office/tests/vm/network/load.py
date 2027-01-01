@@ -4,11 +4,13 @@
   load.py hold <n> <ip> <port> <stop>         open n TCP connections at once and keep what opens, until the
                                               file exists; then say how many are still open. <stop>.tick: one byte through each
   load.py udp <n> <ip> <port> [<rate>]        n datagrams from n ports; how many were answered
-  load.py short <rate> <seconds> <ip> <port>  open and close at this rate
+  load.py short <rate> <seconds> <ip> <port>  open and close at this rate; a line for each minute when it is longer.
+                                              <ip> 192.0.2.*: to 200 addresses in turn
   load.py socks <ip> <port>                   a SOCKS5 server for UDP only, which answers each datagram itself
   load.py probe <stop> <name|ip:port>         a new connection 4 times a second: how many failed, the slowest
 """
 import asyncio
+import itertools
 import os
 import resource
 import socket
@@ -102,16 +104,19 @@ async def hold(n, ip, port, stop):
 
 
 async def short(rate, seconds, ip, port):
-    done = [0, 0]
+    done, turn = [0, 0], itertools.cycle(range(1, 201))
 
     async def one():
-        c = await connect(ip, port, 3)
+        c = await connect(ip.replace("*", str(next(turn))), port, 3)
         done[0 if c else 1] += 1
         if c:
             c[1].close()
 
-    tasks, end = [], time.time() + seconds
-    while time.time() < end:
+    tasks, begin, minute, last = [], time.time(), 1, (0, 0)
+    while time.time() < begin + seconds:
+        if seconds > 60 and time.time() >= begin + 60 * minute:
+            print("minute %d: ok=%d refused=%d" % (minute, done[0] - last[0], done[1] - last[1]), flush=True)
+            minute, last = minute + 1, tuple(done)
         tasks += [asyncio.ensure_future(one()) for _ in range(rate // 10)]
         await asyncio.sleep(0.1)
     await asyncio.gather(*tasks)
