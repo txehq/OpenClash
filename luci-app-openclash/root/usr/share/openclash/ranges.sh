@@ -88,8 +88,10 @@ oc_inst1_catch_all() {
 # of a reload or of a fw4 reload, until set_firewall adds it again), and it is not stopping for
 # good (its stop writes /tmp/lock/openclash_n.stopped before its rules go, its next start
 # removes it). Its UCI sources stay excluded from instance 1 meanwhile: its core still serves
-# them (TXE-13008)
+# them (TXE-13008). An instance with config.external_firewall=1 never has a source set here, and
+# its sources are never instance 1's, whether its core runs or not (TXE-13749)
 oc_rebuilding() {
+   [ "$1" -ge 10 ] && [ "$(uci -q get "$(oc_pkg "$1").config.external_firewall")" = 1 ] && return 0
    [ "$1" != 1 ] && [ ! -e "/tmp/lock/openclash_$1.stopped" ] && [ -n "$(oc_core_pids "$1")" ]
 }
 

@@ -7,13 +7,15 @@ import (
 	"os"
 
 	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/backend/router"
 	"github.com/txehq/OpenClash/office/internal/daemon"
 	"github.com/txehq/OpenClash/office/internal/live"
 )
 
-// parts are the implementations this version has. There are none yet: the daemon answers,
-// checks the numbering and refuses to set anyone up. It never pretends; the fakes are in
-// oc-officed-fake, which is not in the package.
-var parts backend.Set
-
-func main() { os.Exit(daemon.Main(parts, live.NewRouter())) }
+func main() {
+	// Gate and Network are real. The other parts are not built yet: the daemon answers, checks
+	// the numbering and refuses to set anyone up. It never pretends; the fakes are in
+	// oc-officed-fake, which is not in the package.
+	network, gate := router.New()
+	os.Exit(daemon.Main(backend.Set{Gate: gate, Network: network}, live.NewRouter()))
+}

@@ -178,6 +178,29 @@ vm "nft delete table ip octest; ip addr del 10.40.1.1/32 dev br-lan"
 snapshot /work/on
 check "turning it on changes nothing else" bash -c "diff <(sed '/^== uci/,/^== users/d' /work/installed) <(sed '/^== uci/,/^== users/d' /work/on) | grep '^[<>]' | grep -vE '/etc/(config/oc-office|oc-office/)' | { ! grep .; }"
 
+echo "== networks: turning the feature off, and removing the package, takes them along"
+# netctl makes what the daemon makes once all its parts are built
+vm "cat > /tmp/netctl; chmod 755 /tmp/netctl" < /work/netctl
+networks() { vm "/tmp/netctl ensure 1 && /tmp/netctl ensure 2 && /tmp/netctl open 1 && /tmp/netctl inspect 1 | grep -q true && /tmp/netctl inspect 2 | grep -q true"; }
+kept() { vm "/tmp/netctl inspect 1 | grep true && /tmp/netctl state 1 | grep open"; }
+check "two networks are made" networks
+vm "/etc/init.d/oc-office restart"
+check "a restart of the daemon works" until_ok 15 "oc-office engineers"
+check "and leaves the networks, with their access" kept
+vm "kill -9 \$(pidof oc-officed)"
+check "a daemon that was killed leaves them too" kept
+vm "uci set oc-office.office.enabled=0; uci commit oc-office; /etc/init.d/oc-office restart"; sleep 2
+snapshot /work/turned-off
+check "turned off, nothing of them is left" bash -c "diff <(sed '/^== uci/,/^== users/d' /work/installed) <(sed '/^== uci/,/^== users/d' /work/turned-off) | grep '^[<>]' | grep -vE '/etc/(config/oc-office|oc-office/)' | { ! grep .; }"
+check "two networks are made again" networks
+vm "cat /etc/config/oc-office" > /work/settings # for what follows
+vm "opkg remove openclash-office" > /work/remove1.log 2>&1
+snapshot /work/removed1
+check "removing the package takes them along, and the router is as before the install" same /work/before /work/removed1
+check "the flows through instance 1 never broke" flows
+vm "opkg install /tmp/office.ipk" > /work/install2.log 2>&1
+vm "cat > /etc/config/oc-office; uci set oc-office.office.enabled=1; uci commit oc-office" < /work/settings
+
 echo "== fake: the same package on the pretend router"
 vm '/etc/init.d/oc-office stop; sleep 1; cp /usr/sbin/oc-officed /tmp/oc-officed.real
    printf "#!/bin/sh\nexport OC_FAKE_WORLD=/tmp/fake-world.json OC_FAKE_LIVE=1\nexec /tmp/oc-officed-fake \"\$@\"\n" > /usr/sbin/oc-officed

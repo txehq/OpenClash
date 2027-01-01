@@ -55,6 +55,14 @@ type Snapshot struct {
 	Marks     []Mark
 	Tables    []Table
 	Instances []Instance
+	// Names are the interfaces called like an engineer's that the office network did not make.
+	Names []string
+	// Foreign says what else of another owner is where the office network puts something.
+	Foreign []string
+	// Notes are things of another owner that look like the office network's and disturb nothing.
+	Notes []string
+	// Connections is the size of the kernel's table of connections, or 0.
+	Connections int
 }
 
 // Reader is the router's live state. Snapshot must return an error rather than a partial

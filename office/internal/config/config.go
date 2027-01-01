@@ -20,6 +20,7 @@ type Problem struct {
 	Field   string `json:"field,omitempty"`
 	Slot    int    `json:"slot,omitempty"`
 	Message string `json:"message"`
+	Note    bool   `json:"note,omitempty"` // good to know, and keeps nothing from being used
 }
 
 type Config struct {
@@ -31,9 +32,12 @@ type Config struct {
 	MarkBase     uint32
 	FakeIPPools  []netip.Prefix
 	FakeIPPrefix int
-	Issuer       string
-	ClientID     string
-	Portal       Portal
+	// how many connections an engineer, and all of them, may have; 0: from the size of the table
+	MaxConnections, MaxConnectionsAll int
+
+	Issuer   string
+	ClientID string
+	Portal   Portal
 }
 
 // Portal is the section of oc-portal, as far as its ports can clash with something. It listens on
@@ -140,6 +144,13 @@ func Load(path string) (Config, []Problem, error) {
 		number("port_base", 1024, 65535, func(n int) { c.PortBase = n })
 		number("mark_base", 1, 0x7fffffff, func(n int) { c.MarkBase = uint32(n) })
 		number("fakeip_prefix", 16, 24, func(n int) { c.FakeIPPrefix = n })
+		// 0 is the default: worked out from the router's table
+		if s.Get("max_connections", "0") != "0" {
+			number("max_connections", 100, 1_000_000, func(n int) { c.MaxConnections = n })
+		}
+		if s.Get("max_connections_all", "0") != "0" {
+			number("max_connections_all", 1000, 100_000_000, func(n int) { c.MaxConnectionsAll = n })
+		}
 		if v := s.Get("cidr_base", ""); v != "" {
 			p, err := netip.ParsePrefix(v)
 			switch {

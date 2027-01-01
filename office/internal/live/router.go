@@ -15,9 +15,12 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/txehq/OpenClash/office/internal/config"
 )
 
 // Router reads the running system: links, addresses, routes and policy rules over netlink,
@@ -58,14 +61,19 @@ func (r *Router) RouterAddrs() ([]netip.Addr, error) {
 // Snapshot implements Reader.
 func (r *Router) Snapshot(ctx context.Context) (Snapshot, error) {
 	var snap Snapshot
-	names, err := readLinks(&snap)
+	c, _, err := config.Load(filepath.Join(r.ConfigDir, "oc-office"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return snap, err
+	}
+	own := OfficeNumbers{Marks: []uint32{c.MarkBase}, Nets: []netip.Prefix{c.CIDRBase}}
+	names, err := readLinks(&snap, &own)
 	if err != nil {
 		return snap, fmt.Errorf("read the network interfaces: %w", err)
 	}
-	if err := readRoutes(&snap, names); err != nil {
+	if err := readRoutes(&snap, names, own); err != nil {
 		return snap, fmt.Errorf("read the routes: %w", err)
 	}
-	if err := readPolicyRules(&snap); err != nil {
+	if err := readPolicyRules(&snap, own); err != nil {
 		return snap, fmt.Errorf("read the policy rules: %w", err)
 	}
 	portal := ""
@@ -76,6 +84,9 @@ func (r *Router) Snapshot(ctx context.Context) (Snapshot, error) {
 		if err := readPorts(&snap, filepath.Join(r.ProcDir, "net", f), f, portal); err != nil {
 			return snap, fmt.Errorf("read the open ports: %w", err)
 		}
+	}
+	if b, err := os.ReadFile(filepath.Join(r.ProcDir, "sys/net/netfilter/nf_conntrack_max")); err == nil {
+		snap.Connections, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}
 	if err := readUCI(r.ConfigDir, &snap); err != nil {
 		return snap, err
@@ -97,12 +108,13 @@ func (r *Router) Snapshot(ctx context.Context) (Snapshot, error) {
 	return snap, nil
 }
 
-func readLinks(snap *Snapshot) (map[int]string, error) {
+// readLinks also adds the networks of our own interfaces to own.
+func readLinks(snap *Snapshot, own *OfficeNumbers) (map[int]string, error) {
 	msgs, err := dump(syscall.RTM_GETLINK)
 	if err != nil {
 		return nil, err
 	}
-	names := map[int]string{}
+	names, made := map[int]string{}, map[string]bool{}
 	for _, m := range msgs {
 		if m.Header.Type != syscall.RTM_NEWLINK || len(m.Data) < syscall.SizeofIfInfomsg {
 			continue
@@ -111,6 +123,12 @@ func readLinks(snap *Snapshot) (map[int]string, error) {
 		attrs := parseAttrs(m.Data[syscall.SizeofIfInfomsg:])
 		name := strings.TrimRight(string(attrs[syscall.IFLA_IFNAME]), "\x00")
 		names[index] = name
+		if strings.HasPrefix(name, "oceng") {
+			g := attrs[iflaGroup]
+			if made[name] = len(g) == 4 && binary.NativeEndian.Uint32(g) == OfficeLinkGroup; !made[name] {
+				snap.Names = append(snap.Names, name)
+			}
+		}
 		info := parseAttrs(attrs[syscall.IFLA_LINKINFO])
 		const kind, data, vlanID = 1, 2, 1 // IFLA_INFO_KIND, IFLA_INFO_DATA, IFLA_VLAN_ID
 		if strings.TrimRight(string(info[kind]), "\x00") == "vlan" {
@@ -130,12 +148,15 @@ func readLinks(snap *Snapshot) (map[int]string, error) {
 		}
 		for _, a := range addrs {
 			addNet(snap, a.String(), "", "interface "+i.Name, i.Name)
+			if p, err := netip.ParsePrefix(a.String()); err == nil && made[i.Name] && p.Addr().Is4() {
+				own.Nets = append(own.Nets, p.Masked())
+			}
 		}
 	}
 	return names, nil
 }
 
-func readRoutes(snap *Snapshot, names map[int]string) error {
+func readRoutes(snap *Snapshot, names map[int]string, own OfficeNumbers) error {
 	msgs, err := dump(syscall.RTM_GETROUTE)
 	if err != nil {
 		return err
@@ -152,6 +173,16 @@ func readRoutes(snap *Snapshot, names map[int]string) error {
 		if t := attrs[syscall.RTA_TABLE]; len(t) == 4 {
 			table = binary.NativeEndian.Uint32(t)
 		}
+		dev, dst := "", netip.Prefix{}
+		if o := attrs[syscall.RTA_OIF]; len(o) == 4 {
+			dev = names[int(binary.NativeEndian.Uint32(o))]
+		}
+		if a, ok := netip.AddrFromSlice(attrs[syscall.RTA_DST]); ok {
+			dst = netip.PrefixFrom(a, bits).Masked()
+		}
+		if m.Data[5] == OfficeRuleProtocol && own.Route(table, map[byte]string{syscall.RTN_LOCAL: "local", syscall.RTN_THROW: "throw"}[kind], dev, dst) {
+			continue // ours
+		}
 		if table != syscall.RT_TABLE_MAIN && table != syscall.RT_TABLE_LOCAL {
 			snap.Tables = append(snap.Tables, Table{table, fmt.Sprintf("route table %d", table)})
 		}
@@ -160,35 +191,58 @@ func readRoutes(snap *Snapshot, names map[int]string) error {
 		if kind != syscall.RTN_UNICAST || bits == 0 {
 			continue
 		}
-		dev := ""
-		if o := attrs[syscall.RTA_OIF]; len(o) == 4 {
-			dev = names[int(binary.NativeEndian.Uint32(o))]
-		}
-		if a, ok := netip.AddrFromSlice(attrs[syscall.RTA_DST]); ok {
-			p := netip.PrefixFrom(a, bits).Masked()
-			snap.Nets = append(snap.Nets, Net{Prefix: p, Where: fmt.Sprintf("the route %s on %s", p, dev), Dev: dev})
+		if dst.IsValid() {
+			snap.Nets = append(snap.Nets, Net{Prefix: dst, Where: fmt.Sprintf("the route %s on %s", dst, dev), Dev: dev})
 		}
 	}
 	return nil
 }
 
-func readPolicyRules(snap *Snapshot) error {
+const iflaGroup = 27 // IFLA_GROUP
+
+// officeRule reads a policy rule in the kernel's form (struct fib_rule_hdr and FRA_*).
+func officeRule(data []byte, table uint32) OfficeRule {
+	const dst, iif, prio, mark, noShort, tab, mask, proto, invert = 1, 3, 6, 10, 14, 15, 16, 21, 2
+	attrs := parseAttrs(data[syscall.SizeofRtMsg:])
+	num := func(k int) uint32 {
+		if v := attrs[k]; len(v) == 4 {
+			return binary.NativeEndian.Uint32(v)
+		}
+		return 0
+	}
+	r := OfficeRule{Priority: int(num(prio)), Iif: strings.TrimRight(string(attrs[iif]), "\x00"), Mark: num(mark), Table: table, Prohibit: data[7] == 8}
+	if a, ok := netip.AddrFromSlice(attrs[dst]); ok {
+		r.Dst = netip.PrefixFrom(a, int(data[1]))
+	}
+	r.More = data[0] != syscall.AF_INET || data[2] != 0 || data[3] != 0 || data[7] != 1 && data[7] != 8 || binary.NativeEndian.Uint32(data[8:12])&invert != 0 ||
+		attrs[mask] != nil && num(mask) != 0xffffffff || attrs[noShort] != nil && num(noShort) != 0xffffffff
+	for k := range attrs {
+		r.More = r.More || !slices.Contains([]int{dst, iif, prio, mark, noShort, tab, mask, proto}, k)
+	}
+	return r
+}
+
+func readPolicyRules(snap *Snapshot, own OfficeNumbers) error {
 	msgs, err := dump(syscall.RTM_GETRULE)
 	if err != nil {
 		return err
 	}
-	const iifAttr, tableAttr, markAttr, maskAttr = 3, 15, 10, 16 // FRA_IIFNAME, FRA_TABLE, FRA_FWMARK, FRA_FWMASK
+	const tableAttr, markAttr, maskAttr, protoAttr = 15, 10, 16, 21 // FRA_TABLE, _FWMARK, _FWMASK, _PROTOCOL
 	for _, m := range msgs {
 		if m.Header.Type != syscall.RTM_NEWRULE || len(m.Data) < syscall.SizeofRtMsg {
 			continue
 		}
 		attrs := parseAttrs(m.Data[syscall.SizeofRtMsg:])
-		if strings.HasPrefix(string(attrs[iifAttr]), "oceng") {
-			continue // ours
-		}
 		table := uint32(m.Data[4])
 		if t := attrs[tableAttr]; len(t) == 4 {
 			table = binary.NativeEndian.Uint32(t)
+		}
+		if p := attrs[protoAttr]; len(p) == 1 && p[0] == OfficeRuleProtocol {
+			r := officeRule(m.Data, table)
+			if own.Rule(r) {
+				continue // ours
+			}
+			snap.Notes = append(snap.Notes, fmt.Sprintf("the policy rule with priority %d has the protocol number of the office network, %d, and is not one of its rules: it is left as it is", r.Priority, OfficeRuleProtocol))
 		}
 		if table != 0 && (table < syscall.RT_TABLE_DEFAULT || table > syscall.RT_TABLE_LOCAL) {
 			snap.Tables = append(snap.Tables, Table{table, fmt.Sprintf("a policy rule for route table %d", table)})
@@ -388,26 +442,32 @@ func allMarks(elements string) bool {
 
 // withoutOurs drops what this feature has put into the firewall: its own table, and its rules in
 // that of firewall4. They compare marks with masks that cover every free slot.
-func withoutOurs(ruleset string) string {
+// Without our comment a table of that name is someone else's, and foreign names it.
+func withoutOurs(ruleset string) (rest string, foreign []string) {
 	var out []string
 	ours := false
-	for _, line := range strings.Split(ruleset, "\n") {
+	lines := strings.Split(ruleset, "\n")
+	for i, line := range lines {
+		name := strings.TrimSuffix(strings.TrimPrefix(line, "table "), " {")
 		switch {
-		case line == "table inet oc_office {":
-			ours = true
+		case line == "table inet oc_office {" || line == "table inet oc_office_limits {":
+			if ours = i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\tcomment \"made by openclash-office"); !ours {
+				foreign = append(foreign, "the firewall table "+name)
+				out = append(out, line)
+			}
 		case ours:
 			ours = line != "}"
 		case !strings.Contains(line, ` comment "oc-office`):
 			out = append(out, line)
 		}
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(out, "\n"), foreign
 }
 
 // parseMarks adds every mark that a firewall rule or set names. It is an error when one
 // cannot be told: a mark in use must not be given to an engineer.
 func parseMarks(snap *Snapshot, ruleset string) error {
-	ruleset = withoutOurs(ruleset)
+	ruleset, snap.Foreign = withoutOurs(ruleset)
 	ruleset = nftWrapped.ReplaceAllString(nftQuoted.ReplaceAllString(ruleset, `""`), ", ")
 	lines := strings.Split(ruleset, "\n")
 	sets, err := readSets(lines)

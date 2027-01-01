@@ -89,9 +89,15 @@ part_release() {
    if grep -q '^rc=0$' <<< "$out" && grep -q '^DONE fails=0$' <<< "$out" && [ "$(count '^PASS' "$out")" -ge 14 ]; then
       result PASS updater-source "$(count '^PASS' "$out") PASS, 0 FAIL"
    else result FAIL updater-source "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL, $(grep '^DONE' <<< "$out")"; fi
+   step one-line-fields ol 120 "sh -c 'sh /root/rel-tests/release/one-line-fields.sh; echo rc=\$?'"; out=$OUT
+   if grep -q '^rc=0$' <<< "$out" && [ "$(count '^PASS' "$out")" = 7 ]; then result PASS one-line-fields "7 PASS, 0 FAIL"
+   else result FAIL one-line-fields "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL"; fi
    step server-names sn 120 "sh -c 'sh /root/rel-tests/release/server-names.sh; echo rc=\$?'"; out=$OUT
    if grep -q '^rc=0$' <<< "$out" && [ "$(count '^PASS' "$out")" = 5 ]; then result PASS server-names "5 PASS, 0 FAIL"
    else result FAIL server-names "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL"; fi
+   step plain-profile pp 120 "sh -c 'sh /root/rel-tests/release/plain-profile.sh; echo rc=\$?'"; out=$OUT
+   if grep -q '^rc=0$' <<< "$out" && [ "$(count '^PASS' "$out")" = 8 ]; then result PASS plain-profile "8 PASS, 0 FAIL"
+   else result FAIL plain-profile "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL"; fi
 
    echo "== bundled dashboards, served by the core at :9090/ui/<name>/ as LuCI opens them"
    vm "ls -d /usr/share/openclash/ui/*/; uci -q get openclash.config.default_dashboard; grep -E '^external-ui' /etc/openclash/a.yaml"
@@ -208,7 +214,7 @@ part_above9() {
    prep; hot_install
    a9 900 a01_default_limit a02_mixed a03_numbers a04_luci
    clients clients-of-seven 1 2 9 10 13 20 21
-   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2 a18_no_rewrite
+   a9 1200 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2 a18_no_rewrite a19_external_firewall
    clients clients-after-refusals 1 2 9 10 13 20 21
    a9 600 a08_remove_two
    clients clients-without-2 1 9 10 13 20 21

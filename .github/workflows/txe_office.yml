@@ -40,7 +40,7 @@ jobs:
               go vet ./...
               go mod tidy -diff
               go mod verify
-              shellcheck -S warning ci/*.sh tests/vm/*.sh
+              shellcheck -S warning ci/*.sh tests/vm/*.sh tests/vm/network/*.sh
               shellcheck -s sh files/prerm files/postrm
           - name: kill at every step
             run: go test -race -run '^TestKill|^TestCrash' ./internal/engine
@@ -81,14 +81,15 @@ jobs:
           sudo apt-get -y install gawk unzip rsync file zstd python3-setuptools libncurses-dev
       - name: Build and check the package
         run: bash office/ci/build-package.sh "$RUNNER_TEMP/out"
-      # the daemon on a pretend router, for tests/vm/run.sh and for work on the pages
-      - name: Build the test daemon
+      # the daemon on a pretend router and the network part by itself, for tests/vm and for work on the pages
+      - name: Build the test programs
         working-directory: office
-        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/out/" ./cmd/oc-officed-fake
+        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/out/" ./cmd/oc-officed-fake ./tests/vm/netctl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openclash-office-x86_64
           path: |
             ${{ runner.temp }}/out/*.ipk
             ${{ runner.temp }}/out/oc-officed-fake
+            ${{ runner.temp }}/out/netctl
           if-no-files-found: error

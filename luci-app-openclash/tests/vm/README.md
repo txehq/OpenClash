@@ -59,10 +59,12 @@ Three containers, one VM each on a fresh copy of the stock image, in parallel
 
 | part | checks |
 |---|---|
-| a release | `version-scheme.sh` on stock (reported, not gated: stock's `version_compare` predates the scheme); `updater-source.sh` on stock must be red, u01-u07 FAIL; `multi-instance/host/rollout.sh`: hot install over stock, then steps b-e, with its verdict (instance 1's core pid and rules kept, 0 TCP resets and 0 UDP lost, clients of instance 2 through exit-B, LuCI Save & Apply, fw4 table identical after a reload); the installed version is the package's; both release tests green; `release/server-names.sh`: "Skip Proxy Address" looks up only whole, valid server names; `inside/dash_check.py`: metacubexd and zashboard at `:9090/ui/<name>/` as LuCI opens them, the index and every asset it references return 200 |
+| a release | `version-scheme.sh` on stock (reported, not gated: stock's `version_compare` predates the scheme); `updater-source.sh` on stock must be red, u01-u07 FAIL; `multi-instance/host/rollout.sh`: hot install over stock, then steps b-e, with its verdict (instance 1's core pid and rules kept, 0 TCP resets and 0 UDP lost, clients of instance 2 through exit-B, LuCI Save & Apply, fw4 table identical after a reload); the installed version is the package's; both release tests green; `release/server-names.sh`: "Skip Proxy Address" looks up only whole, valid server names; `release/plain-profile.sh`: a profile is loaded as plain data, one with a tag for another kind of object is refused; `inside/dash_check.py`: metacubexd and zashboard at `:9090/ui/<name>/` as LuCI opens them, the index and every asset it references return 200 |
 | b suite | hot install over stock, `multi-instance/setup.sh`, `run.sh`: t01-t17 each reported, `DONE failures=0` |
 | c catchall | hot install over stock, `run-catchall.sh` c01, a client of instance 2 on port 53, then c02-c07: each reported, `DONE failures=0` |
 | apk | `version-scheme.sh` in `alpine:edge` (apk-tools 3) against the package's `openclash_update.sh` |
+
+Part a also runs `release/one-line-fields.sh`: "Read Config" writes each value of a profile as one value.
 
 It prints one line per check and `RUN PASS`, or `RUN FAIL` and exits 1: a FAIL, a check that
 did not report, or a part that exited non-zero. Logs: `$OCVM_DIR/runs/<time>/` (`summary.txt`,

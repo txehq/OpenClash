@@ -1,8 +1,21 @@
 module YAML
 	class << self
-		alias_method :load, :unsafe_load if YAML.respond_to? :unsafe_load
 		alias_method :original_dump, :dump
 		alias_method :original_load_file, :load_file
+	end
+
+	# A profile is plain data: nothing but these classes is created besides the basic ones, a tag
+	# that asks for another one is refused (TXE-13767)
+	PLAIN_CLASSES = %w[Symbol Date Time Psych::Set Psych::Omap].freeze
+
+	class TagNotAllowed < RuntimeError; end
+
+	# the second argument is the file name, as older versions of Psych took it
+	def self.load(yaml, filename = nil, **options)
+		options[:filename] = filename if filename
+		safe_load(yaml, permitted_classes: PLAIN_CLASSES, aliases: true, fallback: false, **options)
+	rescue Psych::DisallowedClass => e
+		raise TagNotAllowed, "tag not allowed in a config file, only plain data is: #{e.message}"
 	end
 
 	def self.LOG(info)
@@ -48,6 +61,8 @@ module YAML
 					if decrypted && !decrypted.empty? && !decrypted.include?("BEGIN AGE ENCRYPTED FILE")
 						return fix_and_load(decrypted, *args, **kwargs)
 					end
+				rescue TagNotAllowed
+					raise
 				rescue => e
 					last_error = e.message
 				end
@@ -67,6 +82,8 @@ module YAML
 			fixed = File.open(filename, "r:bom|utf-8") { |io| fix_short_id_text(io) }
 			begin
 				load(fixed, *args, **kwargs)
+			rescue TagNotAllowed
+				raise
 			rescue => e
 				raise "fix short-id values type failed: #{e.message}"
 			end
@@ -372,6 +389,8 @@ module YAML
 
 		begin
 			load(fix_short_id_text(yaml_content), *args, **kwargs)
+		rescue TagNotAllowed
+			raise
 		rescue => e
 			raise "fix short-id values type failed: #{e.message}"
 		end

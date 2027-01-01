@@ -526,7 +526,8 @@ local function live_clashes(n, v, err)
 				end
 			end
 			for _, l in ipairs(lines("ip " .. fam .. " -N route show table " .. string.format("%.0f", v.table))) do
-				if not (known and (l:find("^local default dev lo") or l:find("^local ::/0 dev lo") or l:find("^throw "))) then
+				-- with -N, "ip" prints a route's type as its number: 2 is local, 9 is throw
+				if not (known and (l:find("^local default dev lo") or l:find("^local ::/0 dev lo") or l:find("^2 default dev lo") or l:find("^throw ") or l:find("^9 "))) then
 					err("route table %d of instance %d already holds the route \"%s\"", v.table, n, (l:gsub("%s+$", "")))
 					break
 				end

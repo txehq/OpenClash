@@ -92,13 +92,19 @@ mkdir -p /usr/share/openclash/backup/overwrite
 #main configuration, and drop the section types that no longer exist
 if [ -f /etc/openclash/uci/openclash ]; then
 	cp -f /etc/config/openclash /tmp/openclash.config.before_merge 2>/dev/null
-	awk -v keep=1 '/^config /{ keep = ($2 != "groups" && $2 != "proxy-provider" && $2 != "servers") } keep' /etc/config/openclash > /tmp/openclash.merged 2>/dev/null
+	# uci export writes every value between single quotes; a value may span lines, so "config"
+	# starts a section only where no quote is open (TXE-13768)
+	/sbin/uci -q export openclash > /tmp/openclash.export 2>/dev/null
+	awk -v keep=1 '
+		!open && /^config /{ keep = ($2 != "groups" && $2 != "proxy-provider" && $2 != "servers") }
+		keep
+		{ gsub(/\047\\\047\047/, ""); if (gsub(/\047/, "") % 2) open = !open }' /tmp/openclash.export > /tmp/openclash.merged 2>/dev/null
 	echo >> /tmp/openclash.merged
 	cat /etc/openclash/uci/openclash >> /tmp/openclash.merged
-	if /sbin/uci -q -f /tmp/openclash.merged import openclash && /sbin/uci -q commit openclash; then
+	if [ -s /tmp/openclash.export ] && /sbin/uci -q -f /tmp/openclash.merged import openclash && /sbin/uci -q commit openclash; then
 		rm -rf /etc/openclash/uci
 	fi
-	rm -f /tmp/openclash.merged
+	rm -f /tmp/openclash.merged /tmp/openclash.export
 fi
 
 mkdir -p /lib/upgrade/keep.d

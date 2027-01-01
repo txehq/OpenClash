@@ -6,9 +6,9 @@ people; and a portal where they edit their personal rules.
 
 This document is the agreed design. The source is in [`office/`](../office/README.md). Built so
 far: the daemon, its state and journal, the numbering checks, both sockets, the command line, the
-portal and the LuCI pages.
-The parts that change a router (instances, networks, Wi-Fi passwords, profile import, rules,
-selection follow) come later. Until they are there the daemon
+engineers' networks, the portal and the LuCI pages.
+The other parts that change a router (instances, Wi-Fi passwords, profile import, rules, selection
+follow) come later. Until they are there the daemon
 refuses to set anyone up.
 
 ## Hard rules
@@ -67,9 +67,11 @@ share, see below for when it cannot be set.
 | `vlan_base` | 400 | slot s has VLAN `vlan_base` + s |
 | `cidr_base` | 10.40.0.0/16 | slot s has the s-th /24 |
 | `port_base` | 20000 | ten ports for each instance from 10 up |
-| `mark_base` | 0x4000 | one mark and route table for each instance from 10 up |
+| `mark_base` | 0x4000 | one mark and route table for each instance from 10 up; the same numbers + 0x10000 and `mark_base` + 0x20000 are marks too |
 | `fakeip_pool` (list) | 198.19.0.0/16 | |
 | `fakeip_prefix` | 21 | the size of one instance's pool |
+| `max_connections` | 0 | open connections of one engineer; 0: from the router's table, [below](#limits-of-connections) |
+| `max_connections_all` | 0 | the same for all engineers together, with what their instances open |
 | `issuer`, `client_id` | empty | the OpenID Connect sign-in of the portal |
 | `portal_host` | empty | the portal's name |
 
@@ -87,9 +89,12 @@ The portal's own section is [below](#portal).
 - The firewall adds the bit 0x10000 to an engineer's mark for connections, and 0x20000 to the control
   instance's. The check tries these marks too, and refuses a `mark_base` that has one of the bits.
 - The ports of the portal are checked while it is turned on.
-- What the feature itself has made is not a clash: its firewall table, rules with a comment that
-  starts with `oc-office`, policy rules for its interfaces, and the portal's sockets, which are
-  known by their user.
+- What the feature itself has made is not a clash. It is known by a mark, never by its name
+  ([ownership](#what-is-ours)); the portal's sockets are known by their user. Something of someone
+  else that has one of the names or numbers is a clash, also for the slots still free.
+- `port_base` cannot change while there is a control instance: the firewall closes its ports by it.
+- A problem with `note` true is only a remark, as for a small table of connections. It stops nothing, and
+  `ok` stays true.
 - The portal finds the engineer networks by `cidr_base` and `max_engineers`. When one was changed so
   that an engineer's network is no longer where the portal looks, the check says so for each of them.
   Nobody is moved and others can still be added.
@@ -113,6 +118,162 @@ The portal's own section is [below](#portal).
 - An administrator can see a password once, and after that only replace it. A replaced password may
   be known to others, so the daemon repeats the change until the controller has it, and the new one
   can't be seen before. For someone suspended it waits until they are resumed.
+
+### How a packet goes
+
+All rules for engineer interfaces (`oceng1` and so on) are in `inet oc_office`, and who may pass is an
+element in its sets. OpenClash instances from 10 up make no firewall rules of their own
+(`external_firewall`, [multi-instance.md](multi-instance.md)).
+
+- The table marks a packet that may go to the core with the engineer's mark, and one that may go to an
+  office service, the portal or DHCP with one mark for all, `mark_base` + 0x20000. TCP and DNS are
+  redirected to the core on the gateway address, other UDP goes to it by TPROXY.
+- Each interface has three policy rules: the engineer's mark leads to the core, the other mark to the
+  router's own routes, and everything else is `prohibit`. So without the table there is no route either.
+  Three more rules (404 to 406) do the same for packets to the engineer's network from elsewhere. A policy
+  rule of someone else up to number 403 that matches every destination would decide before all of them:
+  then the network is refused, or reported as broken. One for certain destinations only is left alone.
+  A network that is not there yet, as after a boot, forwards nothing: its VLAN has no interface. The
+  daemon makes the table first, then the policy rules, then the address.
+- A drop in one table is final and an accept is not, so firewall4 has to agree as well. Three rules in its
+  `input` and `forward` chains accept packets of an engineer interface with that second mark. They
+  are files in `/usr/share/nftables.d/chain-pre/`, so each reload makes them again, and are put into the
+  running firewall one by one: nothing is reloaded. They come when the first network is made and go
+  with the last one, when the feature is turned off and when the package is removed. With
+  `auto_includes` 0 in `/etc/config/firewall` they cannot work, and every network is refused.
+- Only this table gives the second mark. It clears it on packets that come in from anywhere else, and
+  the three rules also ask for an engineer interface. If something else on the router sets the same
+  mark on an engineer's packet later, firewall4 accepts it and this table, which looks by itself
+  again, still drops it. The preflight refuses a mark that is already used.
+- The engineer's gateway address answers that engineer only. From the LAN, WAN, a VPN, containers and other
+  engineers, packets to it are dropped.
+- A core marks what it sends itself with the engineer's mark + 0x10000. With that mark it
+  cannot reach private ranges or the router, and it can leave only [through a way out](#where-a-core-can-go).
+  Loopback packets carry no mark, so the core's own rules have to
+  refuse 127.0.0.0/8 too.
+- The ports of the instances from 10 up are closed on every address of the router, IPv4 and IPv6, from
+  everywhere, whatever address a core listens on. Only loopback reaches them, and what the table itself
+  redirects to them.
+- Connections of engineers are never offloaded, software or hardware, by fw4's `flow_offloading` or by a
+  rule of anyone else. An offloaded connection skips every table, this one too. firewall4 has its
+  `flow add` rule before everything a file can add, so no place for our rule would be early enough.
+  Instead each such connection gets, before any forward chain, a connection helper that does nothing (the
+  object `never-offload`); the kernel does not offload a connection with a helper. Other clients'
+  connections are offloaded as before.
+- A service that joins the allow-list can have connections that went to the core until then, without that helper.
+  So it stays shut until the engineers' connections to it are ended, a few milliseconds. If that is
+  cut off, it stays shut until the daemon has done it. Nobody else's connections are touched.
+- `mark_base` cannot change while there are engineers: the table knows one base.
+- DHCP is one small dnsmasq for each network, run by procd, next to the router's own. Both hold port 67;
+  each answers on its own interfaces only. While an engineer has no instance to ask, it also answers the
+  portal's name, for 5 seconds at a time, and refuses every other name. It gives out addresses also while
+  the network is blocked, so that a device works at once when it is opened.
+- Closing ends the engineer's open connections: their entries in the kernel's connection table are
+  deleted, offloaded ones too. They do not come back when the network is opened again.
+
+### Where a core can go
+
+A rule with the target Direct makes the core itself connect, and an office host can have a public address,
+perhaps behind the same gateway as the internet. So a core may go only where nothing but a default route leads:
+
+1. Every destination that another route names is refused, in every route table, IPv4 and IPv6: the router's own
+   networks, and those behind another router, whichever gateway or interface they use. A `throw` route leads
+   nowhere and does not count.
+2. What is left may leave only by a default route: to its gateway on its interface, or through its
+   interface when it has no gateway, such as PPPoE or a VPN.
+
+With several WANs, each default route counts, also those in tables of their own (mwan3). Two halves (0.0.0.0/1 and
+128.0.0.0/1, as VPNs set them) count as a default route, and so do IPv6 routes of /3 or wider. Where the
+gateway is itself a host in the LAN, packets through it may leave, and packets to it or its neighbours may
+not. An internal network that this router has no route for, behind its default gateway, looks like the
+internet: give the router a route to it.
+
+What this refuses that somebody could miss, for engineers only, and for proxy servers as well as Direct:
+
+- The provider's own segment: its gateway, and a DNS or proxy server there.
+- A server that a VPN client made a host route for, such as the VPN's own endpoint.
+- Everything in a list of networks that is kept as routes, such as the Chinese networks sent to a second WAN.
+  Such lists as firewall sets or policy rules do no harm.
+- Nearly everything, when a VPN takes all traffic by many routes smaller than halves. Then the cores cannot
+  connect and nobody is let out some other way.
+
+The daemon follows changes of the routes within about 0.2 seconds, and looks every minute besides. A connection that is open
+is refused as well from then on. Routes within others are left out and neighbours put together. 10,000 routes took
+about a second. With more than 65,536 left, or when the routes cannot be read, no core gets out, and
+the log says why; the daemon tries again every second.
+
+While the daemon is not running, a new gateway is not known: then the cores cannot connect until it is back. A new
+route to an internal network behind a gateway that is known is not refused until then.
+
+### Limits of connections
+
+The router has one table for the connections of everybody (`nf_conntrack_max`), and a connection through a
+core takes two or three entries. One device that opens hundreds a second fills the usual 65,536 in under a
+minute, and then nobody gets a new one. So engineers have limits, in a table of their own
+(`inet oc_office_limits`), worked out from the router's limit when networks are made:
+
+| | of the router's table | 65,536 | 262,144 and more |
+|---|---|---|---|
+| all engineers, with what their cores open | half | 32,768 | half |
+| one engineer, open TCP and UDP | 1/32, at most 4,000 | 2,048 | 4,000 |
+| what one engineer's core opens | a quarter more than that | 2,560 | 5,000 |
+| new TCP connections of one engineer | a quarter of the limit a minute, and half of it at once | 512 a minute | 1,000 a minute |
+
+- Half stays free of engineers, whatever they do and however many there are. At most three quarters can be
+  given to them by `max_connections_all`.
+- Busy people need far less than 2,048: 600 entries each were measured with a page a second all the time.
+  4,000 for everyone is too many on a table of 65,536, where four engineers would fill their half.
+- Above a limit new connections are refused (TCP reset, UDP dropped), and open ones stay. DNS and the portal
+  have a small share of their own, so they work at the limit.
+- The half for all is divided: open connections, TCP connections that are new or were just closed, and DNS
+  and the portal. The kernel keeps a closed one for two minutes, and its own counter leaves those out. That
+  is why short ones are counted apart.
+- The daemon never changes `nf_conntrack_max`. The check has a note when the table is small for
+  `max_engineers` (1,000 entries each).
+- Open connections are counted by the kernel, so a count is right after a reload, a closed gate or a restart of the
+  daemon. When the limits themselves change, or the table was deleted, the counters are made anew: the kernel
+  keeps the old number in each. An open connection is then counted with its next packet and never
+  refused. One that is open and silent is not counted until it sends something, and TCP connections that were closed in the last
+  two minutes are not counted any more. A deleted engineer's counters go with them.
+- After an engineer was at the limit, the kernel forgets ended connections eight at a time, so a few attempts can still be refused.
+- Both tables are loaded in one step: there is no moment with the rules and without the limits.
+- Cost, measured on four virtual CPUs: 0.1% while three devices at their limit try 2,100 new connections
+  a second.
+
+### What is ours
+
+Nothing that the feature did not make is changed or deleted, whatever it is called. What it makes carries a
+mark from the first moment: interfaces the link group 28515, routes and policy rules the protocol
+204 and the exact form of one of ours (priority, mark and route table from `mark_base`, interface or engineer
+network), firewall tables a comment (`made by openclash-office`), its files their first line, a directory it
+made a file `.made-by-openclash-office`. DHCP servers are its own procd service. If something without the mark has
+a name or number it needs, the network is refused with a message that says what it is, it stays as it
+is, and the check reports it. Turning off and removing leave it alone too, and no set in a table of someone else
+is read to end connections. A policy rule that only has the number 204 gets a note.
+
+No network is made while an interface of someone else has a name that begins with `oceng`, on whatever slot. If
+one comes later it keeps working: the firewall knows engineer interfaces by their group, which the kernel
+sets in the step that makes them.
+
+### Asking often
+
+The daemon asks about each network, the gate and the office list about once a minute. These questions wait for no
+change of another engineer, and many at once share one look at the router, at most two seconds old. With 254
+networks the longest took 73 ms, 67 ms during firewall reloads, and 537 ms with eight busy processes on four
+CPUs. The same office list again changes nothing and ends no connection.
+
+Good to know:
+
+- A reload of firewall4 or of the network leaves connections through the proxy open. When the WAN
+  goes down and comes up, open TCP connections freeze, as they do for every other client of the router:
+  OpenWrt deletes their entries. New ones work at once.
+- While the firewall is stopped, an engineer has no internet and no office, but can reach LuCI and ssh on
+  their gateway address.
+- `/etc/init.d/network restart` takes the LAN bridge down and the engineers' interfaces with it. The daemon
+  makes them again; until then those networks do not exist.
+- A wired device on the LAN can tag its frames with an engineer's VLAN and is then in that network. A
+  switch port that should not must not carry those VLANs.
+- The LAN bridge must not filter VLANs (`vlan_filtering`); the networks are refused if it does.
 
 ## Profiles, rules, follow
 
