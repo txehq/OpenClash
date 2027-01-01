@@ -3,9 +3,12 @@
 . "$OFF/router/plain-allow.sh"
 allow_package_files
 plain_allow
+allow "file /etc/openclash/custom/openclash_custom_rules.list*" "the user's change, below"
 prepare() { put_package "$PACKAGE" /tmp/office-pkg.ipk; }
 op() {
-   on_router 300 'sed "s/198.51.100.0/203.0.113.0/" /etc/config/openclash > /tmp/openclash.bak; mkdir /tmp/openclash
+   # only one custom file differs, and not in its size
+   on_router 300 'cp /etc/config/openclash /tmp/openclash.bak; cp -a /etc/openclash /tmp/openclash
+      f=custom/openclash_custom_rules.list; printf "%s\n" "#- DOMAIN,new.example,DIRECT" > /etc/openclash/$f; printf "%s\n" "#- DOMAIN,old.example,DIRECT" > /tmp/openclash/$f
       sums() { (cd /etc && sha256sum config/* openclash/custom/* openclash/overwrite/* openclash/config/*; ls rc.d | grep openclash); }
       sums > /tmp/was; list=/usr/lib/opkg/info/luci-app-openclash.list; cp $list /tmp/list
       opkg install /tmp/office-pkg.ipk; rc=$?; echo "with a stale copy: rc=$rc"

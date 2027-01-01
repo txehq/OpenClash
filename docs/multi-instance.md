@@ -281,8 +281,11 @@ The same command upgrades and rolls back. In order:
    with `--noaction`. If anything is missing it prints `refused, nothing was changed: ...` and
    exits 1. `--check <ipk>` does only this.
 2. **Keep.** The settings (`/etc/config/openclash`, the custom lists and overwrite modules),
-   the data files, the dashboards, the boot link, `/etc/config/{firewall,dhcp,uhttpd,ucitrack}`
-   and opkg's list of installed packages (which opkg cuts off when the disk fills up) are copied or linked to `/etc/openclash.keep`, on the disk.
+   the boot link, `/etc/config/{firewall,dhcp,uhttpd,ucitrack}` and opkg's list of installed
+   packages (which opkg cuts off when the disk fills up) are copied to `/etc/openclash.keep`, on
+   the disk. The installed version's own files, the data files and the dashboards are linked
+   there, which takes next to no space. Only root can enter the directory: the settings hold
+   subscription links and passwords. It is removed when the install is over.
 3. **Install.** The installed package's `prerm` and `postrm` are replaced with ones that do
    nothing, and `opkg install --force-reinstall` runs with `OC_HOT_INSTALL=1`, which makes the
    new `uci-defaults` restart nothing. OpenClash's watchdogs are paused meanwhile: for a moment
@@ -293,10 +296,20 @@ The same command upgrades and rolls back. In order:
    and renamed. Homes of other instances and every file the package does not bring stay as
    they are. Last, every core must still have its pid and every `cache.db` its inode.
 
-If a write fails in step 3, the old settings are put back and the exit code is 1. Files of the
-package are then missing: free some space and run it again before the next reboot. If it is
-killed, or the power fails, run it again: it goes on from `/etc/openclash.keep` and puts the
-settings and the boot link back.
+An install that does not come to its end leaves the version that was installed, whole, with its
+settings and boot link, and nobody has to do anything for it:
+
+- a write fails in step 3: the helper puts it back and exits 1;
+- the helper is killed: a guard process that it started does that within seconds, and wakes the
+  watchdogs (if the guard is killed too, the next run or the next boot does);
+- the power fails: the next boot does, before OpenClash starts
+  (`/etc/uci-defaults/00_openclash_keep`, removed afterwards).
+
+Then run the install again. The exception is a disk with too little room for both versions (step 1
+prints what it needs): then the data files and dashboards are kept in `/tmp`, the installed
+version's files are not kept, and only the settings are put back. In that case, run the helper
+again before the next reboot; after a power cut OpenClash stays off until you do, and the data
+files and dashboards are those of the package.
 
 No nft rule of any instance is touched, and the connections of the web servers stay open:
 uhttpd and nginx are neither restarted nor reloaded. When the package changes one of their
@@ -337,7 +350,7 @@ upstream 0.48.002 or from v0.48.002_p1:
 | cores keep running | yes | no | no |
 | too little disk space | refused | refused, and OpenClash is started again | refused, and OpenClash is started again |
 | too little space in `/tmp` | refused | refused when the old scripts' copy is incomplete, but those scripts fill `/tmp` first, which can restart the router | settings are kept on the disk |
-| killed or power cut half-way | run it again | the settings are only in `/tmp` from the moment the old `postrm` deletes them: a power cut loses them | run it again |
+| killed or power cut half-way | the installed version comes back by itself | the settings are only in `/tmp` from the moment the old `postrm` deletes them: a power cut loses them | the installed version comes back by itself |
 | `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked | a removal for the package scripts: not checked |
 
 So use the helper from the new package, above all for the first upgrade. The in-app updater of

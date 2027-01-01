@@ -1,5 +1,5 @@
-# the upgrade killed at 30 moments, from its first second to its last, and run again each time: the
-# settings, the boot links and the running cores must be the same after every one (TXE-13744)
+# the upgrade killed at 30 moments, from its first second to its last, and half the time nobody runs it
+# again: settings, files, boot links and running cores must be as before each time (TXE-13744)
 allow_package_files
 prepare() {
    hot_install "$PACKAGE" && instance2_add && next_version "$PACKAGE" /work/next.ipk &&

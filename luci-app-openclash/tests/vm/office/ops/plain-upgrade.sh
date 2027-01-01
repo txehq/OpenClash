@@ -11,5 +11,6 @@ op() {
       sums > /tmp/was
       opkg install /tmp/next.ipk || exit 1
       sums > /tmp/now; cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; grep -vxFf /tmp/now /tmp/was; exit 1; }
-      [ ! -e /etc/openclash.keep ] && opkg status luci-app-openclash | grep "_p99$"' && core_ready 1 && core_ready 2
+      i=0; while [ -e /etc/openclash.keep ] && [ "$i" -lt 20 ]; do sleep 1; i=$((i + 1)); done; sleep 2
+      [ ! -e /etc/openclash.keep ] && [ ! -e /etc/uci-defaults/00_openclash_keep ] && opkg status luci-app-openclash | grep "_p99$"' && core_ready 1 && core_ready 2
 }

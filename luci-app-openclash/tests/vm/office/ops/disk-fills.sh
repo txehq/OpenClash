@@ -19,13 +19,16 @@ op() {
       cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; exit 1; }
       # opkg writes its list of packages into the live file
       n=$(grep -c "^Package:" /usr/lib/opkg/status); echo "packages that opkg knows: $n, before: $pkgs"; [ "$n" = "$pkgs" ] || exit 1
-      # what the user changes now may not be taken back: not by the uci-defaults that the next boot runs
-      # (its part with the settings), and not by the next install
+      # the installed version is back, whole, and nothing waits for the next boot
+      opkg status luci-app-openclash | grep "^Version: 0.48.002$" || exit 1
+      for f in $(grep -v "^/etc/uci-defaults/" /usr/lib/opkg/info/luci-app-openclash.list); do [ -e "$f" ] || { echo "missing: $f"; exit 1; }; done
+      ls -d /etc/openclash.keep* /etc/uci-defaults/*openclash* 2>/dev/null && { echo "left over"; exit 1; }
+      # what the user changes now may not be taken back: not by the next boot, and not by the next install
       sleep 2
       uci set firewall.office_note=rule; uci set firewall.office_note.enabled=0; uci commit firewall
       uci set openclash.config.office_note=1; uci commit openclash
       kept() { [ "$(uci -q get openclash.config.office_note)$(uci -q get firewall.office_note.enabled)" = 10 ] || { echo "$1 took back what the user changed"; exit 1; }; }
-      OC_HOT_INSTALL=1 sh /tmp/oc-hot.sh --restore || exit 1
+      sh /tmp/oc-hot.sh --boot || exit 1
       kept "the next boot"
       sh /tmp/oc-hot.sh /tmp/office-pkg.ipk || exit 1
       kept "the next install"'

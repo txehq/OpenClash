@@ -20,12 +20,23 @@ oc_put_all() {
 	(cd "$1" && find . -type f) | while read -r f; do oc_put "$1/$f" "$2/${f#./}" || exit 1; done
 }
 
+#oc_commit <config>: uci ignores write errors: what it wrote is read back, and the old file put back if
+#it is not that
+oc_commit() {
+	local want="$(uci -q show "$1")"
+	cp -pf "/etc/config/$1" "/etc/openclash_$1.oc_new" && cmp -s "/etc/config/$1" "/etc/openclash_$1.oc_new" || { rm -f "/etc/openclash_$1.oc_new"; uci -q revert "$1"; return 1; }
+	uci -q commit "$1"
+	[ "$(uci -q show "$1")" = "$want" ] && rm -f "/etc/openclash_$1.oc_new" && return 0
+	mv -f "/etc/openclash_$1.oc_new" "/etc/config/$1"
+	return 1
+}
+
 #only what differs is written
 if [ -e "/etc/config/ucitrack" ] && [ "$(uci -q get ucitrack.@openclash[-1].init)" != "openclash" ]; then
 uci -q delete ucitrack.@openclash[-1]
 uci -q add ucitrack openclash
 uci -q set ucitrack.@openclash[-1].init=openclash
-uci -q commit ucitrack
+oc_commit ucitrack || exit 1
 fi
 FW_RELOAD=""
 [ -n "$(command -v fw4)" ] || FW_RELOAD=1
@@ -35,7 +46,7 @@ uci -q set firewall.openclash=include
 uci -q set firewall.openclash.type=script
 uci -q set firewall.openclash.path=/var/etc/openclash.include
 [ -z "$FW_RELOAD" ] || uci -q set firewall.openclash.reload=1
-uci -q commit firewall
+oc_commit firewall || exit 1
 fi
 
 mkdir -p /etc/openclash/config
@@ -170,7 +181,7 @@ if [ "$(printf '%s\n' "$current_kernel" "6.6" | sort -V | head -n1)" != "$curren
 	uci -q set openclash.config.disable_quic_go_gso=1
 fi
 
-uci -q commit openclash
+oc_commit openclash || exit 1
 
 #Backup
 cp -f "/etc/config/openclash" "/usr/share/openclash/backup/openclash" >/dev/null 2>&1
@@ -284,7 +295,7 @@ if [ -x /etc/init.d/uhttpd ] && [ "$(uci -q get uhttpd.@uhttpd[0].max_requests) 
 	WEB_CHANGED="uhttpd"
 	uci -q set uhttpd.@uhttpd[0].max_requests=50
 	uci -q set uhttpd.@uhttpd[0].script_timeout=3600
-	uci -q commit uhttpd
+	oc_commit uhttpd || exit 1
 fi
 #nginx backend (luci-nginx, newer LuCI)
 #gzip_types: nginx only compresses text/html by default, so the openclash

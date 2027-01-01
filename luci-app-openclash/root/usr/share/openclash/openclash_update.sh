@@ -423,6 +423,8 @@ while [ $install_retry_count -lt $max_install_retries ]; do
    install_retry_count=$((install_retry_count + 1))
    LOG_TIP "【$install_retry_count/$max_install_retries】Installing the new version, please do not refresh the page or do other operations..."
 
+   # opkg and apk: the exit code of apk was never looked at, only the version it left
+   install_rc=0
    packages_to_check="luci-compat kmod-inet-diag kmod-nft-tproxy kmod-ipt-nat iptables-mod-tproxy iptables-mod-extra ipset"
    installed_before=""
    if [ "$PKG_TYPE" = "opkg" ]; then
@@ -432,6 +434,7 @@ while [ $install_retry_count -lt $max_install_retries ]; do
          fi
       done
       sh "$HOT" /tmp/openclash.ipk >/tmp/openclash_install.log 2>&1
+      install_rc=$?
       install_err=$(cat /tmp/openclash_install.log 2>/dev/null)
    else
       for pkg in $packages_to_check; do
@@ -445,7 +448,7 @@ while [ $install_retry_count -lt $max_install_retries ]; do
 
    sleep 2
 
-   if check_install_success "$LAST_VER"; then
+   if [ "$install_rc" = 0 ] && check_install_success "$LAST_VER"; then
       install_success=true
       install_missing_packages "$installed_before"
       break
