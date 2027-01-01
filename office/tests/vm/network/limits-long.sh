@@ -4,7 +4,9 @@
 . /lab/lib.sh
 . /lab/limits-lib.sh
 RATE=${RATE:-220} TABLE=${TABLE:-262144}
-begin; ALL="1 2"; put; clients
+# shellcheck disable=SC2034  # size reads it
+ALL="1 2"
+begin; put; clients
 # what all together may open is asked here, so one engineer may open as much as the others leave
 r 'printf "config office office\n\toption max_connections 100000\n" > /etc/config/oc-office'; size $TABLE
 F=$(full); rm -f /tmp/stop.p; DNS=10.0.0.1:7874 ns ocA $L probe /tmp/stop.p whoami.test > /tmp/p.lan & PP=$!
