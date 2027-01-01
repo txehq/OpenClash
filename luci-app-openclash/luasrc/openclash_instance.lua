@@ -141,9 +141,9 @@ function M.list()
 	return out
 end
 
--- the smallest free number up to the instance limit
-function M.next_free()
-	for n = 2, M.settings().limit do
+-- the smallest free number up to max, without max up to the instance limit
+function M.next_free(max)
+	for n = 2, max or M.settings().limit do
 		if not M.exists(n) then
 			return n
 		end

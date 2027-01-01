@@ -332,8 +332,9 @@ the instance runs: a refused start exits 0 and writes "Not Started" with the rea
 Successful!". Stop and keep it: `uci set openclash_12.config.enable=0; uci commit openclash_12;
 /etc/init.d/openclash_12 stop`.
 
-LuCI's "add instance" button takes the smallest free number up to the limit. Once the limit is
-raised, that can be one from 10 up.
+LuCI's "add instance" button only takes a free number from 2 to 9, whatever the limit is, so it
+never takes one of the other program's. `openclash_instance.sh add` without a number takes the
+smallest free one up to the limit.
 
 A full fw4 reload (`fw4 reload`, and the one OpenWrt does when WAN comes up) wipes the rules of
 every instance. fw4 then reloads instances 1..9 one after another, about 6 s each, as before;
