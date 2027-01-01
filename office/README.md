@@ -84,6 +84,10 @@ its policy allows none. Rules when you change it:
   which makes text of every string.
 - **State** comes from the daemon. The pages count and translate what it reports. The one thing they
   work out is "Never used" in the list of company rules that is being edited.
+- **Order.** Answers can come late, or after a newer click, and two administrators may work at once. `latest()`,
+  `alive()` and `watch()` of `common.js` are for that. `luci/testdata/pages.test.mjs` runs the pages in Node against a
+  daemon in memory, with answers in the wrong order. `go test ./luci` starts it, and skips it outside CI when there is
+  no Node.
 - `tests/vm/luci.sh` uses `api.lua` on the VM with three accounts. Looking at the pages is done by hand: install the
   package on a test VM, put `oc-officed-fake` in place of `/usr/sbin/oc-officed`, and turn it on.
 

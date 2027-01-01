@@ -149,9 +149,46 @@ const field = (title, input, note) => {
 		h('div', { class: 'cbi-value-field' }, input, note ? h('div', { class: 'cbi-value-description' }, note) : null));
 };
 
-/* A link is a secret, but not a password that a browser should offer to store. */
-const linkInput = () => h('input', { type: 'text', class: 'cbi-input-text office-secret', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
-	placeholder: 'https://', maxlength: 4096, 'data-key': 'link', required: true });
+/* onLeave runs fn when the view goes, and when the browser leaves the document, which it may keep for its back button */
+function onLeave(root, fn) {
+	const undo = () => {
+		window.removeEventListener('pagehide', fn);
+		root.removeEventListener('office-leave', left);
+	};
+	const left = () => { undo(); fn(); };
+	window.addEventListener('pagehide', fn);
+	root.addEventListener('office-leave', left);
+	return undo;
+}
+
+/* A link is a secret, but not a password that a browser should offer to store. Leaving the page forgets it. */
+function linkInput(root) {
+	const input = h('input', { type: 'text', class: 'cbi-input-text office-secret', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+		placeholder: 'https://', maxlength: 4096, 'data-key': 'link', required: true });
+	onLeave(root, () => { input.value = ''; });
+	return input;
+}
+
+/* sendLink hands the link to send. What was refused stays for another try. */
+async function sendLink(input, send) {
+	input.disabled = true;
+	try {
+		await send(input.value.trim());
+		input.value = '';
+	}
+	finally {
+		input.disabled = false;
+	}
+}
+
+/* latest() makes a counter of requests: const mine = turn(); ...; if (!mine()) a newer one has begun */
+function latest() {
+	let last = 0;
+	return () => {
+		const mine = ++last;
+		return () => mine == last;
+	};
+}
 
 const steps = {
 	create_instance: _('Create the OpenClash instance'),
@@ -188,7 +225,7 @@ const kinds = {
 };
 
 const stepLabels = {
-	pending: [_('Waiting')], running: [_('Running'), 'warn'], done: [_('Done'), 'good'], failed: [_('Failed'), 'bad']
+	pending: [_('Waiting')], running: [_('Running'), 'warn'], done: [_('Done'), 'good'], failed: [_('Failed'), 'bad'], unknown: [_('Unknown'), 'warn']
 };
 
 /* the daemon's message of a step, with its marks and the name of a step put into words */
@@ -205,14 +242,21 @@ function fault(text) {
 	return at ? _('Failed: %s').replace('%s', () => steps[at[1]] || at[1]) : message(text);
 }
 
+/* what the daemon says about the steps that failed, and about what may still work: its words, nothing added */
+const words = op => op.steps.filter(s => s.state == 'failed').map(s => `${steps[s.name] || s.name}: ${s.message ? message(s.message) : _('failed')}`).join(' ');
+
 const stepList = op => h('ol', { class: 'office-steps' }, op.steps.map(s => h('li', {}, label(...(stepLabels[s.state] || [s.state])),
-	h('span', { class: 'office-break' }, steps[s.name] || s.name, s.message ? h('div', { class: 'office-quiet' }, message(s.message)) : null))));
+	h('span', { class: 'office-break' }, steps[s.name] || s.name, s.message && s.state != 'failed' ? h('div', { class: 'office-quiet' }, message(s.message)) : null))));
 
 /* The view a node belongs to goes when another one is opened; an answer that comes later is dropped. */
 const views = new WeakSet();
 const alive = node => views.has(node.closest('.office-view'));
 
-/* watch shows an operation until it ends or its place on the page is gone. It returns the ended one. */
+/*
+ * watch shows an operation until it ends or its place on the page is gone. It returns the ended one, or
+ * null when the page does not ask any more. An operation that the daemon does not have any more, as
+ * after a deletion, comes back with the state "unknown": nobody can say that it was done.
+ */
 async function watch(id, place, draw) {
 	let last = '';
 	for (;;) {
@@ -221,8 +265,10 @@ async function watch(id, place, draw) {
 			op = await call('op', id);
 		}
 		catch (e) {
-			if (e.code == 'not_found' || e.code == 'signed_out' || e.code == 'off')
+			if (e.code == 'signed_out' || e.code == 'off')
 				return null;
+			if (e.code == 'not_found')
+				return alive(place) ? { id, state: 'unknown', steps: [] } : null;
 			/* the daemon or the connection is away for a moment; the operation goes on */
 		}
 		if (!alive(place))
@@ -257,9 +303,15 @@ async function newest(...wanted) {
 const people = (op, engineers) => op.steps.filter(s => s.name.includes(':')).map(s => {
 	const id = s.name.slice(s.name.indexOf(':') + 1);
 	const skipped = /^skipped: (.*)$/.exec(s.message || '');
+	const state = op.state == 'unknown' && ['pending', 'running'].includes(s.state) ? 'unknown' : s.state;
 	return { id, name: engineers.find(e => e.id == id)?.name || _('Deleted engineer'), here: engineers.some(e => e.id == id),
-		state: s.state, skipped: skipped != null, message: skipped ? skipped[1] : message(s.message) };
+		state, skipped: skipped != null, message: skipped ? skipped[1] : message(s.message) };
 });
+
+/* outcome is the label of one of these; done is the one for success */
+const outcome = (p, done) => !p.here ? label(_('Deleted')) : p.skipped ? label(_('Skipped')) : p.state == 'done' ? done : label(...(stepLabels[p.state] || [p.state]));
+
+const lost = () => alertBox('warning', _('The router does not have this change any more. How it ended is not known.'));
 
 /*
  * What the check found, by what it means. The daemon gives out the lowest free slot. It refuses while
@@ -290,7 +342,7 @@ async function offPage(root, again) {
 				for (let i = 0; i < 30; i++) {
 					try {
 						await call('engineers');
-						return again();
+						return alive(root) ? again() : null; /* not over what was opened meanwhile */
 					}
 					catch (e) {
 						if (e.code != 'not_running')
@@ -338,6 +390,6 @@ function page(draw) {
 }
 
 return baseclass.extend({
-	Refused, h, fill, redraw, call, sleep, mayWrite, alertBox, label, button, failed, table, field, linkInput, kinds, stepLabels, stepList, message, fault,
-	alive, watch, newest, people, problems, page
+	Refused, h, fill, redraw, call, sleep, mayWrite, alertBox, label, button, failed, table, field, onLeave, linkInput, sendLink, latest, kinds, stepLabels, stepList, words, message, fault,
+	alive, watch, newest, people, outcome, lost, problems, page
 });

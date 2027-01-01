@@ -5,6 +5,7 @@ package luci
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -120,4 +121,20 @@ func TestMenuAndRights(t *testing.T) {
 	if g := acl["openclash-office"]; len(acl) != 1 || len(g.Read) == 0 || len(g.Write) == 0 {
 		t.Errorf("rights: %v", acl)
 	}
+}
+
+// The pages run in Node against a daemon in memory: testdata/pages.test.mjs.
+func TestPages(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("the pages are not tested: ", err)
+		}
+		t.Skip("the pages are not tested: ", err)
+	}
+	out, err := exec.Command(node, "testdata/pages.test.mjs").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "pass ") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	t.Logf("%s", out)
 }

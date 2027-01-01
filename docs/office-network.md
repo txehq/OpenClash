@@ -253,13 +253,17 @@ Services > Office Network: Engineers, Control, Company rules, Reload.
   the browser and `admin.sock`. It puts no value from a request into a command. The daemon's
   90-day log gets the name of the LuCI account.
 - **Secrets.** A Wi-Fi password is fetched by a click, once, and is in the page until Hide or until the
-  page is left. A subscription link goes in and never comes out. Neither is in an address, a log
+  page is left. A subscription link goes in and never comes out; leaving the page empties its field. Neither is in an address, a log
   or the browser's storage. LuCI has plain HTTP by default, which anyone on the same network can
   read: use it over HTTPS.
 - **While `enabled` is 0** the pages say what turning it on does, show the check of the router, and
   have a button for it. Nothing else can be done there.
 - **Operations** belong to the daemon. They go on when the page is closed, and the page shows them
   again later.
+- **Off only when it is done.** An engineer's state says what is wanted. Until the operation behind it is `done`, the
+  pages call a stop, suspension or deletion unfinished and show the daemon's message, which says what
+  may still work. An operation the daemon no longer has is "Unknown", and a part of somebody who is gone
+  is "Deleted", never "Done".
 
 ## Socket API
 

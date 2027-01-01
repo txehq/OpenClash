@@ -80,17 +80,21 @@ async function rules(root) {
 		const all = office.people(now, engineers), failed = now.state == 'failed';
 		redraw(result, h('div', { class: 'cbi-section' }, h('h3', {}, _('Last time published')),
 			now.state == 'running' ? alertBox('info', _('Publishing. It goes on when you leave this page.')) :
-			failed ? alertBox('error', h('strong', {}, _('Not published.')), ' ', _('Not everybody could get the new rules, so everybody gets the previous ones back. Whoever cannot get those is blocked; the list of engineers shows it.')) :
+			now.state == 'unknown' ? office.lost() :
+			failed ? alertBox('error', h('strong', {}, _('Not published.')), ' ', _('Not everybody could get the new rules, so the previous ones stay the company rules. Whoever cannot get them back is shown as “Not working” in the list of engineers.')) :
 			alertBox('success', _('Published. New connections use these rules.')),
 			office.table([_('Engineer'), _('Result'), _('Detail')], all.map(p => [p.name,
-				p.skipped ? label(_('Skipped')) : failed && p.state == 'done' ? label(_('Previous rules')) : label(...office.stepLabels[p.state]), p.message || '']),
+				office.outcome(p, failed ? label(_('Not published')) : label(_('Done'), 'good')), p.message || '']),
 				_('Nobody was online. Rules apply when an engineer starts.'))));
 	}
 
 	async function follow(id) {
 		lock(true);
 		try {
-			const end = await office.watch(id, result, now => drawResult(now).catch(x => office.failed(errors, x)));
+			let seen = null;
+			const end = await office.watch(id, result, now => { seen = now; return drawResult(now).catch(x => office.failed(errors, x)); });
+			if (end?.state == 'unknown')
+				await (seen ? drawResult({ ...seen, state: 'unknown' }) : fill(result, office.lost()));
 			if (end?.state == 'done')
 				take(await call('company_rules'));
 		}
