@@ -39,8 +39,10 @@ P
 round "no offloading"
 r 'uci set firewall.@defaults[0].flow_offloading=1; fw4 -q reload; uci revert firewall; nft add flowtable inet fw4 ft "{ hook ingress priority 0; devices = { eth0 }; }"; nft list flowtables | grep devices; '"$P inspect 1"
 round "with offloading on the bridge port"
-echo "== a service leaves the list"
-ns e1 python3 /lab/ticker.py client 10.0.0.100 8090 8 > /tmp/tick.a & ns e1 python3 /lab/dl.py 10.0.0.100 8091 8 > /tmp/dl.a & sleep 3
+echo "== a service with a public address leaves the list"
+ip -n ocA addr add 192.0.2.60/32 dev eth0; ip netns exec ocA python3 /lab/ticker.py 192.0.2.60 8090 & sleep 1
+r "ip route add 192.0.2.60/32 via 10.0.0.100; $P office 10.0.0.100 tcp 8088 192.0.2.60 tcp 8090 10.0.0.100 tcp 8091"
+ns e1 python3 /lab/ticker.py client 192.0.2.60 8090 8 > /tmp/tick.a & ns e1 python3 /lab/dl.py 10.0.0.100 8091 8 > /tmp/dl.a & sleep 3
 r "$P office 10.0.0.100 tcp 8088 10.0.0.100 tcp 8091"; C=$(date +%s); sleep 6
 L=$(sed 's/.*last=\([0-9]*\).*/\1/' /tmp/tick.a); [ "$L" -le $((C + 1)) ] && ok "the service that left fell silent at once: $(cat /tmp/tick.a), list changed at $C" || bad "the service that left: $(cat /tmp/tick.a), list changed at $C"; want "the one that stayed" 'end=open' "$(cat /tmp/dl.a)"
 echo "== a command of the network part that never returns"

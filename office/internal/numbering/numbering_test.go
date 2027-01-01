@@ -81,6 +81,7 @@ func TestEveryClashIsRefusedWithItsReason(t *testing.T) {
 		"port":        {live.Snapshot{Ports: []live.Port{{Number: 20015, Where: "a running program"}}}, "port_base", "20015"},
 		"mark":        {live.Snapshot{Marks: []live.Mark{{Value: 0x4001, Mask: 0xffffffff, Where: "a firewall rule"}}}, "mark_base", "0x4001"},
 		"masked mark": {live.Snapshot{Marks: []live.Mark{{Value: 0x4000, Mask: 0xf000, Where: "a policy rule"}}}, "mark_base", "a policy rule"},
+		"core mark":   {live.Snapshot{Marks: []live.Mark{{Value: 0x14001, Mask: 0xffffffff, Where: "a firewall rule"}}}, "mark_base", "0x14001"},
 		"table":       {live.Snapshot{Tables: []live.Table{{ID: 0x4001, Where: "route table 16385"}}}, "mark_base", "16385"},
 		"instance":    {live.Snapshot{Instances: []live.Instance{{Number: 11}}}, "instance", "instance 11"},
 	} {
@@ -90,6 +91,10 @@ func TestEveryClashIsRefusedWithItsReason(t *testing.T) {
 		if len(problems) == 0 || problems[0].Field != k.field || !strings.Contains(problems[0].Message, k.holds) {
 			t.Errorf("%s: %v", name, problems)
 		}
+	}
+	// the mark of passed packets belongs to everyone, so it is checked with the control instance
+	if _, p := Next(c, live.Snapshot{Marks: []live.Mark{{Value: 0x24000, Mask: 0xffffffff, Where: "a policy rule"}}}, nil, true); len(p) == 0 || !strings.Contains(p[0].Message, "0x24000") {
+		t.Errorf("pass mark: %v", p)
 	}
 	// a clash with another slot does not stop this one, and is still reported
 	snap := live.Snapshot{VLANs: []live.VLAN{{ID: 425, Where: "interface eth0.425"}}}

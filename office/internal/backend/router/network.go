@@ -58,6 +58,10 @@ type Network struct {
 	turn chan struct{} // one change at a time; never taken by the gate
 
 	office []string // the allow-list as set elements, for a table that has to be made again
+	// entries taken off the list whose connections may not have ended yet; swept is false until
+	// that was done once, because an earlier daemon may have been cut off in between
+	dropped map[string]bool
+	swept   bool
 }
 
 // New makes both parts for this router.
@@ -457,6 +461,15 @@ func (n *Network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule
 		return err
 	}
 	if sets != nil {
+		if n.dropped == nil {
+			n.dropped = map[string]bool{}
+		}
+		for _, e := range sets["office"] {
+			n.dropped[e] = true
+		}
+		for _, e := range want {
+			delete(n.dropped, e)
+		}
 		if !slices.Equal(sets["office"], want) {
 			script := "flush set inet " + table + " office\n"
 			if len(want) > 0 {
@@ -472,22 +485,24 @@ func (n *Network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule
 				return errors.New("the firewall does not have the new list of office services")
 			}
 		}
-		// Also when the list was right: the call before may have been cut off here.
 		var nets []netip.Prefix
 		for _, e := range sets["cidrs"] {
 			if p, err := netip.ParsePrefix(e); err == nil {
 				nets = append(nets, p)
 			}
 		}
-		// only what was sent on to its own address is an office connection; the rest was
-		// redirected to the core, and the core's table entry has another one
+		// TCP that was not redirected to the core can only be an office connection, whatever its
+		// address. UDP to the core looks the same as UDP to an office service, so only what was on
+		// the list is ended. The first time everything is: the core's UDP goes on by itself.
 		if err := n.end(ctx, func(f flow) bool {
 			name := map[int]string{6: "tcp", 17: "udp"}[f.proto]
-			return inAny(nets, f.src) && !inAny(nets, f.dst) && f.to == f.dst && f.port == f.dstPort && f.dst.IsPrivate() &&
-				!slices.Contains(want, fmt.Sprintf("%s . %s . %d", f.dst, name, f.dstPort))
+			service := fmt.Sprintf("%s . %s . %d", f.dst, name, f.dstPort)
+			return inAny(nets, f.src) && !inAny(nets, f.dst) && f.to == f.dst && f.port == f.dstPort &&
+				!slices.Contains(want, service) && (name == "tcp" || !n.swept || n.dropped[service])
 		}); err != nil {
 			return err
 		}
+		n.dropped, n.swept = nil, true
 	}
 	n.office = want
 	return nil

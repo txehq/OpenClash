@@ -165,6 +165,13 @@ func clash(slot int, field, format string, a ...any) config.Problem {
 	return config.Problem{Code: "clash", Field: field, Slot: slot, Message: fmt.Sprintf(format, a...)}
 }
 
+// Two more marks come from the mark base: one that a core puts on what it sends itself, for each
+// slot, and one for all that says the office network's firewall table has passed a packet.
+const (
+	CoreBit = 0x10000
+	PassBit = 0x20000
+)
+
 // checkNew compares a slot nobody has with the router and the slots in use.
 func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 	var out []config.Problem
@@ -190,9 +197,15 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 			}
 		}
 	}
+	marks := []uint32{a.Mark, a.Mark | CoreBit}
+	if a.Slot == 0 {
+		marks = append(marks, a.Mark|PassBit)
+	}
 	for _, m := range snap.Marks {
-		if a.Mark&m.Mask == m.Value {
-			out = append(out, clash(a.Slot, "mark_base", "mark %#x is used by %s", a.Mark, m.Where))
+		for _, mark := range marks {
+			if mark&m.Mask == m.Value {
+				out = append(out, clash(a.Slot, "mark_base", "mark %#x is used by %s", mark, m.Where))
+			}
 		}
 	}
 	for _, t := range snap.Tables {

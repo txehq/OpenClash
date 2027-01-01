@@ -132,6 +132,10 @@ func (c Config) check() []Problem {
 	if top := c.VLANBase + c.MaxEngineers; top > 4094 {
 		bad("vlan_base", "%d engineers from VLAN %d need VLAN %d; the highest is 4094", c.MaxEngineers, c.VLANBase, top)
 	}
+	// bits 16 and 17 tell the marks of the cores and of passed packets from these (numbering)
+	if (c.MarkBase|(c.MarkBase+MaxSlots))&0x30000 != 0 {
+		bad("mark_base", "mark_base must leave bits 16 and 17 of a mark free, such as 0x4000")
+	}
 	if bits := c.CIDRBase.Bits(); bits > 24 || 1<<(24-bits) <= c.MaxEngineers {
 		bad("cidr_base", "%s is too small for %d engineers with a /24 each", c.CIDRBase, c.MaxEngineers)
 	}

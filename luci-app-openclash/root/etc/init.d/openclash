@@ -295,7 +295,7 @@ dnsmasq_done() {
 change_dnsmasq() {
    if [ "$OC_INSTANCE" -ge 10 ]; then
       # only its own nft sets; enable_redirect_dns=1 is refused at its start
-      load_ip_route_pass
+      oc_external_firewall || load_ip_route_pass
       return
    fi
 

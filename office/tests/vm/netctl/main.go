@@ -4,6 +4,7 @@
 // not in the package.
 //
 //	netctl ensure|inspect|remove <slot> ; netctl open|portal|block|state <slot> ; netctl off
+//	netctl clashes           the numbering check, with slots 1 and 2 given out
 //	netctl hung <slot>        with an nft in /tmp/hangs that never returns
 //	netctl office [<ip> <tcp|udp> <port>]...
 package main
@@ -18,6 +19,8 @@ import (
 
 	"github.com/txehq/OpenClash/office/internal/backend"
 	"github.com/txehq/OpenClash/office/internal/backend/router"
+	"github.com/txehq/OpenClash/office/internal/config"
+	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 )
 
@@ -84,6 +87,14 @@ func main() {
 			fmt.Printf("access: %v, opened and blocked in %d ms while nft hangs\n", s, time.Since(t).Milliseconds())
 			stop()
 			<-left
+		}
+	case "clashes": // what the check before the first change says while slots 1 and 2 are set up
+		var snap live.Snapshot
+		if snap, err = live.NewRouter().Snapshot(ctx); err == nil {
+			c := config.Default()
+			for _, p := range numbering.Check(c, snap, []numbering.Alloc{alloc(1), alloc(2)}) {
+				fmt.Println("clash:", p.Message)
+			}
 		}
 	case "office":
 		var list []backend.AccessRule

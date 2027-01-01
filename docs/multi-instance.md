@@ -263,6 +263,10 @@ seven, in this order: http, socks, redir (`proxy_port`), mixed, DNS, tproxy, API
   instance. The default pool is also where instances 2..9 have their /19 each, so each of
   those that exists takes the room of eight /21. `settings` says when the pool cannot hold
   every instance up to the limit, and who takes the room: add another range then.
+* **Rules from elsewhere.** `config.external_firewall` 1 on an instance from 10 up means that someone
+  else brings the firewall rules, the policy rule and the route table that lead to its core, as
+  `openclash-office` does. The instance then sets none and removes none, and instance 1 as a catch-all
+  leaves its sources alone also while it is stopped. Off by default; instances 1..9 ignore it.
 * **Port block.** Keep it out of the router's range for outgoing connections (32768-60999 unless
   `net.ipv4.ip_local_port_range` says otherwise), where a port can be taken at any moment.
 * **A wrong setting** (out of range, a block that meets a fixed number of instances 1..9 or a

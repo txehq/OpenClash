@@ -24,6 +24,10 @@ want "lines that went away with turning it on" '^0$' "$(grep '^<' /tmp/d | grep 
 sed -n '/^== nft/,/^== routes/p' /tmp/s2 | sed '/^table inet oc_office/,/^}/d' > /tmp/n2; sed -n '/^== nft/,/^== routes/p' /tmp/s1 > /tmp/n1
 want "new lines in the rest of the ruleset" '^3$' "$(diff /tmp/n1 /tmp/n2 | grep -c '^[<>]')"; diff /tmp/n1 /tmp/n2
 r "nft -a list chain inet fw4 input | grep oc-office; nft -a list chain inet fw4 forward | grep -n 'oc-office\|Handle forw'"
+want "the check of the numbers finds nothing wrong with our own" '^$' "$(r "$P clashes" 2>/dev/null)"
+r 'nft add table inet octest; nft add chain inet octest c; nft add rule inet octest c meta mark 0x14007 accept; ip rule add pref 900 fwmark 0x24000 lookup main'
+want "and finds the marks of a core and of passed packets" 'mark 0x14007 is used.*mark 0x24000 is used|mark 0x24000 is used.*mark 0x14007 is used' "$(r "$P clashes" 2>/dev/null | tr '\n' ' ')"
+r 'nft delete table inet octest; ip rule del pref 900'
 echo "== DHCP"
 want "e1 by DHCP" 'offers=1 servers=10.40.1.1 address=10.40.1.[0-9]+ router=10.40.1.1 dns=10.40.1.1 acks=1 type=5' "$(ns e1 python3 /lab/dhcp.py eth0)"
 want "e2 by DHCP" 'offers=1 servers=10.40.2.1 address=10.40.2' "$(ns e2 python3 /lab/dhcp.py eth0)"

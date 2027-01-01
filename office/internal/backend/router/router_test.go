@@ -435,12 +435,21 @@ func TestOfficeAccess(t *testing.T) {
 	gone := flow{src: src, dst: host, to: host, proto: 6, dstPort: 443, port: 443}
 	stays := flow{src: src, dst: host, to: host, proto: 6, dstPort: 80, port: 80}
 	core := flow{src: src, dst: netip.MustParseAddr("192.0.2.9"), to: one.Gateway, proto: 6, dstPort: 443, port: 20012}
-	flows := []flow{gone, stays, core}
+	// a service with a public address, that an earlier daemon took off the list
+	public := flow{src: src, dst: netip.MustParseAddr("203.0.113.9"), to: netip.MustParseAddr("203.0.113.9"), proto: 6, dstPort: 22, port: 22}
+	quic := flow{src: src, dst: netip.MustParseAddr("192.0.2.9"), to: netip.MustParseAddr("192.0.2.9"), proto: 17, dstPort: 443, port: 443}
+	flows := []flow{gone, stays, core, public}
+	cut := errors.New("cut off")
+	n.end = func(context.Context, func(flow) bool) error { return cut }
+	list := []backend.AccessRule{{Address: "192.168.7.5", Protocol: "tcp", Port: 80}}
+	if err := n.SetOfficeAccess(context.Background(), list); !errors.Is(err, cut) {
+		t.Fatal(err)
+	}
 	n.end = func(_ context.Context, which func(flow) bool) error {
 		flows = slices.DeleteFunc(flows, which)
 		return nil
 	}
-	if err := n.SetOfficeAccess(context.Background(), []backend.AccessRule{{Address: "192.168.7.5", Protocol: "tcp", Port: 80}}); err != nil {
+	if err := n.SetOfficeAccess(context.Background(), list); err != nil { // the list is right, its work is not done
 		t.Fatal(err)
 	}
 	if want := "flush set inet oc_office office\nadd element inet oc_office office { 192.168.7.5 . tcp . 80 }\n"; len(ran) != 1 || ran[0] != want {
@@ -448,6 +457,21 @@ func TestOfficeAccess(t *testing.T) {
 	}
 	if !reflect.DeepEqual(flows, []flow{stays, core}) {
 		t.Errorf("connections left: %v", flows)
+	}
+	flows = append(flows, quic)
+	if err := n.SetOfficeAccess(context.Background(), list); err != nil || len(flows) != 3 {
+		t.Errorf("UDP of the core was ended: %v, %v", flows, err)
+	}
+	// a UDP service that goes is known by the list it was on
+	now = strings.Replace(now, `"192.168.7.5","tcp",80`, `"192.0.2.9","udp",443`, 1)
+	n.run = func(_ context.Context, stdin, _ string, _ ...string) ([]byte, error) {
+		if stdin != "" {
+			now = strings.Replace(now, `"192.0.2.9","udp",443`, `"192.168.7.5","tcp",80`, 1)
+		}
+		return []byte(`{"nftables":[` + now + `]}`), nil
+	}
+	if err := n.SetOfficeAccess(context.Background(), list); err != nil || !reflect.DeepEqual(flows, []flow{stays, core}) {
+		t.Errorf("connections left: %v, %v", flows, err)
 	}
 	for _, r := range []backend.AccessRule{{Address: "fd00::1", Protocol: "tcp", Port: 80}, {Address: "192.168.7.5", Protocol: "icmp", Port: 1}, {Address: "192.168.7.5 }", Protocol: "tcp", Port: 1}, {Address: "192.168.7.5", Protocol: "tcp"}} {
 		if err := n.SetOfficeAccess(context.Background(), []backend.AccessRule{r}); err == nil {

@@ -5,9 +5,9 @@ their own OpenClash instance, subscription and exit address; a page in LuCI to a
 people; and a portal where they edit their personal rules.
 
 This document is the agreed design. The source is in [`office/`](../office/README.md). Built so
-far: the daemon, its state and journal, the numbering checks, both sockets and the command line.
-The parts that change a router (instances, networks, Wi-Fi passwords, profile import, rules,
-selection follow), the LuCI pages and the portal come later. Until they are there the daemon
+far: the daemon, its state and journal, the numbering checks, both sockets, the command line and the
+engineers' networks. The other parts that change a router (instances, Wi-Fi passwords, profile import,
+rules, selection follow), the LuCI pages and the portal come later. Until they are there the daemon
 refuses to set anyone up.
 
 ## Hard rules
@@ -66,7 +66,7 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 | `vlan_base` | 400 | slot s has VLAN `vlan_base` + s |
 | `cidr_base` | 10.40.0.0/16 | slot s has the s-th /24 |
 | `port_base` | 20000 | ten ports for each instance from 10 up |
-| `mark_base` | 0x4000 | one mark and route table for each instance from 10 up |
+| `mark_base` | 0x4000 | one mark and route table for each instance from 10 up; the same numbers + 0x10000 and `mark_base` + 0x20000 are marks too |
 | `fakeip_pool` (list) | 198.19.0.0/16 | |
 | `fakeip_prefix` | 21 | the size of one instance's pool |
 | `issuer`, `client_id` | empty | the OpenID Connect sign-in of the portal |
@@ -97,6 +97,53 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   The portal's name resolves there to the router, outside fake-IP.
 - Wi-Fi: one network name with a private password for each person, which leads to their VLAN. The
   router asks the Wi-Fi controller for it; a guided manual step is the fallback.
+
+### How a packet goes
+
+All rules for engineer interfaces (`oceng1` and so on) are in `inet oc_office`, and who may pass is an
+element in its sets. OpenClash instances from 10 up make no firewall rules of their own
+(`external_firewall`, [multi-instance.md](multi-instance.md)).
+
+- The table marks a packet that may go to the core with the engineer's mark, and one that may go to an
+  office service, the portal or DHCP with one mark for all, `mark_base` + 0x20000. TCP and DNS are
+  redirected to the core on the gateway address, other UDP goes to it by TPROXY.
+- Each interface has three policy rules: the engineer's mark leads to the core, the other mark to the
+  router's own routes, and everything else is `prohibit`. So without the table there is no route either.
+  A network that is not there yet, as after a boot, forwards nothing: its VLAN has no interface. The
+  daemon makes the table first, then the policy rules, then the address.
+- A drop in one table is final and an accept is not, so firewall4 has to agree as well. Three rules in its
+  `input` and `forward` chains accept packets of an engineer interface with that second mark. They
+  are files in `/usr/share/nftables.d/chain-pre/`, so each reload makes them again, and are put into the
+  running firewall one by one: nothing is reloaded. They come when the first network is made and go
+  with the last one, when the feature is turned off and when the package is removed. With
+  `auto_includes` 0 in `/etc/config/firewall` they cannot work, and every network is refused.
+- Only this table gives the second mark. It clears it on packets that come in from anywhere else, and
+  the three rules also ask for an engineer interface. If something else on the router sets the same
+  mark on an engineer's packet later, firewall4 accepts it and this table, which looks by itself
+  again, still drops it. The preflight refuses a mark that is already used.
+- The engineer's gateway address answers that engineer only. From the LAN, WAN, a VPN, containers and other
+  engineers, packets to it are dropped.
+- A core marks what it sends itself with the engineer's mark + 0x10000. With that mark it
+  cannot reach private ranges or the router. Loopback packets carry no mark, so the core's own rules have to
+  refuse 127.0.0.0/8 too.
+- DHCP is one small dnsmasq for each network, run by procd, next to the router's own. Both hold port 67;
+  each answers on its own interfaces only. While an engineer has no instance to ask, it also answers the
+  portal's name, for 5 seconds at a time, and refuses every other name.
+- Closing ends the engineer's open connections: their entries in the kernel's connection table are
+  deleted, offloaded ones too. They do not come back when the network is opened again.
+
+Good to know:
+
+- A reload of firewall4 or of the network leaves connections through the proxy open. When the WAN
+  goes down and comes up, open TCP connections freeze, as they do for every other client of the router:
+  OpenWrt deletes their entries. New ones work at once.
+- While the firewall is stopped, an engineer has no internet and no office, but can reach LuCI and ssh on
+  their gateway address.
+- `/etc/init.d/network restart` takes the LAN bridge down and the engineers' interfaces with it. The daemon
+  makes them again; until then those networks do not exist.
+- A wired device on the LAN can tag its frames with an engineer's VLAN and is then in that network. A
+  switch port that should not must not carry those VLANs.
+- The LAN bridge must not filter VLANs (`vlan_filtering`); the networks are refused if it does.
 
 ## Profiles, rules, follow
 

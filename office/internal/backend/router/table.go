@@ -15,8 +15,8 @@ const (
 	// has no element in a set yet is refused, not let through.
 	ifacePrefix = "oceng"
 	// passBit and coreBit are added to the mark base. numbering checks both for clashes.
-	passBit = 0x20000 // traffic this table has passed: what the rules in fw4 accept
-	coreBit = 0x10000 // what a core sends itself; package instances sets it as routing-mark
+	passBit = numbering.PassBit // traffic this table has passed: what the rules in fw4 accept
+	coreBit = numbering.CoreBit // what a core sends itself; package instances sets it as routing-mark
 	maxSlot = 254
 )
 

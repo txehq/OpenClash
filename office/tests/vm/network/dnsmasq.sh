@@ -1,10 +1,10 @@
 #!/bin/bash
 # dnsmasq: whatever an office instance does, the router's own dnsmasq keeps its process and its
-# configuration, also when it resolves nothing and the WAN is down. Instance 2, where OpenClash
+# configuration, also when it resolves nothing and the WAN is down. Instance 3, where OpenClash
 # repairs dnsmasq by a restart, shows that the check can fail.
 . /lab/lib.sh
 cores_up 60
-r 'sh /usr/share/openclash/openclash_instance.sh add 2 >/dev/null 2>&1
+r 'sh /usr/share/openclash/openclash_instance.sh add 3 >/dev/null 2>&1
    uci -q delete dhcp.@dnsmasq[0].server; uci add_list dhcp.@dnsmasq[0].server=192.0.2.1; uci set dhcp.@dnsmasq[0].noresolv=1; uci commit dhcp
    /etc/init.d/openclash stop >/dev/null 2>&1; uci set openclash.config.enable=0; uci commit openclash
    uci -q delete dhcp.@dnsmasq[0].server; uci add_list dhcp.@dnsmasq[0].server=192.0.2.1; uci set dhcp.@dnsmasq[0].noresolv=1; uci commit dhcp
@@ -26,6 +26,6 @@ step "core killed" 'for p in $(pidof clash); do tr "\0" " " < /proc/$p/cmdline |
 step "removal" 'sh /usr/share/openclash/openclash_instance.sh remove 12'
 want "and it is gone" gone "$(r '[ -e /etc/openclash_12 ] || echo gone')"
 step "add" 'sh /usr/share/openclash/openclash_instance.sh add 12'
-r '/etc/init.d/openclash_2 stop >/dev/null 2>&1'
-[ "$(masq)" != "$B" ] && ok "control: a stop of instance 2 restarts dnsmasq here" || bad "control: nothing seen for instance 2"
+r '/etc/init.d/openclash_3 stop >/dev/null 2>&1'
+[ "$(masq)" != "$B" ] && ok "control: a stop of instance 3 restarts dnsmasq here" || bad "control: nothing seen for instance 3"
 echo "DONE fails=$FAILS"

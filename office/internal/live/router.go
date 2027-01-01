@@ -171,7 +171,7 @@ func readPolicyRules(snap *Snapshot) error {
 	if err != nil {
 		return err
 	}
-	const tableAttr, markAttr, maskAttr = 15, 10, 16 // FRA_TABLE, FRA_FWMARK, FRA_FWMASK
+	const iifAttr, tableAttr, markAttr, maskAttr = 3, 15, 10, 16 // FRA_IIFNAME, FRA_TABLE, FRA_FWMARK, FRA_FWMASK
 	for _, m := range msgs {
 		if m.Header.Type != syscall.RTM_NEWRULE || len(m.Data) < syscall.SizeofRtMsg {
 			continue
@@ -183,6 +183,10 @@ func readPolicyRules(snap *Snapshot) error {
 		}
 		if table != 0 && (table < syscall.RT_TABLE_DEFAULT || table > syscall.RT_TABLE_LOCAL) {
 			snap.Tables = append(snap.Tables, Table{table, fmt.Sprintf("a policy rule for route table %d", table)})
+		}
+		// rules for an engineer's interface are the office network's own
+		if strings.HasPrefix(string(attrs[iifAttr]), "oceng") {
+			continue
 		}
 		if v := attrs[markAttr]; len(v) == 4 {
 			mark, mask := binary.NativeEndian.Uint32(v), uint32(0xffffffff)
@@ -362,9 +366,16 @@ func allMarks(elements string) bool {
 	return true
 }
 
+var (
+	officeTable = regexp.MustCompile(`(?ms)^table inet oc_office \{$.*?^\}$`)
+	officeRule  = regexp.MustCompile(`(?m)^.* comment "oc-office: [^"]*".*$`)
+)
+
 // parseMarks adds every mark that a firewall rule or set names. It is an error when one
 // cannot be told: a mark in use must not be given to an engineer.
 func parseMarks(snap *Snapshot, ruleset string) error {
+	// The office network's own table and its rules in fw4 name the marks of every slot.
+	ruleset = officeRule.ReplaceAllString(officeTable.ReplaceAllString(ruleset, ""), "")
 	ruleset = nftWrapped.ReplaceAllString(nftQuoted.ReplaceAllString(ruleset, `""`), ", ")
 	lines := strings.Split(ruleset, "\n")
 	sets, err := readSets(lines)

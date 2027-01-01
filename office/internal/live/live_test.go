@@ -142,6 +142,36 @@ func TestParseMarks(t *testing.T) {
 	}
 }
 
+// The office network's own table and its rules in fw4 are not someone else's use of the marks.
+func TestOwnMarksAreNotAClash(t *testing.T) {
+	var s Snapshot
+	err := parseMarks(&s, `table inet fw4 {
+	chain input {
+		iifname "oceng*" meta mark 0x00024000 accept comment "oc-office: passed by table inet oc_office"
+		meta mark 0x00000162 accept comment "OpenClash"
+	}
+}
+table inet oc_office {
+	map to_mark {
+		type ifname : mark
+		elements = { "oceng1" : 0x00004001 }
+	}
+
+	chain output {
+		meta mark 0x00014000-0x000140fe ct direction original goto core
+	}
+}
+table inet other {
+	chain c {
+		meta mark 0x00000200 accept
+	}
+}
+`)
+	if err != nil || len(s.Marks) != 2 || s.Marks[0].Value != 0x162 || s.Marks[1].Value != 0x200 {
+		t.Errorf("%+v, %v", s.Marks, err)
+	}
+}
+
 func TestParseMarkSets(t *testing.T) {
 	var s Snapshot
 	err := parseMarks(&s, `
