@@ -67,6 +67,14 @@ func TestThePagesUseKnownCallsOnly(t *testing.T) {
 	}
 }
 
+// The pages tell this one problem, which stops nobody from being added, from the others.
+func TestTheMissingSignInIsKnownByItsText(t *testing.T) {
+	const text = "issuer and client_id are not set"
+	if !strings.Contains(read(t, "common.js"), "'"+text+"'") || !strings.Contains(read(t, "../internal/engine/engine.go"), `Field: "issuer", Message: "`+text) {
+		t.Errorf("common.js and the daemon do not agree on %q", text)
+	}
+}
+
 // LuCI's own helpers and innerHTML take text from people and profiles as HTML. The pages have h().
 func TestNoTextBecomesHTML(t *testing.T) {
 	bad := regexp.MustCompile(`innerHTML|outerHTML|insertAdjacentHTML|document\.write|\bE\(|dom\.(content|append|create|parse)|showModal|addNotification|localStorage|sessionStorage|\beval\(`)

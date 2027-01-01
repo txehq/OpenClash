@@ -112,7 +112,7 @@ async function list(root) {
 			out.push(alertBox('error', h('strong', {}, _('Nobody can reach the office’s own servers now.')), ' ',
 				_('The office allow-list could not be set. The router tries again every minute.')));
 		if (check.value && !check.value.ok)
-			out.push(alertBox('warning', h('strong', {}, _('The check of this router found:')), office.problems(check.value.problems)));
+			out.push(...office.problems(check.value.problems));
 		for (const r of [check, access])
 			if (r.reason)
 				out.push(alertBox('warning', r.reason.message));

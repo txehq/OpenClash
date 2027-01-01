@@ -261,7 +261,21 @@ const people = (op, engineers) => op.steps.filter(s => s.name.includes(':')).map
 		state: s.state, skipped: skipped != null, message: skipped ? skipped[1] : message(s.message) };
 });
 
-const problems = list => h('ul', {}, list.map(p => h('li', { class: 'office-break' }, p.message)));
+/*
+ * What the check found, by what it means. The daemon gives out the lowest free slot. It refuses while
+ * there is a problem without a slot, or one with that slot. Only a missing sign-in stops nobody.
+ */
+const noSignIn = p => p.field == 'issuer' && p.message.startsWith('issuer and client_id are not set');
+
+function problems(list) {
+	const box = (kind, title, found) => found.length ? alertBox(kind, h('strong', {}, title), h('ul', {}, found.map(p =>
+		h('li', { class: 'office-break' }, p.slot ? _('Slot %d').format(p.slot) + ': ' : null, p.message)))) : null;
+	return [
+		box('error', _('No engineer can be added until this is solved:'), list.filter(p => !p.slot && !noSignIn(p))),
+		box('warning', _('Each of these concerns one engineer slot. While the next free slot has one, no engineer can be added:'), list.filter(p => p.slot)),
+		box('warning', _('This does not stop adding engineers:'), list.filter(noSignIn))
+	];
+}
 
 /* The page while the office network is off. Only the button turns it on. */
 async function offPage(root, again) {
@@ -269,7 +283,7 @@ async function offPage(root, again) {
 	fill(root, h('h2', {}, _('Office Network')),
 		h('div', { class: 'cbi-section' },
 			h('p', {}, _('The office network gives each engineer their own network, OpenClash instance, exit IP and Wi-Fi password.')),
-			h('p', {}, _('Turning it on starts its service. Networks and OpenClash stay as they are until you add an engineer.')),
+			h('p', {}, _('Turning it on starts its service. Firewall rules and a network are added with the first engineer. Existing networks do not change.')),
 			h('h3', {}, _('Check of this router')), check, errors,
 			button(_('Turn on'), 'apply important', errors, async () => {
 				await call('turn_on');
@@ -288,8 +302,7 @@ async function offPage(root, again) {
 			})));
 	try {
 		const found = await call('preflight');
-		fill(check, found.ok ? alertBox('success', _('No problems found.')) :
-			alertBox('warning', _('Found:'), problems(found.problems)));
+		fill(check, found.ok ? alertBox('success', _('No problems found.')) : problems(found.problems));
 	}
 	catch (e) {
 		fill(check, alertBox('warning', e.code == 'off' ? _('The check could not run. It runs again once the office network is on.') : e.message));
