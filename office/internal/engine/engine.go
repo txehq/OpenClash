@@ -52,6 +52,8 @@ const (
 	atOnce       = 2                // instances started or reloaded at the same time
 	atOnceFor    = 15 * time.Second // after which a start that hangs does not count any more
 	readLimit    = 20 * time.Second // for a look at the router
+	startLimit   = 10 * time.Second // for that at the start, before the gate closes
+	sureAfter    = 5 * time.Second  // a core that does not answer is asked once more
 	keepOps      = 24 * time.Hour   // how long a finished operation can be asked for
 	keepVersions = 20               // rule versions kept for undo
 )
@@ -86,6 +88,8 @@ type Engine struct {
 
 	// RetryEvery is the pause before something that failed by itself is tried again.
 	RetryEvery time.Duration
+	// CheckEvery is the pause between two looks at the core of an engineer who is online.
+	CheckEvery time.Duration
 	// StepTimeout bounds each call that changes something.
 	StepTimeout time.Duration
 
@@ -97,7 +101,7 @@ func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
 		places: make(chan struct{}, atOnce), access: access{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, taken: map[string]bool{},
-		RetryEvery: time.Minute, StepTimeout: 2 * time.Minute, Hook: func(string) {}}
+		RetryEvery: time.Minute, CheckEvery: time.Minute, StepTimeout: 2 * time.Minute, Hook: func(string) {}}
 }
 
 // again marks the steps of a retry or a recovery as not done. An operation that ends with an

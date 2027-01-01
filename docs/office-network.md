@@ -103,9 +103,11 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
   scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
 - The real exit address is checked before a network is opened, after a reboot too.
+- The core of everyone who is online is looked at every minute. One that has died, was started
+  again by something else, or twice in a row does not answer is blocked and brought back.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
   to bring them back every minute until it works. That includes a failed reload.
-- No network is opened before the stored office allow-list is known to be in force.
+- No network is opened while it is not known that the stored office allow-list is in force.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.
 - Rule types are `domain`, `domain_suffix` (the name and everything below it) and `ip_cidr`

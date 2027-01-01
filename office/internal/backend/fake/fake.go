@@ -323,7 +323,9 @@ func (f network) Ensure(ctx context.Context, a numbering.Alloc) error {
 				return bad("VLAN %d already belongs to %s", a.VLAN, c)
 			}
 		}
-		if _, ok := w.Nets[a.CIDR.String()]; !ok {
+		if n, ok := w.Nets[a.CIDR.String()]; ok {
+			n.VLAN = a.VLAN
+		} else {
 			w.Nets[a.CIDR.String()] = &Net{VLAN: a.VLAN}
 		}
 		return nil

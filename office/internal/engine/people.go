@@ -214,7 +214,7 @@ func (e *Engine) forbidden(personal bool) ([]rules.Network, error) {
 			out = append(out, rules.Network{Prefix: a.CIDR, What: "an engineer network"})
 		}
 	}
-	addrs, err := e.Live.RouterAddrs()
+	addrs, err := look(e.ctx, readLimit, func(context.Context, struct{}) ([]netip.Addr, error) { return e.Live.RouterAddrs() }, struct{}{})
 	if err != nil {
 		e.Logger.Error("the router's addresses cannot be read", "error", e.scrub(err.Error()))
 		return nil, refuse(http.StatusServiceUnavailable, "live_read_failed", "the router's addresses cannot be read")

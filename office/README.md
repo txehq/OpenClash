@@ -68,7 +68,7 @@ bash tests/vm/run.sh out/openclash-office_*.ipk bin/oc-officed-fake
 ```
 
 `TestStorm` runs random requests for several engineers on a fake clock, while calls fail, hang,
-ignore their cancellation or finish late, the disk fills up, and the daemon is killed and started
+ignore their cancellation or finish late, cores die, the disk fills up, and the daemon is killed and started
 again. It checks all the time that nobody passes who must not, and at the end that everyone is as
 wanted. Run it with many seeds after every change of the engine. A failure prints its seed:
 `OC_STORM_SEEDS=7-7` runs only that one, `OC_STORM_TRACE=1` shows every event, and `-count=20`

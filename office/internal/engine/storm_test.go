@@ -78,6 +78,7 @@ func TestStorm(t *testing.T) {
 const (
 	closeCall, openCall = "Gate.Close", "Gate.Open"
 
+	crashBound = 3 * time.Minute  // until a core that broke by itself is noticed and the network closed
 	gateBound  = 15 * time.Second // from an accepted stop, or the last trouble with the gate, until it is closed
 	startBound = time.Minute      // for a daemon that starts
 	cleanBound = 90 * time.Second // for one operation on an engineer without faults
@@ -120,6 +121,8 @@ type person struct {
 	trouble  time.Time // the last fault of a call that closes the network
 	opened   int       // event at which the network was last opened
 	reason   int       // event that last gave a reason to close it
+	crashed  time.Time // when the core last broke by itself
+	openAt   time.Time // when the network was last opened
 }
 
 type watched struct {
@@ -327,9 +330,20 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 	s.say("  %s %d landed", call, instance)
 	s.mu.Lock()
 	s.now++
-	reason, opened := p.reason, p.opened
+	reason, opened, crashed := p.reason, p.opened, p.crashed
+	if p.openAt.After(crashed) && p.openAt.Sub(crashed) < 2*crashBound {
+		crashed = p.openAt // the core broke before the call took effect
+	}
 	if call == openCall {
-		p.opened = s.now
+		p.opened, p.openAt = s.now, time.Now()
+		s.router.Edit(func(w *fake.World) {
+			if i := w.Instances[instance]; i != nil && i.Checked != i.Starts { // it broke on the way
+				p.reason = s.now + 1
+			}
+		})
+		if p.openAt.Sub(crashed) < 2*crashBound {
+			crashed = p.openAt
+		}
 	}
 	s.mu.Unlock()
 	if call == openCall && wasCut {
@@ -342,7 +356,8 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 	s.router.Edit(func(w *fake.World) {
 		i := w.Instances[instance]
 		for _, n := range w.Nets {
-			if eng := d.st.Get().Engineers[p.id]; eng != nil && i != nil && n.VLAN == eng.Alloc.VLAN && n.Open && i.Running && i.Checked != i.Starts {
+			if eng := d.st.Get().Engineers[p.id]; eng != nil && i != nil && n.VLAN == eng.Alloc.VLAN && n.Open && i.Running && i.Checked != i.Starts &&
+				time.Since(crashed) > crashBound {
 				s.wrong("open without a check", "after %s the network of %s is open on a core whose exit was not checked", call, p.name)
 			}
 		}
@@ -587,8 +602,46 @@ func (s *storm) watch(op, id string, err error) {
 	if err == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.ops = append(s.ops, &watched{op: op, id: id, at: time.Now()})
+		p := s.people[id]
+		s.ops = append(s.ops, &watched{op: op, id: id, at: time.Now(),
+			over: p != nil && time.Since(p.crashed) < crashBound}) // it may fail for this
 	}
+}
+
+// crash breaks the core of someone: it dies, or procd or a person starts it again.
+func (s *storm) crash() {
+	state := s.life().st.Get()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var who []*person
+	for id, p := range s.people {
+		if state.Engineers[id] != nil {
+			who = append(who, p)
+		}
+	}
+	if len(who) == 0 {
+		return
+	}
+	slices.SortFunc(who, func(a, b *person) int { return a.instance - b.instance })
+	p, dies := who[s.rng.IntN(len(who))], s.rng.IntN(2) == 0
+	hurt := false
+	s.router.Edit(func(w *fake.World) {
+		if i := w.Instances[p.instance]; i != nil && i.Running {
+			hurt = true
+			if i.Starts++; dies {
+				i.Running = false
+			}
+		}
+	})
+	if !hurt {
+		return
+	}
+	s.now++
+	p.reason, p.crashed = s.now, time.Now()
+	for _, w := range s.ops {
+		w.over = w.over || w.id == p.id // it may fail for this
+	}
+	s.trace = append(s.trace, fmt.Sprintf("%9.3f CRASH of %s, %d, stays down: %v", time.Since(s.begun).Seconds(), p.name, p.instance, dies))
 }
 
 // everyone is a request that concerns all engineers.
@@ -658,6 +711,24 @@ func (s *storm) check() {
 				p.name, time.Since(p.cutAt), time.Since(since))
 		}
 	}
+	s.router.Edit(func(w *fake.World) {
+		for _, p := range people {
+			eng := state.Engineers[p.id]
+			since := p.crashed
+			for _, t := range []time.Time{p.trouble, d.at} {
+				if t.After(since) {
+					since = t
+				}
+			}
+			if eng == nil || p.faulty || s.shared || troubled[p.instance] || time.Since(since) < crashBound {
+				continue
+			}
+			n, i := w.Nets[eng.Alloc.CIDR.String()], w.Instances[p.instance]
+			if n != nil && i != nil && n.Open && (!i.Running || i.Checked != i.Starts) {
+				s.wrong("open on a broken core", "%s is open since the core broke %v ago", p.name, time.Since(p.crashed))
+			}
+		}
+	})
 	for _, w := range ops {
 		o := state.Ops[w.op]
 		if w.over || o == nil || s.shared {
@@ -709,6 +780,9 @@ func (s *storm) settled() (left []string) {
 				continue
 			}
 			up := eng.State == store.Online
+			if net.VLAN != eng.Alloc.VLAN {
+				no("%s has VLAN %d, not %d", eng.Name, net.VLAN, eng.Alloc.VLAN)
+			}
 			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) || eng.Fault != "" && up {
 				no("%s is %s, fault %q, but open=%v running=%v wifi=%v", eng.Name, eng.State, eng.Fault, net.Open, inst.Running, wifi.Enabled)
 			}
@@ -809,6 +883,9 @@ func (s *storm) run() {
 			}
 			s.mu.Unlock()
 		}
+		if s.rng.IntN(10) == 0 {
+			s.crash()
+		}
 		s.request()
 		switch {
 		case !s.disk:
@@ -863,7 +940,13 @@ func (s *storm) run() {
 // bubble is the stack of every goroutine of this storm, this one first.
 func bubble() (out []string) {
 	buf := make([]byte, 1<<22)
-	all := strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n")
+	n := runtime.Stack(buf, true)
+	for n == len(buf) { // it was cut; each seed that waits its turn is in it too
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+	os.Stderr.WriteString(fmt.Sprintf("DUMP %d\n", n))
+	all := strings.Split(string(buf[:n]), "\n\n")
 	_, mine, _ := strings.Cut(strings.SplitN(all[0], "\n", 2)[0], "synctest bubble ")
 	mine, _, _ = strings.Cut(mine, "]")
 	for _, g := range all {

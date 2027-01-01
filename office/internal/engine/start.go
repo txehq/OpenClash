@@ -12,7 +12,7 @@ import (
 
 // Start takes over what the last process left. Whoever is online exactly as recorded stays
 // online and is not touched; only their exit is checked again in the background. For everybody
-// else the gate is closed before this returns, or the failure to close it is known. Nothing is
+// else the gate is closed before this returns, or that failed or took too long. Nothing is
 // written before: the disk may be full. From then on every worker does what it always does.
 func (e *Engine) Start() error {
 	if len(e.Backends.Missing()) > 0 {
@@ -47,7 +47,7 @@ func (e *Engine) Start() error {
 		}
 		w.start()
 		ready.Go(func() {
-			ctx, cancel := context.WithTimeout(e.ctx, readLimit)
+			ctx, cancel := context.WithTimeout(e.ctx, startLimit)
 			defer cancel()
 			select {
 			case <-looked:

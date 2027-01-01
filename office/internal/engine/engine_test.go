@@ -393,16 +393,16 @@ func TestStepOrder(t *testing.T) {
 		}
 	}
 	record("stop", "Gate.Close", "Instances.Stop")
-	record("start", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Ensure", "Gate.Open")
-	record("reload", "Profiles.Import", "Instances.Reload", "Rules.Apply", "Profiles.ExitIP", "Instances.Inspect", "Network.Ensure", "Gate.Open")
+	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+	record("reload", "Profiles.Import", "Instances.Reload", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("suspend", "Gate.Close", "WiFi.Disable", "Instances.Stop")
-	record("resume", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Instances.Inspect", "Network.Ensure", "Gate.Open")
+	record("resume", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Ensure", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("delete", "Gate.Close", "WiFi.Delete", "Instances.Remove", "Network.Remove")
 }
 
 // The exit is checked before the network is opened, and a failure leaves it closed.
 func TestFailedOnboardingStaysClosedAndCanBeRetried(t *testing.T) {
-	for _, call := range []string{"Instances.Ensure", "Profiles.Import", "Network.Ensure", "WiFi.Ensure", "Instances.Start", "Rules.Apply", "Profiles.ExitIP", "Gate.Open"} {
+	for _, call := range []string{"Instances.Ensure", "Profiles.Import", "Network.Ensure", "WiFi.Ensure", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Gate.Open"} {
 		r := open(t, t.TempDir(), true)
 		r.fail(call, "broken on purpose")
 		id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
@@ -1429,16 +1429,16 @@ func TestRestartBlocksOnlyWhoDoesNotMatch(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(r *rig, dir, id string){
-		"another process":      world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Starts++ }),
-		"no process":           world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Running = false }),
-		"other configuration":  world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Loaded++ }),
-		"other rules":          world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Rules.Personal = rule("odd.example.com") }),
-		"network gone":         world(func(w *fake.World, _ *fake.Instance, n *fake.Net) { n.VLAN = 999 }),
-		"network unreadable":   unreadable("Network.Inspect"),
-		"instance unreadable":  unreadable("Instances.Inspect"),
-		"core does not answer": unreadable("Instances.Healthy"),
-		"rules unreadable":     unreadable("Rules.InForce"),
-		"exit check fails":     unreadable("Profiles.ExitIP"),
+		"another process":         world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Starts++ }),
+		"no process":              world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Running = false }),
+		"other configuration":     world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Loaded++ }),
+		"other rules":             world(func(_ *fake.World, i *fake.Instance, _ *fake.Net) { i.Rules.Personal = rule("odd.example.com") }),
+		"network on another VLAN": world(func(w *fake.World, _ *fake.Instance, n *fake.Net) { n.VLAN = 999 }),
+		"network unreadable":      unreadable("Network.Inspect"),
+		"instance unreadable":     unreadable("Instances.Inspect"),
+		"core does not answer":    unreadable("Instances.Healthy"),
+		"rules unreadable":        unreadable("Rules.InForce"),
+		"exit check fails":        unreadable("Profiles.ExitIP"),
 		"a fault before": func(r *rig, _, id string) {
 			_ = r.st.Update(func(s *store.State) error { s.Engineers[id].Fault = "reload failed"; return nil })
 		},
@@ -1469,7 +1469,7 @@ func TestRestartBlocksOnlyWhoDoesNotMatch(t *testing.T) {
 				if r.openNet(ids[1]) {
 					t.Error("open with rules nobody can read")
 				}
-			} else if name != "network gone" {
+			} else {
 				eventually(t, "open again after the check", func() bool {
 					return r.openNet(ids[1]) && r.st.Get().Engineers[ids[1]].Fault == ""
 				})
@@ -2173,4 +2173,116 @@ func TestContinuedReloadThatCannotOpenIsReconciled(t *testing.T) {
 	}
 	r.want("op_x", store.Failed)
 	eventually(t, "open again", func() bool { return r.openNet(id) && r.st.Get().Engineers[id].Fault == "" })
+}
+
+// A core that dies or is replaced by itself after everything was in order: nobody asked for
+// anything, and still the network closes, the page says so, and the worker brings it back.
+func TestBrokenCoreIsNoticed(t *testing.T) {
+	for what, harm := range map[string]func(*fake.Instance){
+		"died":      func(i *fake.Instance) { i.Running = false },
+		"restarted": func(i *fake.Instance) { i.Starts++ },
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := open(t, t.TempDir(), false)
+			r.e.CheckEvery = 20 * time.Millisecond
+			if err := r.e.Start(); err != nil {
+				t.Fatal(err)
+			}
+			id := r.create("Alex", false)
+			n := r.st.Get().Engineers[id].Alloc.Instance
+			r.router.Edit(func(w *fake.World) { w.Calls = nil; harm(w.Instances[n]) })
+			eventually(t, "closed and opened again", func() bool {
+				ok := false
+				r.router.Edit(func(w *fake.World) {
+					i := w.Instances[n]
+					ok = slices.Contains(w.Calls, fmt.Sprintf("Gate.Close %d", n)) && i.Running && i.Checked == i.Starts
+				})
+				return ok && r.openNet(id)
+			})
+			eventually(t, "no fault", func() bool { return r.st.Get().Engineers[id].Fault == "" })
+		})
+	}
+}
+
+// The core is replaced between the check of the exit and the opening: what was checked is not
+// what would be opened.
+func TestOpensOnlyTheCheckedCore(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.want(r.do(id, "stop"), store.Done)
+	r.close()
+	r = open(t, dir, false)
+	var once sync.Once
+	var bad atomic.Bool
+	r.router.Around = func(ctx context.Context, call string, n int, land func(context.Context) error) error {
+		if call == "Gate.Open" {
+			r.router.Edit(func(w *fake.World) { i := w.Instances[n]; bad.Store(bad.Load() || i.Checked != i.Starts) })
+		}
+		err := land(ctx)
+		if call == "Profiles.ExitIP" {
+			once.Do(func() { r.router.Edit(func(w *fake.World) { w.Instances[n].Starts++ }) })
+		}
+		return err
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	op := r.do(id, "start")
+	eventually(t, "the end of the start", func() bool { return r.st.Get().Ops[op].State != store.Running })
+	if bad.Load() {
+		t.Error("the network was opened on a core that nobody has checked")
+	}
+}
+
+// An opening is on its way when the allow-list in force becomes unknown. It must not take effect
+// before the stored list is back.
+func TestUnknownAllowListHoldsAnOpening(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	var armed atomic.Bool
+	arrived, land1, hang := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var sets, opens atomic.Int32
+	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+		if !armed.Load() {
+			return land(ctx)
+		}
+		switch call {
+		case "Gate.Open":
+			if opens.Add(1) == 1 {
+				close(arrived)
+				<-land1
+			}
+		case "Network.SetOfficeAccess":
+			if sets.Add(1) == 1 {
+				_ = land(ctx)
+				return errors.New("no")
+			}
+			<-hang
+		}
+		return land(ctx)
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	r.want(r.do(id, "stop"), store.Done)
+	armed.Store(true)
+	start := r.do(id, "start")
+	<-arrived
+	_, err := r.e.SetOfficeAccess("admin", store.OfficeAccess{Rev: r.st.Get().Access.Rev,
+		Rules: []backend.AccessRule{{Address: "192.0.2.9", Protocol: "tcp", Port: 443}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the restoration hangs", func() bool { return sets.Load() == 2 })
+	close(land1)
+	time.Sleep(50 * time.Millisecond)
+	if r.openNet(id) {
+		t.Error("open while nobody knows which allow-list is in force")
+	}
+	close(hang)
+	r.want(start, store.Done)
+	if !r.openNet(id) {
+		t.Error("not open although the stored list is back")
+	}
 }

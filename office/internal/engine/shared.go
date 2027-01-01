@@ -277,9 +277,9 @@ func (e *Engine) applyRules(ctx context.Context, p *store.Engineer, company, per
 
 // companyFor is the company rules an engineer should run: new ones from their step on.
 func (e *Engine) companyFor(engineer string) []rules.Rule {
-	s := e.Store.Get()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	s := e.Store.Get() // inside the lock: taken is forgotten only once the end is stored
 	for _, op := range running(s, "") {
 		if op.Kind == companyRules && !e.taken[op.ID] &&
 			slices.ContainsFunc(op.Steps, func(st store.Step) bool { return st.Name == "apply:"+engineer && st.State != store.Pending }) {
@@ -358,6 +358,12 @@ func (a *access) set(known bool, err error) {
 	}
 }
 
+func (a *access) inForce() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.known
+}
+
 // waitFor returns nil once the stored list is in force, and an error when the last try has failed.
 func waitFor(ctx context.Context, a *access) error {
 	for {
@@ -404,9 +410,7 @@ func (e *Engine) keepAccess() time.Duration {
 		e.access.set(err == nil, err)
 		return err
 	}
-	e.access.mu.Lock()
-	known := e.access.known
-	e.access.mu.Unlock()
+	known := e.access.inForce()
 	if !known {
 		known = stored() == nil
 	}

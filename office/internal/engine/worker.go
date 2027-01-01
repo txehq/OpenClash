@@ -41,6 +41,9 @@ type worker struct {
 	tried int          // the epoch in which that failed
 	due   time.Time    // when to try again, if nothing newer comes
 	made  bool         // the network is known to exist
+	core  string       // the process that was started, and then checked
+	next  time.Time    // when to look at the core again
+	doubt bool         // it did not answer the last time
 	found string       // the operation the last process left running
 	mine  string       // the operation and attempt this process has begun
 	owed  func() error // a write that the disk did not take
@@ -152,7 +155,7 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	_, shut := w.gate.now()
 	if w.calm != w.at && late <= 0 && (op == nil || kinds[op.Kind].light) && (j == nil || !j.whole || !shut) {
 		if err := w.upkeep(ctx, p); err == nil {
-			w.calm = w.at
+			w.rested()
 		} else if context.Cause(ctx) == nil && !errors.Is(err, errNewer) {
 			w.later()
 		}
@@ -170,6 +173,12 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	case j != nil:
 		w.runJob(ctx, j, p)
 		return 0, false
+	case w.calm == w.at && p.State == store.Online:
+		if left := time.Until(w.next); left > 0 {
+			return left, false
+		}
+		w.watch(ctx, p)
+		return 0, false
 	case w.calm == w.at:
 		return -1, false
 	}
@@ -181,7 +190,31 @@ func (w *worker) later() { w.tried, w.due = w.at, time.Now().Add(w.e.RetryEvery)
 // settle remembers that everything is as wanted.
 func (w *worker) settle() {
 	if w.made {
-		w.calm = w.at
+		w.rested()
+	}
+}
+
+func (w *worker) rested() { w.calm, w.next, w.doubt = w.at, time.Now().Add(w.e.CheckEvery), false }
+
+// watch looks at the core of someone who is online and for whom all was well. One that has died,
+// was replaced or twice does not answer closes the gate, and the worker begins anew.
+func (w *worker) watch(ctx context.Context, p *store.Engineer) {
+	run, err := look(ctx, readLimit, w.e.Backends.Instances.Inspect, p.Alloc)
+	sure := err == nil && (p.Opened == nil || run.Process != p.Opened.Process)
+	if sure {
+		err = refuse(http.StatusConflict, "instance_down", "the instance has stopped or was started again")
+	} else if err == nil {
+		err = w.e.healthy(ctx, readLimit, p)
+	}
+	switch {
+	case context.Cause(ctx) != nil:
+	case err == nil:
+		w.rested()
+	case !sure && !w.doubt:
+		w.doubt, w.next = true, time.Now().Add(min(sureAfter, w.e.CheckEvery))
+	default:
+		_ = w.fault(ctx, "the instance does not run as it should", err)
+		w.tried = -1 // at once
 	}
 }
 
@@ -590,7 +623,13 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		if name == "reload_instance" {
 			run = b.Instances.Reload
 		}
-		return "", e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, run, a) })
+		if err := e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, run, a) }); err != nil {
+			return "", err
+		}
+		// all checks that follow are of this process, and only this one is opened
+		now, err := look(ctx, e.StepTimeout, b.Instances.Inspect, a)
+		w.core = now.Process
+		return "", err
 	case "stop_instance":
 		return "", do(e, ctx, b.Instances.Stop, a)
 	case "apply_rules":
@@ -634,30 +673,45 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	return "", fmt.Errorf("unknown step %s", name)
 }
 
+// open opens the gate for the core that was checked. It looks at the core right before, and again
+// right after: the call may take long, and the core may be replaced meanwhile.
 func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 	e := w.e
-	run, err := look(ctx, e.StepTimeout, e.Backends.Instances.Inspect, p.Alloc)
-	if err != nil {
-		return err
-	}
-	if run.Process == "" {
-		return refuse(http.StatusConflict, "instance_down", "the instance is not running")
-	}
 	// it may be gone since a reboot
 	if err := do(e, ctx, e.Backends.Network.Ensure, p.Alloc); err != nil {
 		return err
 	}
 	w.made = true
-	if err := do(e, ctx, waitFor, &e.access); err != nil {
-		return err
+	var run backend.Running
+	for stale := true; stale; {
+		if err := do(e, ctx, waitFor, &e.access); err != nil {
+			return err
+		}
+		var err error
+		if run, err = w.checked(ctx, p); err != nil {
+			return err
+		}
+		w.at, err = w.gate.openAt(ctx, w.at)
+		if stale = errors.Is(err, backend.ErrStale); err != nil && !stale {
+			return err
+		}
 	}
-	if w.at, err = w.gate.openAt(ctx, w.at); err != nil {
+	if _, err := w.checked(ctx, p); err != nil {
 		return err
 	}
 	// until this is written, a daemon that starts finds something else and closes
 	return w.change(func(p *store.Engineer) {
 		p.Opened = &store.Opened{Boot: e.BootID, Process: run.Process, Config: run.Config}
 	})
+}
+
+// checked is the core, if it is still the process that was checked.
+func (w *worker) checked(ctx context.Context, p *store.Engineer) (backend.Running, error) {
+	run, err := look(ctx, w.e.StepTimeout, w.e.Backends.Instances.Inspect, p.Alloc)
+	if err == nil && (run.Process == "" || run.Process != w.core) {
+		err = refuse(http.StatusConflict, "instance_down", "the instance has stopped or was started again")
+	}
+	return run, err
 }
 
 // follow copies the control instance's choices. Inside a start or reload a control
