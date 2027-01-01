@@ -7,7 +7,9 @@ const { h, fill, redraw, call, button, label, alertBox } = office;
 const ip = e => h('span', { class: 'office-ip' }, e?.exit_ip || '–');
 
 async function control(root) {
-	let [about, { engineers }, op] = await Promise.all([call('control'), call('engineers'), office.newest('control_select', 'control_profile')]);
+	/* the operation first: what is read after its end is what it left */
+	const op = await office.newest('control_select', 'control_profile');
+	let [about, { engineers }] = await Promise.all([call('control'), call('engineers')]);
 	const errors = h('div', { 'aria-live': 'assertive' }), status = h('div', { 'aria-live': 'polite' }), nodes = h('div'), result = h('div', { 'aria-live': 'polite' });
 	const isSet = () => about.state != 'not_set_up';
 
@@ -56,12 +58,12 @@ async function control(root) {
 			const missing = p.state == 'done' && e?.follow && e.follow_missing.length;
 			return [p.name, p.skipped ? label(_('Skipped')) : missing ? label(_('No such node'), 'bad') : p.state == 'done' ? label(_('Done'), 'good') : label(...office.stepLabels[p.state]),
 				p.message || '', ip(e),
-				p.here && (p.state == 'failed' || missing) ? again(_('Retry'), p, 'retry', null) : null];
+				p.here && (p.state == 'failed' || missing) ? again(_('Retry'), p) : null];
 		});
 		for (const e of engineers)
 			if (!got.some(p => p.id == e.id))
 				rows.push([e.name, label(_('Skipped')), !e.follow ? _('Not following') : e.state == 'setup_incomplete' ? _('Waiting for setup') : _('Not online at the time'), ip(e),
-					!e.follow && ['online', 'unhealthy', 'stopped', 'suspended'].includes(e.state) ? again(_('Follow again'), e, 'follow', { follow: true }) : null]);
+					!e.follow && ['online', 'unhealthy', 'stopped', 'suspended'].includes(e.state) ? again(_('Follow again'), e) : null]);
 		redraw(result, h('div', { class: 'cbi-section' }, h('h3', { class: 'office-break' }, choice ? `${_('Who got')} “${choice.group} → ${choice.node}”` : _('Who got the last choice')),
 			first?.state == 'failed' ? alertBox('error', h('strong', {}, _('The node was not switched.')), ' ', first.message, ' ', _('Nobody’s node has changed.')) :
 			op.state == 'running' ? alertBox('info', _('Switching. It goes on when you leave this page.')) :
@@ -69,15 +71,21 @@ async function control(root) {
 			first?.state == 'failed' ? null : office.table([_('Engineer'), _('Result'), _('Detail'), _('Exit IP'), ''], rows, _('No engineers yet.'))));
 	}
 
-	const again = (text, who, name, body) => button(text, 'neutral', errors, async node => {
-		const { op } = await call(name, who.id, body);
+	/* copies the nodes of Control now. Who has stopped following since is left alone by a retry. */
+	const again = (text, who) => button(text, 'neutral', errors, async node => {
+		if (who.state == 'failed' || who.state == 'done') {
+			({ engineers } = await call('engineers'));
+			if (!engineers.find(x => x.id == who.id)?.follow)
+				throw new office.Refused('not_following', _('%s no longer follows Control.').replace('%s', () => who.name));
+		}
+		const { op } = await call('follow', who.id, { follow: true });
 		const end = await office.watch(op, node, () => {});
 		await refresh();
 		const e = engineers.find(x => x.id == who.id), bad = end?.steps.find(s => s.state == 'failed');
 		const missing = e?.follow && e.follow_missing.length;
 		node.closest('tr').replaceChildren(...office.table(['', '', '', '', ''], [[who.name, bad ? label(_('Failed'), 'bad') : missing ? label(_('No such node'), 'bad') : label(_('Done'), 'good'),
-			bad ? office.message(bad.message) : missing ? e.follow_missing.join(', ') : '', ip(e), bad || missing ? again(_('Retry'), who, 'retry', null) : null]]).querySelectorAll('td'));
-	}, { 'data-key': `${name} ${who.id}`, 'aria-label': `${text}: ${who.name}` });
+			bad ? office.message(bad.message) : missing ? e.follow_missing.join(', ') : '', ip(e), bad || missing ? again(_('Retry'), { ...who, state: 'failed' }) : null]]).querySelectorAll('td'));
+	}, { 'data-key': `follow ${who.id}`, 'aria-label': `${text}: ${who.name}` });
 
 	async function follow(id, choice) {
 		const end = await office.watch(id, result, now => drawResult(now, choice));

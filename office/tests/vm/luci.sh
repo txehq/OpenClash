@@ -10,7 +10,7 @@ luci_accounts() { # before the first snapshot, so that they belong to the router
    for u in admin reader stranger; do
       vm "uci -q batch" <<EOU
 set rpcd.$u=login
-set rpcd.$u.username='office-$u'
+set rpcd.$u.username='office+$u'
 set rpcd.$u.password='$(vm "uhttpd -m test-$u")'
 commit rpcd
 EOU
@@ -25,7 +25,7 @@ EOU
 # the token is in every page, as LuCI's own scripts get it
 luci_login() { # luci_login <session> <account>
    rm -f "/work/$1.jar"
-   curl -s -o /dev/null -c "/work/$1.jar" -d "luci_username=office-$2" -d "luci_password=test-$2" "$LUCI/admin"
+   curl -s -o /dev/null -c "/work/$1.jar" --data-urlencode "luci_username=office+$2" -d "luci_password=test-$2" "$LUCI/admin"
    curl -s -b "/work/$1.jar" "$LUCI/admin/menu" > "/work/$1.menu"
    curl -s -b "/work/$1.jar" "$LUCI/admin/services" | sed -n 's/.*"token": *"\([0-9a-f]*\)".*/\1/p' | head -1 > "/work/$1.token"
    [ -s "/work/$1.token" ] || curl -s -b "/work/$1.jar" "$LUCI/admin" | sed -n 's/.*"token": *"\([0-9a-f]*\)".*/\1/p' | head -1 > "/work/$1.token"
@@ -41,15 +41,15 @@ luci_says() { # luci_says <text> <session> <call> [curl arguments]
 status() { # status <code> <curl arguments>
    local want=$1 got; shift; got=$(curl -s -o /dev/null -w '%{http_code}' "$@"); [ "$got" = "$want" ] || { echo "status $got, not $want"; return 1; }
 }
-entry() { # entry <session>: does LuCI offer the pages to it?
+entry() { # entry <session>: 0 when LuCI offers the pages to it, 3 when it has a menu without them
    curl -s -b "/work/$1.jar" "$LUCI/admin/menu" | python3 -c '
 import json, sys
 n = json.load(sys.stdin)
 for name in "admin", "services", "openclash-office":
-    n = n.get("children", {}).get(name, {})
-sys.exit(not n.get("satisfied"))'
+    n = n["children"][name] if name != "openclash-office" else n["children"].get(name, {})
+sys.exit(0 if n.get("satisfied") else 3)'
 }
-no_entry() { ! entry "$1" || { echo "the entry is there"; return 1; }; }
+no_entry() { entry "$1"; [ $? = 3 ] || { echo "the entry is there, or no menu"; return 1; }; }
 
 luci_off() {
    check "who was signed in stays so" signed_in early
@@ -78,6 +78,12 @@ field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -1; }
 luci_on() {
    local id op password
    check "an account that may read sees the engineers" luci_says '"engineers"' reader engineers
+   id=$(vm "pidof oc-officed-fake")
+   check "turning it on again" luci_says '"on":true' admin turn_on
+   check "disturbs nothing that runs" has "$id" "pidof oc-officed-fake"
+   vm "uci set oc-office.office.enabled=0; uci commit oc-office"
+   check "once the setting is off nothing can be done" luci_says '"off"' admin reload_all
+   vm "uci set oc-office.office.enabled=1; uci commit oc-office"
    id=$(luci admin engineers | tail -1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["engineers"][0]["id"])')
    for c in stop delete wifi_show wifi_replace subscription reload_all set_company_rules; do
       check "but cannot use $c" luci_says '"forbidden"' reader $c -d "id=$id" --data-urlencode 'body={}'
@@ -93,7 +99,7 @@ X-Office-Actor: other"
    check "an engineer is added in LuCI" bash -c "[[ '$id' = eng_* && '$op' = op_* ]]"
    check "and set up" until_ok 15 "oc-office op $op | grep -q '^  \"state\": \"done\"'"
    check "nothing of a name ran" refused "ls /tmp/ran"
-   check "the log names the administrator" has '"by": "office-admin"' "oc-office log"
+   check "the log names the administrator" has '"by": "office+admin"' "oc-office log"
    luci admin wifi_show -d "id=$id" > /work/shown
    password=$(field password < /work/shown)
    check "the Wi-Fi password is shown" [ "${#password}" = 20 ]

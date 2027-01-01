@@ -81,10 +81,10 @@ local function enabled()
 	return output("/sbin/uci -q get oc-office.office.enabled"):match("^1%s*$") ~= nil
 end
 
--- who acts, for the daemon's 90-day log; without a name that is safe in a header it says "root"
+-- who acts, for the daemon's 90-day log. Nothing in the name can end the header.
 local function actor()
 	local user = context.authuser
-	return type(user) == "string" and #user <= 64 and user:match("^[%w._@-]+$") and user or "root"
+	return type(user) == "string" and #user <= 256 and user:match("^%C+$") and user or "unknown"
 end
 
 -- exchange returns nil when nobody listens, and false when the answer did not come.
@@ -132,12 +132,13 @@ end
 -- turn_on is the only thing that happens without the daemon, which does not run before it
 local function turn_on()
 	nixio.syslog("notice", "openclash-office: turned on by " .. actor())
-	os.execute("{ /sbin/uci set oc-office.office.enabled=1 && /sbin/uci commit oc-office &&" ..
-		" /etc/init.d/oc-office enable && /etc/init.d/oc-office restart; } >/dev/null 2>&1 </dev/null")
-	if enabled() then
+	-- a start changes nothing when it runs already, for instance turned on by somebody else just now
+	local ok = output("{ /sbin/uci set oc-office.office.enabled=1 && /sbin/uci commit oc-office &&" ..
+		" /etc/init.d/oc-office enable >/dev/null && /etc/init.d/oc-office start >/dev/null && echo ok; }")
+	if ok:match("ok%s*$") and enabled() then
 		answer(200, "OK", '{"on":true}\n')
 	else
-		refuse(500, "Internal Server Error", "internal", "The setting could not be written.")
+		refuse(500, "Internal Server Error", "internal", "It could not be turned on. See the system log.")
 	end
 end
 
@@ -162,21 +163,21 @@ function M.api()
 		end
 		path = path:gsub("{id}", id)
 	end
+	if not enabled() then
+		-- the same check without the daemon: it changes nothing
+		local json = name == "preflight" and output("/usr/sbin/oc-office preflight --offline") or ""
+		if json:match('^%s*{.*"problems"') then
+			return answer(200, "OK", json)
+		end
+		return refuse(503, "Service Unavailable", "off", "The office network is turned off.")
+	end
 	local r = exchange(method, path, type(body) == "string" and method ~= "GET" and body or "")
 	if r then
 		return answer(r.status, r.text, r.json)
 	elseif r == false then
 		return refuse(504, "Gateway Timeout", "no_answer", "The office network's service did not answer.")
-	elseif enabled() then
-		return refuse(503, "Service Unavailable", "not_running", "The office network is on, but its service is not running. See the system log.")
-	elseif name == "preflight" then
-		-- the same check without the daemon: it changes nothing
-		local json = output("/usr/sbin/oc-office preflight --offline")
-		if json:match('^%s*{.*"problems"') then
-			return answer(200, "OK", json)
-		end
 	end
-	return refuse(503, "Service Unavailable", "off", "The office network is turned off.")
+	return refuse(503, "Service Unavailable", "not_running", "The office network is on, but its service is not running. See the system log.")
 end
 
 return M

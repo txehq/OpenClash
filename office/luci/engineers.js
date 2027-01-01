@@ -45,7 +45,7 @@ const back = () => h('a', { href: '#', 'data-key': 'back' }, '← ', _('Engineer
 /* poll calls fn every five seconds while the place is on the page and visible */
 async function poll(place, fn) {
 	await office.sleep(5000);
-	while (place.isConnected) {
+	while (office.alive(place)) {
 		if (!document.hidden)
 			await fn();
 		await office.sleep(5000);
@@ -170,7 +170,7 @@ function headline(op, name) {
 }
 
 async function manage(root, id) {
-	let e = await call('engineer', id), shown = '', watched = '', gone = false;
+	let e = await call('engineer', id), shown = '', watched = '', ended = '', drawn = '', asking = false, gone = false, hide = () => {};
 	const head = h('div'), notes = h('div', { 'aria-live': 'polite' }), errors = h('div', { 'aria-live': 'assertive' }),
 		last = h('div', { 'aria-live': 'polite' }), access = h('div'), wifi = h('div'), removal = h('div');
 
@@ -186,6 +186,7 @@ async function manage(root, id) {
 				office.failed(errors, x);
 			else if (!gone) {
 				gone = true;
+				hide();
 				for (const part of [access, wifi, removal, notes, linkCard])
 					fill(part);
 				fill(head, h('h2', { class: 'office-break' }, e.name));
@@ -207,17 +208,31 @@ async function manage(root, id) {
 		if (watched == op)
 			return;
 		watched = op;
-		const name = e.name;
-		await office.watch(op, last, now => {
-			if (watched != op)
+		ended = '';
+		const name = e.name, before = drawn;
+		const end = await office.watch(op, last, now => {
+			const text = JSON.stringify(now);
+			if (watched != op || text == drawn)
 				return;
+			drawn = text;
 			const steps = office.stepList(now), ok = now.state == 'done', retry = ['failed', 'blocked'].includes(now.state);
 			redraw(last, h('div', { class: 'cbi-section' }, h('h3', {}, _('Last change')), headline(now, name),
 				ok && now.kind != 'create' && now.kind != 'delete' ? h('details', {}, h('summary', {}, _('Steps')), steps) : steps,
 				retry ? button(_('Retry'), 'action important', errors, () => begin('retry')) : null));
 		});
-		if (watched == op)
+		if (watched != op)
+			return;
+		if (end)
+			ended = op;
+		if (drawn != before)
 			await refresh();
+	}
+
+	/* a retry, perhaps by somebody else, runs under the same id: an ended operation is looked at again */
+	async function look() {
+		if (ended && ended == watched)
+			watched = '';
+		await refresh();
 	}
 
 	function act(text, name, kind) {
@@ -239,7 +254,7 @@ async function manage(root, id) {
 			e.warning ? alertBox('warning', warning(e)) : null,
 			e.same_exit.length ? alertBox('warning', h('strong', {}, _('Same exit IP as:')), ' ', e.same_exit.join(', '), '. ', _('Each engineer should have their own.')) : null,
 			e.follow && e.follow_missing.length ? alertBox('warning', h('strong', {}, _('The profile lacks the node chosen in Control for:')), ' ', e.follow_missing.join(', '), '. ',
-				_('The last choice is kept.'), ' ', button(_('Copy again'), 'action', errors, () => begin('retry'))) : null);
+				_('The last choice is kept.'), ' ', button(_('Copy again'), 'action', errors, () => begin('follow', { follow: true }))) : null);
 
 		const up = ['online', 'unhealthy'].includes(e.state), rows = [];
 		if (up)
@@ -252,14 +267,20 @@ async function manage(root, id) {
 				e.state == 'suspended' ? act(_('Resume'), 'resume', 'action important') : null,
 				up ? [act(_('Reload profile'), 'reload', 'reload'), h('span', { class: 'office-quiet' }, _('Open connections stay up when the core allows it.'))] : null),
 			office.table([_('Action'), _('Internet'), _('Wi-Fi password'), _('Portal'), _('Own rules and profile'), _('Undo')], rows)));
-		fill(linkCard, e.state == 'deleting' ? null : linkForm);
-		if (!wifi.querySelector('code') || e.wifi_password == 'pending')
+		/* what somebody types into or reads at the moment stays as it is */
+		if (e.state == 'deleting')
+			fill(linkCard);
+		else if (!linkForm.parentNode)
+			fill(linkCard, linkForm);
+		if (e.state == 'deleting' || !asking && (!wifi.querySelector('code') || e.wifi_password == 'pending'))
 			drawWifi();
 	}
 
 	/* ---- the Wi-Fi password: in the page from the click until "Hide", and nowhere else ---- */
 
 	function drawWifi() {
+		asking = false;
+		hide();
 		const replace = ['online', 'unhealthy', 'stopped', 'suspended'].includes(e.state) ? button(_('Replace…'), 'neutral', errors, () => confirmReplace()) : null;
 		const card = (...inside) => redraw(wifi, h('div', { class: 'cbi-section' }, h('h3', {}, _('Wi-Fi password')), ...inside));
 		if (e.state == 'deleting')
@@ -274,26 +295,34 @@ async function manage(root, id) {
 	}
 
 	async function show() {
-		let answer;
+		/* ready to forget it before it is asked for: the answer may come after the page is left */
+		let answer, secret = null, left = false;
+		hide = () => {
+			left = true;
+			secret?.replaceChildren();
+			secret?.remove();
+			secret = null;
+			window.removeEventListener('pagehide', hide);
+			root.removeEventListener('office-leave', hide);
+		};
+		asking = true; /* no refresh redraws this part meanwhile */
+		window.addEventListener('pagehide', hide);
+		root.addEventListener('office-leave', hide);
 		try {
 			answer = await call('wifi_show', id);
 		}
 		catch (x) {
+			drawWifi();
 			await refresh();
 			if (x.code == 'no_answer')
 				x.message += ' ' + _('If the password now counts as shown, replace it.');
 			throw x;
 		}
-		const secret = h('code', { tabindex: 0 }, answer.password);
+		asking = false;
+		if (left)
+			return;
+		secret = h('code', { tabindex: 0 }, answer.password);
 		answer = null;
-		const hide = () => {
-			secret.replaceChildren();
-			secret.remove();
-			window.removeEventListener('pagehide', hide);
-			window.removeEventListener('hashchange', hide);
-		};
-		window.addEventListener('pagehide', hide);
-		window.addEventListener('hashchange', hide);
 		fill(wifi, h('div', { class: 'cbi-section' }, h('h3', {}, _('Wi-Fi password')), h('p', { class: 'office-row' }, secret,
 			button(_('Hide'), 'neutral', errors, async () => { hide(); await refresh(); drawWifi(); })),
 			h('p', {}, _('Write it down or hand it over now. It is not shown again.'))));
@@ -301,6 +330,7 @@ async function manage(root, id) {
 	}
 
 	function confirmReplace() {
+		asking = true;
 		fill(wifi, h('div', { class: 'cbi-section' }, h('h3', {}, _('Replace the Wi-Fi password?')),
 			h('p', {}, _('The old one stops working. This engineer’s devices are disconnected until they get the new one.')),
 			h('p', { class: 'office-row' }, button(_('Replace password'), 'negative important', errors, async () => { await begin('wifi_replace'); drawWifi(); }),
@@ -352,7 +382,7 @@ async function manage(root, id) {
 
 	fill(root, back(), head, notes, errors, last, wifi, access, removal, linkCard);
 	draw();
-	poll(head, refresh);
+	poll(head, look);
 }
 
 return view.extend({

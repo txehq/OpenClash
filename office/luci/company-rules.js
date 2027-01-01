@@ -27,8 +27,9 @@ function covers(a, b) {
 }
 
 async function rules(root) {
-	let [stored, op] = await Promise.all([call('company_rules'), office.newest('company_rules')]);
-	let list, rev;
+	/* the operation first: what is read after its end is what it left */
+	const op = await office.newest('company_rules');
+	let stored = await call('company_rules'), list, rev, busy = false;
 	const errors = h('div', { 'aria-live': 'assertive' }), body = h('div'), result = h('div', { 'aria-live': 'polite' });
 	const changed = () => JSON.stringify(list) != JSON.stringify(stored.rules || []);
 
@@ -46,11 +47,11 @@ async function rules(root) {
 			const first = list.findIndex((o, j) => j < i && covers(o, r));
 			fill(hints[i], first < 0 ? null : [label(_('Never used'), 'warn'), ' ', _('Rule %d comes first and covers it.').format(first + 1)]);
 		});
-		publish.disabled = undo.disabled = !office.mayWrite() || !changed();
+		publish.disabled = undo.disabled = busy || !office.mayWrite() || !changed();
 	}
 
 	function draw(at) {
-		const locked = !office.mayWrite();
+		const locked = busy || !office.mayWrite();
 		hints = list.map(() => h('div', { class: 'office-quiet' }));
 		const choice = (r, i, key, texts, text) => h('select', { class: 'cbi-input-select', 'data-key': `${key} ${i}`, 'aria-label': `${text}, ${_('rule')} ${i + 1}`, disabled: locked,
 			onchange: ev => { r[key] = ev.target.value; check(); } }, Object.entries(texts).map(([v, t]) => h('option', { value: v, selected: r[key] == v }, t)));
@@ -73,7 +74,10 @@ async function rules(root) {
 	}
 
 	async function drawResult(now) {
-		const { engineers } = await call('engineers'), all = office.people(now, engineers), failed = now.state == 'failed';
+		const { engineers } = await call('engineers');
+		if (!office.alive(result))
+			return;
+		const all = office.people(now, engineers), failed = now.state == 'failed';
 		redraw(result, h('div', { class: 'cbi-section' }, h('h3', {}, _('Last time published')),
 			now.state == 'running' ? alertBox('info', _('Publishing. It goes on when you leave this page.')) :
 			failed ? alertBox('error', h('strong', {}, _('Not published.')), ' ', _('Not everybody could get the new rules, so everybody gets the previous ones back. Whoever cannot get those is blocked; the list of engineers shows it.')) :
@@ -84,17 +88,33 @@ async function rules(root) {
 	}
 
 	async function follow(id) {
-		const end = await office.watch(id, result, now => drawResult(now).catch(x => office.failed(errors, x)));
-		if (end?.state == 'done')
-			take(await call('company_rules'));
+		lock(true);
+		try {
+			const end = await office.watch(id, result, now => drawResult(now).catch(x => office.failed(errors, x)));
+			if (end?.state == 'done')
+				take(await call('company_rules'));
+		}
+		finally {
+			lock(false);
+		}
+	}
+
+	/* while rules are published nobody can change the list: its end replaces it */
+	function lock(on) {
+		if (busy != on) {
+			busy = on;
+			draw();
+		}
 	}
 
 	const publish = button(_('Publish to all'), 'apply important', errors, async () => {
 		try {
+			lock(true);
 			const { op } = await call('set_company_rules', null, { rev, rules: list });
 			await follow(op);
 		}
 		catch (x) {
+			lock(false);
 			const at = /^rules\[(\d+)\]\.(\w+)$/.exec(x.field || '');
 			const input = at && [...body.querySelectorAll('[data-key]')].find(n => n.getAttribute('data-key') == `${at[2]} ${at[1]}`);
 			if (input) {
@@ -117,7 +137,7 @@ async function rules(root) {
 		h('p', {}, _('They come before every engineer’s own rules. The first match wins.')), errors, h('div', { class: 'cbi-section' }, body), result);
 	take(stored);
 	if (op?.state == 'running')
-		follow(op.id);
+		follow(op.id).catch(x => office.failed(errors, x));
 	else if (op)
 		await drawResult(op);
 	window.onbeforeunload = () => root.contains(body) && changed() ? '' : undefined;

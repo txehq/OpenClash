@@ -208,9 +208,13 @@ function fault(text) {
 const stepList = op => h('ol', { class: 'office-steps' }, op.steps.map(s => h('li', {}, label(...(stepLabels[s.state] || [s.state])),
 	h('span', { class: 'office-break' }, steps[s.name] || s.name, s.message ? h('div', { class: 'office-quiet' }, message(s.message)) : null))));
 
+/* The view a node belongs to goes when another one is opened; an answer that comes later is dropped. */
+const views = new WeakSet();
+const alive = node => views.has(node.closest('.office-view'));
+
 /* watch shows an operation until it ends or its place on the page is gone. It returns the ended one. */
 async function watch(id, place, draw) {
-	let seen = false, last = '';
+	let last = '';
 	for (;;) {
 		let op = null;
 		try {
@@ -221,13 +225,14 @@ async function watch(id, place, draw) {
 				return null;
 			/* the daemon or the connection is away for a moment; the operation goes on */
 		}
-		seen ||= place.isConnected;
-		if (seen && !place.isConnected)
+		if (!alive(place))
 			return null;
 		const now = JSON.stringify(op);
 		if (op && now != last) {
 			last = now;
-			draw(op);
+			await draw(op);
+			if (!alive(place))
+				return null;
 		}
 		if (op && op.state != 'running')
 			return op;
@@ -293,24 +298,33 @@ async function offPage(root, again) {
 
 /* page is the frame of every view: draw(root) fills it. Off and not running look the same on all. */
 function page(draw) {
-	const root = h('div', { class: 'office-page cbi-map' });
+	const frame = h('div', { class: 'office-page cbi-map' });
+	let root = null;
 	const again = async () => {
+		if (root) {
+			views.delete(root);
+			root.dispatchEvent(new Event('office-leave'));
+		}
+		const mine = root = h('div', { class: 'office-view' });
+		views.add(mine);
+		fill(frame, h('style', {}, style), mine);
 		try {
-			await draw(root, again);
+			await draw(mine, again);
 		}
 		catch (e) {
+			if (!alive(mine))
+				return;
 			if (e.code == 'off')
-				return offPage(root, again);
+				return offPage(mine, again);
 			const errors = h('div');
 			failed(errors, e);
-			fill(root, h('h2', {}, _('Office Network')), errors, button(_('Try again'), 'neutral', h('div'), again, { disabled: false }));
+			fill(mine, h('h2', {}, _('Office Network')), errors, button(_('Try again'), 'neutral', h('div'), again, { disabled: false }));
 		}
 	};
-	const frame = h('div', {}, h('style', {}, style), root);
 	return again().then(() => frame);
 }
 
 return baseclass.extend({
-	h, fill, redraw, call, sleep, mayWrite, alertBox, label, button, failed, table, field, linkInput, kinds, stepLabels, stepList, message, fault,
-	watch, newest, people, problems, page
+	Refused, h, fill, redraw, call, sleep, mayWrite, alertBox, label, button, failed, table, field, linkInput, kinds, stepLabels, stepList, message, fault,
+	alive, watch, newest, people, problems, page
 });

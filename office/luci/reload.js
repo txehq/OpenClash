@@ -5,7 +5,7 @@
 const { h, fill, redraw, call, button, label, alertBox } = office;
 
 async function reload(root) {
-	let [{ engineers }, op] = await Promise.all([call('engineers'), office.newest('reload_all')]);
+	let op = await office.newest('reload_all'), { engineers } = await call('engineers');
 	const errors = h('div', { 'aria-live': 'assertive' }), result = h('div', { 'aria-live': 'polite' });
 	const retried = {}; /* engineer id: the operation that followed a failure */
 
