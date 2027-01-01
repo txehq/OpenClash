@@ -33,6 +33,7 @@ type Instance struct {
 	Bad     int               `json:"bad"`     // one with which no exit works
 	Stiff   int               `json:"stiff"`   // one that the core takes only with a restart; -1 is every one
 	Good    int               `json:"good"`    // the one whose exit was last found good
+	Same    bool              `json:"same"`    // the link gives the working profile again
 	Torn    bool              `json:"torn"`    // a Load was cut off: what is loaded is not known
 	Rules   rules.Set         `json:"rules"`
 	Now     map[string]string `json:"now"`
@@ -439,6 +440,10 @@ func (f profiles) Prepare(ctx context.Context, a numbering.Alloc, link secret.Te
 		}
 		if link == "" {
 			return bad("there is no subscription link")
+		}
+		if i.Same {
+			i.New = i.Working
+			return nil
 		}
 		i.Made++
 		i.New = i.Made

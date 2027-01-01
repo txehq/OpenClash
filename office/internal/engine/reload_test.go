@@ -71,7 +71,8 @@ func TestFailedReloadInterruptsNobody(t *testing.T) {
 		},
 		"the exit does not work":         func(r *rig, id string) { r.instance(id, func(i *fake.Instance) { i.Bad = i.Made + 1 }) },
 		"the profile cannot be kept":     once("Profiles.Keep", 0),
-		"the core cannot be seen at end": once("Instances.Inspect", 1),
+		"the core cannot be seen later":  once("Instances.Inspect", 1),
+		"the core cannot be seen at end": once("Instances.Inspect", 2),
 		"the load is cut off": func(r *rig, id string) {
 			n := r.st.Get().Engineers[id].Alloc.Instance
 			var done atomic.Bool
@@ -204,6 +205,100 @@ func TestReloadAndCompanyRulesExcludeEachOther(t *testing.T) {
 	close(goOn)
 	r.want(op, store.Done)
 	r.consistent()
+}
+
+// The core is replaced while the new profile is checked, and the new core runs the working one. Its
+// good answers say nothing about the new profile.
+func TestReplacedCoreDoesNotVouchForTheNewProfile(t *testing.T) {
+	for _, call := range []string{"Instances.Healthy", "Rules.InForce", "Profiles.ExitIP"} {
+		r := open(t, t.TempDir(), true)
+		id := r.create("Alex", false)
+		n := r.st.Get().Engineers[id].Alloc.Instance
+		var done atomic.Bool
+		r.router.Before = func(_ context.Context, c string, _ int) error {
+			if c == call {
+				r.router.Edit(func(w *fake.World) {
+					if i := w.Instances[n]; i.Loaded == i.Bad && !done.Swap(true) {
+						i.Starts++
+						i.Loaded = i.Working
+					}
+				})
+			}
+			return nil
+		}
+		r.instance(id, func(i *fake.Instance) { i.Bad = i.Made + 1 })
+		r.want(r.do(id, "reload"), store.Failed)
+		r.idle()
+		r.consistent()
+		if i := r.profile(id); !done.Load() || i.Working == i.Bad || i.Loaded != i.Working {
+			t.Errorf("%s: replaced %v, it runs %+v", call, done.Load(), i)
+		}
+	}
+}
+
+// The core had to restart, and then the network cannot be opened. Going back takes no restart, but
+// the network has to be opened all the same.
+func TestFailedOpeningAfterAReloadIsRepeated(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	id := r.create("Alex", false)
+	r.instance(id, func(i *fake.Instance) { i.Stiff = i.Loaded })
+	var failed atomic.Bool
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Gate.Open" && !failed.Swap(true) {
+			return errors.New("nft does not answer")
+		}
+		return nil
+	}
+	r.want(r.do(id, "reload"), store.Failed)
+	eventually(t, "open again", func() bool { return r.openNet(id) })
+	r.idle()
+	r.consistent()
+}
+
+// The disk fills up at the end of a reload. The network stays open, and the core is still watched.
+func TestCoreIsWatchedOnAFullDisk(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, false)
+	r.e.RetryEvery, r.e.CheckEvery = 20*time.Millisecond, 20*time.Millisecond
+	full := make(chan func(), 1)
+	var armed atomic.Bool
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Profiles.Keep" && armed.Swap(false) {
+			full <- breakDisk(t, dir)
+		}
+		return nil
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	armed.Store(true)
+	op := r.do(id, "reload")
+	repair := <-full
+	time.Sleep(100 * time.Millisecond)
+	if !r.openNet(id) {
+		t.Error("a full disk cut off a healthy engineer")
+	}
+	r.instance(id, func(i *fake.Instance) { i.Running = false })
+	eventually(t, "closed", func() bool { return !r.openNet(id) })
+	repair()
+	r.want(op, store.Failed)
+	eventually(t, "open again", func() bool { return r.openNet(id) && r.st.Get().Engineers[id].Fault == "" })
+	r.idle()
+	r.consistent()
+}
+
+// The link gives the same profile again, and its exit has stopped working.
+func TestUnchangedProfileThatFailsIsNotCalledWell(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	r.instance(id, func(i *fake.Instance) { i.Same = true })
+	r.fail("Profiles.ExitIP", "no answer")
+	st := last(r.want(r.do(id, "reload"), store.Failed))
+	if r.openNet(id) || r.st.Get().Engineers[id].Fault == "" {
+		t.Errorf("open %v, step %+v", r.openNet(id), st)
+	}
 }
 
 // What the running core cannot take in place interrupts, and the result says so.

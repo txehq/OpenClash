@@ -397,9 +397,9 @@ func TestStepOrder(t *testing.T) {
 	}
 	record("stop", "Gate.Close", "Instances.Stop")
 	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
-	record("reload", "Profiles.Prepare", "Instances.Load", "Instances.Healthy", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Profiles.Keep", "Instances.Inspect")
+	record("reload", "Profiles.Prepare", "Instances.Load", "Instances.Healthy", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Instances.Inspect", "Profiles.Keep", "Instances.Inspect")
 	r.router.Edit(func(w *fake.World) { i := w.Instances[a.Instance]; i.Stiff = i.Made + 1 })
-	record("reload", "Profiles.Prepare", "Instances.Load", "Gate.Close", "Instances.Restart", "Instances.Inspect", "Rules.Apply", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Profiles.Keep",
+	record("reload", "Profiles.Prepare", "Instances.Load", "Gate.Close", "Instances.Restart", "Instances.Inspect", "Rules.Apply", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Instances.Inspect", "Profiles.Keep",
 		"Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("suspend", "Gate.Close", "WiFi.Disable", "Instances.Stop")
 	record("resume", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")

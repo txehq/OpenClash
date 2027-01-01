@@ -132,7 +132,14 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	w.at, _ = w.gate.now()
 	if w.owed != nil {
 		if err := w.owed(); err != nil && !errors.Is(err, errGone) {
-			return e.RetryEvery, false
+			// nothing else is done until the disk works, but an open network is watched
+			if _, shut := w.gate.now(); shut || w.core == "" {
+				return e.RetryEvery, false
+			}
+			if p := eng(e, w.id); p != nil && time.Until(w.next) <= 0 {
+				w.watch(ctx, p)
+			}
+			return min(e.RetryEvery, max(time.Until(w.next), 1)), false
 		}
 		w.owed = nil
 	}
@@ -175,7 +182,7 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	}
 	// before the next job, so that many of them cannot keep it waiting
 	watched := w.calm == w.at && p.State == store.Online
-	if watched && time.Until(w.next) <= 0 && (op == nil || kinds[op.Kind].light) {
+	if watched && time.Until(w.next) <= 0 && (op == nil || kinds[op.Kind].light || op.Kind == "reload") {
 		w.watch(ctx, p)
 		return 0, false
 	}
@@ -208,7 +215,7 @@ func (w *worker) rested() { w.calm, w.next, w.doubt = w.at, time.Now().Add(w.e.C
 // was replaced or twice does not answer closes the gate, and the worker begins anew.
 func (w *worker) watch(ctx context.Context, p *store.Engineer) {
 	run, err := look(w.e, ctx, readLimit, "Inspect", p.Alloc.Instance, w.e.Backends.Instances.Inspect, p.Alloc)
-	sure := err == nil && (p.Opened == nil || run.Process != p.Opened.Process || run.Config != p.Opened.Config)
+	sure := err == nil && (run.Process != w.core || run.Config != w.conf)
 	if sure {
 		err = refuse(http.StatusConflict, "instance_down", "the instance has stopped, was started again or runs another configuration")
 	} else if err == nil {
@@ -497,8 +504,9 @@ func (w *worker) back(ctx context.Context, name, text string, why error) (string
 	}
 	if _, shut := w.gate.now(); !shut {
 		run, err := w.alive(ctx, p, w.core)
-		// the same profile is not enough: a new one that is the same came with its own set of rules
-		if err == nil && run.Config != "" && run.Config == w.conf && w.inForce(ctx, p) == nil {
+		// A new profile may be the same as the working one, and then only the checks tell whether all
+		// is well. Before it was loaded nothing can have changed.
+		if err == nil && run.Config != "" && run.Config == w.conf && (name == "prepare_profile" || w.checkProfile(ctx, p) == nil) {
 			w.rested()
 			return text + stayed, nil
 		}
@@ -605,8 +613,22 @@ func (w *worker) setFault(text string) {
 		})
 	}
 	if err := write(); err != nil {
-		w.e.Logger.Error("the state could not be written", "error", w.e.scrub(err.Error()))
-		w.owed = write
+		w.owe(write, err)
+	}
+}
+
+// owe remembers a write that failed. It is repeated before the worker does anything else, after
+// those that failed before it.
+func (w *worker) owe(write func() error, err error) {
+	w.e.Logger.Error("the state could not be written", "error", w.e.scrub(err.Error()))
+	before := w.owed
+	w.owed = func() error {
+		if before != nil {
+			if err := before(); err != nil && !errors.Is(err, errGone) {
+				return err
+			}
+		}
+		return write()
 	}
 }
 
@@ -736,7 +758,7 @@ func (w *worker) end(ctx context.Context, op *store.Op, i int, text string, why 
 		})
 	}
 	if err := write(); err != nil && !errors.Is(err, errGone) {
-		w.owed = write
+		w.owe(write, err)
 	}
 	switch {
 	case k.during != "" && left == nil:
@@ -926,7 +948,15 @@ func (w *worker) checkProfile(ctx context.Context, p *store.Engineer) error {
 	if err := w.inForce(ctx, p); err != nil {
 		return err
 	}
-	return w.patient(ctx, func() error { return w.exit(ctx, p) })
+	if err := w.patient(ctx, func() error { return w.exit(ctx, p) }); err != nil {
+		return err
+	}
+	// it may have been replaced meanwhile, and the answers were those of another
+	now, err := w.checked(ctx, p)
+	if err == nil && now.Config != run.Config {
+		err = refuse(http.StatusConflict, "failed", "the core was given another configuration meanwhile")
+	}
+	return err
 }
 
 // inForce returns nil when the core has the stored rules.
@@ -971,8 +1001,7 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 		w.conf = run.Config
 		write := func() error { return w.opened(run) }
 		if err := write(); err != nil { // no reason to cut anyone off
-			e.Logger.Error("the state could not be written", "error", e.scrub(err.Error()))
-			w.owed = write
+			w.owe(write, err)
 		}
 		return nil
 	}
@@ -995,6 +1024,10 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 		}
 		w.at, err = w.gate.openAt(ctx, w.at)
 		if stale = errors.Is(err, backend.ErrStale); err != nil && !stale {
+			// nobody knows whether it is open, and from here on the gate must not look so
+			if _, no := w.shut(ctx); errors.Is(no, errNewer) {
+				return no
+			}
 			return err
 		}
 	}

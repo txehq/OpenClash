@@ -288,6 +288,9 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 		case <-d.dead:
 		}
 	}
+	if p != nil && call == "Profiles.ExitIP" && pl.late%(5*time.Second) == 0 { // replaced while it is asked
+		defer s.replace(p)
+	}
 	hit := func(ctx context.Context) error {
 		d.point("land")
 		return s.hit(d, p, call, instance, func() error { return land(ctx) })
@@ -718,6 +721,28 @@ func (s *storm) crash() {
 		w.over = w.over || w.id == p.id // it may fail for this
 	}
 	s.trace = append(s.trace, fmt.Sprintf("%9.3f CRASH of %s, %d, stays down: %v", time.Since(s.begun).Seconds(), p.name, p.instance, dies))
+}
+
+// replace is procd starting the core again with the working profile while a new one is checked.
+func (s *storm) replace(p *person) {
+	did := false
+	s.router.Edit(func(w *fake.World) {
+		if i := w.Instances[p.instance]; i != nil && i.Running && i.Working != 0 && i.Loaded != i.Working {
+			did = true
+			i.Starts++
+			i.Loaded = i.Working
+		}
+	})
+	if did {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.now++
+		p.reason, p.crashed = s.now, time.Now()
+		for _, w := range s.ops {
+			w.over = w.over || w.id == p.id
+		}
+		s.trace = append(s.trace, fmt.Sprintf("%9.3f REPLACED %s, %d", time.Since(s.begun).Seconds(), p.name, p.instance))
+	}
 }
 
 // everyone is a request that concerns all engineers.
