@@ -173,7 +173,11 @@ begin
                   io.close_write
                   io.read
                end
-               result = IO.popen(['jsonfilter', '-s', answer, '-e', '@.Answer[*].data'], err: File::NULL, &:read).split(/\n+/)
+               result = IO.popen(['jsonfilter', '-e', '@.Answer[*].data'], 'r+', err: File::NULL) do |io|
+                  io.write(answer) rescue nil
+                  io.close_write rescue nil
+                  io.read
+               end.split(/\n+/)
                if result
                   ips_mutex.synchronize do
                      result.each do |ip|

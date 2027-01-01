@@ -6862,7 +6862,7 @@ end
 
 local function fetch_oix_sub(token)
 	write_padded('{"stage":"fetching_sub","text":"' .. luci.i18n.translate("Fetching subscription...") .. '"}')
-	local get_sub = string.format("curl -sL -H 'Content-Type: application/json' -H 'Authorization: Bearer %s' -X POST https://oix-api.dler.io/api/v1/managed/clash", token)
+	local get_sub = string.format("curl -sL -H 'Content-Type: application/json' -H %s -X POST https://oix-api.dler.io/api/v1/managed/clash", UTIL.shellquote("Authorization: Bearer " .. token))
 	local sub_info = SYS.exec(get_sub)
 	if sub_info then sub_info = json.parse(sub_info) end
 	if sub_info and sub_info.ret == 200 then
@@ -6994,7 +6994,7 @@ function oix_logout(oldtoken)
 			fs.unlink("/tmp/oix_info")
 			result = 200
 		else
-			info = SYS.exec(string.format("curl -sL -H 'Content-Type: application/json' -H 'Authorization: Bearer %s' -X POST https://oix-api.dler.io/api/v1/logout", token))
+			info = SYS.exec(string.format("curl -sL -H 'Content-Type: application/json' -H %s -X POST https://oix-api.dler.io/api/v1/logout", UTIL.shellquote("Authorization: Bearer " .. token)))
 			if info then
 				info = json.parse(info)
 			end
@@ -7037,7 +7037,7 @@ function oix_info()
 	local token = fs.uci_get_config("config", "oix_token")
 	path = "/tmp/oix_info"
 	if token then
-		get_info = string.format("curl -sL -H 'Content-Type: application/json' -H 'Authorization: Bearer %s' -X POST https://oix-api.dler.io/api/v1/information -o %s", token, path)
+		get_info = string.format("curl -sL -H 'Content-Type: application/json' -H %s -X POST https://oix-api.dler.io/api/v1/information -o %s", UTIL.shellquote("Authorization: Bearer " .. token), path)
 		if not fs.access(path) then
 			SYS.exec(get_info)
 		else
@@ -7080,7 +7080,7 @@ function oix_checkin()
 	local token = fs.uci_get_config("config", "oix_token")
 	local multiple = fs.uci_get_config("config", "oix_checkin_multiple") or 1
 	if token then
-		info = SYS.exec(string.format("curl -sL -H 'Content-Type: application/json' -H 'Authorization: Bearer %s' -d '{\"multiple\":\"%s\"}' -X POST https://oix-api.dler.io/api/v1/checkin", token, multiple))
+		info = SYS.exec(string.format("curl -sL -H 'Content-Type: application/json' -H %s -d '{\"multiple\":\"%s\"}' -X POST https://oix-api.dler.io/api/v1/checkin", UTIL.shellquote("Authorization: Bearer " .. token), multiple))
 		if info then
 			info = json.parse(info)
 		end
