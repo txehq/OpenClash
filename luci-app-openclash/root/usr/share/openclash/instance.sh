@@ -1,16 +1,22 @@
 #!/bin/sh
 # OpenClash multi-instance names (TXE-12019, docs/multi-instance.md).
 #
-# OC_INSTANCE (1..9, default 1) selects the instance. Instance 1 keeps every upstream
+# OC_INSTANCE (from 1, default 1) selects the instance. Instance 1 keeps every upstream
 # name; instance N gets a "_N" suffix on its UCI package, home dir, init script, logs
 # and temp files, and an "ocN_" prefix on its nftables objects.
 
 [ -n "$OC_INSTANCE_LOADED" ] && [ "$OC_INSTANCE_LOADED" = "${OC_INSTANCE:-1}" ] && return 0 2>/dev/null
 
-case "${OC_INSTANCE:-1}" in
-   [1-9]) ;;
-   *) OC_INSTANCE=1 ;;
-esac
+# An instance number: 1..264, no leading zero (HARD_MAX of openclash_instance.lua). Whether a
+# number from 10 up may run is the configured limit's business (openclash_instance.lua).
+oc_instance_valid() {
+   case "$1" in
+      [1-9]|[1-9][0-9]|[12][0-9][0-9]) [ "$1" -le 264 ] ;;
+      *) return 1 ;;
+   esac
+}
+
+oc_instance_valid "${OC_INSTANCE:-1}" || OC_INSTANCE=1
 OC_INSTANCE=${OC_INSTANCE:-1}
 export OC_INSTANCE
 
@@ -28,6 +34,15 @@ OC_ETC="/etc/openclash${OC_SFX}"
 OC_SHARED_ETC="/etc/openclash"
 OC_INIT="/etc/init.d/openclash${OC_SFX}"
 OC_SERVICE="openclash${OC_SFX}"
+# fwmark and route table: 0x162 + N - 1 for instances 1..9; an instance from 10 up has its own
+# in its UCI file, from the blocks it was added with (TXE-13739)
+if [ "$OC_INSTANCE" -le 9 ]; then
+   OC_ROUTE_TABLE=$((0x162 + OC_INSTANCE - 1))
+   OC_FWMARK=$(printf '0x%x' "$OC_ROUTE_TABLE")
+else
+   OC_ROUTE_TABLE=$(uci -q get "$OC_UCI.config.instance_route_table")
+   OC_FWMARK=$(uci -q get "$OC_UCI.config.instance_fwmark")
+fi
 OC_INSTANCE_LOADED="$OC_INSTANCE"
 export OC_SFX OC_UCI OC_ETC OC_INIT OC_SERVICE OC_NFT_PFX OC_NFT_TAG
 
@@ -37,18 +52,17 @@ OC_INSTANCE_DIRS="config custom overwrite rule_provider proxy_provider history b
 
 # Prints the instance numbers that exist, one per line, instance 1 first.
 oc_instance_list() {
-   local f n
+   local n
    echo 1
-   for f in /etc/config/openclash_[2-9]; do
-      [ -f "$f" ] || continue
-      n=${f##*_}
-      echo "$n"
+   for n in $(ls /etc/config 2>/dev/null | sed -n 's/^openclash_\([1-9][0-9]*\)$/\1/p' | sort -n); do
+      [ "$n" != 1 ] && oc_instance_valid "$n" && echo "$n"
    done
+   return 0
 }
 
 oc_instance_exists() {
    [ "$1" = "1" ] && return 0
-   case "$1" in [2-9]) ;; *) return 1 ;; esac
+   oc_instance_valid "$1" || return 1
    [ -f "/etc/config/openclash_$1" ]
 }
 

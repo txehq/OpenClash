@@ -1,15 +1,20 @@
 #!/bin/sh
 # Adds or removes an OpenClash instance (TXE-12019, docs/multi-instance.md).
-#   openclash_instance.sh add [n]   create instance n (default: the smallest free number)
+#   openclash_instance.sh add [n]   create instance n (default: the smallest free number), up to
+#                                   the instance limit; refused, with the reason, on a clash
 #   openclash_instance.sh remove n  stop and delete instance n (instance 1 cannot be removed)
 #   openclash_instance.sh reset n   back to the defaults of instance n, source CIDRs kept
-#   openclash_instance.sh backup|restore  keep instances 2..9 across a package upgrade
+#   openclash_instance.sh backup|restore  keep the extra instances across a package upgrade
 #   openclash_instance.sh apply-ranges    source CIDRs of every instance to the live firewall,
 #                                         one nft transaction, no restart (ranges.sh)
 #   openclash_instance.sh check-ranges    live rules against a full regeneration, exit 1 on drift
+#   openclash_instance.sh plan n | check n | settings   openclash_instance.lua: what "add n" would
+#                                         give or refuse; why a start of n would be refused; the
+#                                         limit and number blocks (docs/multi-instance.md)
 # add and remove print the instance number on success.
 
 OC_INSTANCE=1
+unset OC_INSTANCE_LOADED # never from the environment: the functions are needed here
 . /usr/share/openclash/instance.sh
 . /usr/share/openclash/ranges.sh
 
@@ -18,6 +23,12 @@ DEFAULT_UCI="/usr/share/openclash/res/default.uci"
 die() {
    echo "$*" >&2
    exit 1
+}
+
+INSTANCE_LUA="/usr/share/openclash/openclash_instance.lua"
+
+extra_instance() {
+   [ "$1" != 1 ] && oc_instance_valid "$1"
 }
 
 install_service() {
@@ -41,10 +52,11 @@ install_service() {
 
 # A fresh UCI file for instance n: the stock file with the defaults of instance n
 # (disabled, own ports and fake-ip range, no router-self proxy or dnsmasq redirect).
-# The source CIDRs given as arguments are kept.
+# The numbers are the key=value lines of "openclash_instance.lua plan n"; the source CIDRs given
+# as further arguments are kept.
 init_uci() {
-   local n="$1" key val cidr
-   shift
+   local n="$1" plan="$2" key val cidr
+   shift 2
    cp -f "$DEFAULT_UCI" "/etc/config/openclash_$n" || die "cannot write /etc/config/openclash_$n"
    chmod 0644 "/etc/config/openclash_$n"
    uci -q batch <<-EOF
@@ -55,7 +67,7 @@ init_uci() {
 	delete openclash_$n.config.instance_src_cidr
 	commit openclash_$n
 	EOF
-   lua /usr/share/openclash/openclash_instance.lua defaults "$n" | while IFS='=' read -r key val; do
+   echo "$plan" | while IFS='=' read -r key val; do
       [ -n "$key" ] && uci -q set "openclash_$n.config.$key=$val"
    done
    uci -q commit "openclash_$n"
@@ -74,14 +86,15 @@ stock_firewall_script() {
 }
 
 reset_instance() {
-   local n="$1" cidrs
-   case "$n" in [2-9]) ;; *) die "reset is for instances 2..9" ;; esac
+   local n="$1" cidrs plan
+   extra_instance "$n" || die "reset is for instances from 2 up"
    [ -f "/etc/config/openclash_$n" ] || die "instance $n does not exist"
    [ -f "$DEFAULT_UCI" ] || die "missing $DEFAULT_UCI"
    cidrs=$(uci -q get "openclash_$n.config.instance_src_cidr")
    uci -q set "openclash_$n.config.enable=0"; uci -q commit "openclash_$n"
    "/etc/init.d/openclash_$n" stop >/dev/null 2>&1
-   init_uci "$n" $cidrs
+   plan=$(lua "$INSTANCE_LUA" plan "$n") || die "$plan"
+   init_uci "$n" "$plan" $cidrs
    mkdir -p "/etc/openclash_$n/custom" "/etc/openclash_$n/overwrite" "/etc/openclash_$n/rule_provider"
    cp -f /usr/share/openclash/backup/openclash_custom* "/etc/openclash_$n/custom/" 2>/dev/null
    cp -f /usr/share/openclash/backup/overwrite/default "/etc/openclash_$n/overwrite/default" 2>/dev/null
@@ -92,13 +105,20 @@ reset_instance() {
 }
 
 add_instance() {
-   local n="$1" home kv key val
-   [ -z "$n" ] && n=$(lua /usr/share/openclash/openclash_instance.lua next) || true
-   case "$n" in [2-9]) ;; *) die "no free instance number (2..9)" ;; esac
+   local n="$1" home plan
+   # one add at a time: two would be given the same numbers
+   mkdir -p /tmp/lock
+   exec 887>"/tmp/lock/openclash_add.lock"
+   flock -x 887
+   if [ -z "$n" ]; then
+      n=$(lua "$INSTANCE_LUA" next) || die "no free instance number up to the instance limit $(lua "$INSTANCE_LUA" settings 2>/dev/null | sed -n 's/^limit=//p')"
+   fi
+   extra_instance "$n" || die "$n is not a number of an extra instance (from 2 up)"
    [ -f "/etc/config/openclash_$n" ] && die "instance $n already exists"
    [ -f "$DEFAULT_UCI" ] || die "missing $DEFAULT_UCI"
 
-   init_uci "$n"
+   plan=$(lua "$INSTANCE_LUA" plan "$n") || die "$plan"
+   init_uci "$n" "$plan"
 
    home="/etc/openclash_$n"
    mkdir -p "$home"
@@ -109,14 +129,19 @@ add_instance() {
    oc_instance_link_shared "$n"
 
    install_service "$n"
-   "/etc/init.d/openclash_$n" enable >/dev/null 2>&1
+   "/etc/init.d/openclash_$n" enable >/dev/null 2>&1 887>&-
    rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* >/dev/null 2>&1
    echo "$n"
 }
 
 remove_instance() {
-   local n="$1"
-   case "$n" in [2-9]) ;; *) die "instance $n cannot be removed" ;; esac
+   local n="$1" f
+   extra_instance "$n" || die "instance $n cannot be removed"
+   # a firewall reload of it in the background ends first (set_firewall_locked in the init script)
+   mkdir -p /tmp/lock
+   exec 884>"/tmp/lock/openclash_$n.rules"
+   flock -x 884
+   export OC_RULES_LOCKED=1
    [ -f "/etc/config/openclash_$n" ] || die "instance $n does not exist"
 
    if [ -e "/etc/init.d/openclash_$n" ]; then
@@ -127,10 +152,16 @@ remove_instance() {
    fi
    sed -i "/#openclash_$n-cron-task/d;/#openclash_$n-overwrite-download/d" /etc/crontabs/root 2>/dev/null
    crontab /etc/crontabs/root >/dev/null 2>&1
-   uci -q delete "firewall.openclash_$n" && uci -q commit firewall
+   mkdir -p /tmp/lock
+   # the lock of set_firewall in the init script
+   (flock -x 885; uci -q delete "firewall.openclash_$n" && uci -q commit firewall) 885>/tmp/lock/openclash_firewall_uci.lock
+   # the UCI file goes last: a remove that was cut short can be run again. [!0-9]: removing 2
+   # leaves the files of 20 alone (TXE-13739)
+   rm -rf "/etc/openclash_$n" "/tmp/openclash_$n" "/tmp/openclash_$n"[!0-9]* "/tmp/yaml_${n}_"*
+   # the rules lock stays: who waits for it must not hold another one than a new instance n
+   for f in "/tmp/lock/openclash_$n"[!0-9]*; do [ "$f" = "/tmp/lock/openclash_$n.rules" ] || rm -rf "$f"; done
    rm -f "/etc/init.d/openclash_$n" "/usr/share/ucitrack/luci-app-openclash_$n.json" "/var/etc/openclash_$n.include" "/lib/upgrade/keep.d/luci-app-openclash_$n"
    rm -f "/etc/config/openclash_$n" "/tmp/.uci/openclash_$n"
-   rm -rf "/etc/openclash_$n" /tmp/openclash_"$n"* /tmp/yaml_"$n"_* /tmp/lock/openclash_"$n"*
    rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* >/dev/null 2>&1
    # instance 1 serves the removed instance's sources again, and drops its exclusions when
    # no other instance is left
@@ -138,15 +169,15 @@ remove_instance() {
    echo "$n"
 }
 
-# Package upgrade (TXE-12019): the prerm/preinst of luci-app-openclash copy every instance
-# 2..9 to $BACKUP, postrm deletes them, and uci-defaults calls "restore" to put them back.
+# Package upgrade (TXE-12019): the prerm/preinst of luci-app-openclash copy every extra
+# instance to $BACKUP, postrm deletes them, and uci-defaults calls "restore" to put them back.
 BACKUP="/tmp/openclash_instances.bak"
 
 backup_instances() {
    local n
    [ -d "$BACKUP" ] && return 0
-   for n in 2 3 4 5 6 7 8 9; do
-      [ -f "/etc/config/openclash_$n" ] || continue
+   [ -f "/etc/config/openclash_instances" ] && mkdir -p "$BACKUP" && cp -f "/etc/config/openclash_instances" "$BACKUP/settings"
+   for n in $(oc_instance_list | sed 1d); do
       mkdir -p "$BACKUP/$n"
       cp -f "/etc/config/openclash_$n" "$BACKUP/$n/uci"
       [ -d "/etc/openclash_$n" ] && cp -a "/etc/openclash_$n" "$BACKUP/$n/home"
@@ -158,8 +189,10 @@ backup_instances() {
 restore_instances() {
    local n
    [ -d "$BACKUP" ] || return 0
-   for n in 2 3 4 5 6 7 8 9; do
-      [ -f "$BACKUP/$n/uci" ] || continue
+   # the instance limit and number blocks (TXE-13739)
+   [ -f "$BACKUP/settings" ] && [ ! -f "/etc/config/openclash_instances" ] && cp -f "$BACKUP/settings" "/etc/config/openclash_instances"
+   for n in $(ls "$BACKUP" | sort -n); do
+      extra_instance "$n" && [ -f "$BACKUP/$n/uci" ] || continue
       [ -f "/etc/config/openclash_$n" ] || cp -f "$BACKUP/$n/uci" "/etc/config/openclash_$n"
       # a hot install deleted nothing: the running instance keeps its home as it is now
       if [ -d "$BACKUP/$n/home" ] && [ "$OC_HOT_INSTALL" != "1" ]; then
@@ -183,5 +216,8 @@ case "$1" in
    restore) restore_instances ;;
    apply-ranges) apply_ranges ;;
    check-ranges) check_ranges ;;
-   *) die "usage: $0 add [n] | remove <n> | reset <n> | backup | restore | apply-ranges | check-ranges" ;;
+   plan|check) extra_instance "$2" || [ "$1:$2" = check:1 ] || die "usage: $0 $1 <n>"
+      exec lua "$INSTANCE_LUA" "$1" "$2" ;;
+   settings) exec lua "$INSTANCE_LUA" settings ;;
+   *) die "usage: $0 add [n] | remove <n> | reset <n> | plan <n> | check <n> | settings | backup | restore | apply-ranges | check-ranges" ;;
 esac

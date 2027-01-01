@@ -44,8 +44,13 @@ core_pids() {
       case "$args" in *" -d $1 -f "*) echo "$p" ;; esac
    done
 }
+# instance 1 and every instance with a UCI file, whatever their number (TXE-13739)
+instances() {
+   echo 1
+   ls /etc/config 2>/dev/null | sed -n 's/^openclash_\([1-9][0-9]*\)$/\1/p' | sort -n
+}
 running=""
-for n in 1 2 3 4 5 6 7 8 9; do
+for n in $(instances); do
    [ "$n" = 1 ] && home=/etc/openclash || home="/etc/openclash_$n"
    pids=$(core_pids "$home")
    [ -n "$pids" ] && running="$running $n:$(echo $pids | tr ' ' ',')"
@@ -55,7 +60,7 @@ done
 # install must not rewrite them, so inode and mtime stay
 stamps() {
    local n home
-   for n in 1 2 3 4 5 6 7 8 9; do
+   for n in $(instances); do
       [ "$n" = 1 ] && home=/etc/openclash || home="/etc/openclash_$n"
       # busybox has no stat applet: inode from ls -i, mtime from date -r
       [ -f "$home/cache.db" ] && echo " $home/cache.db:$(ls -id "$home/cache.db" | awk '{ print $1 }')/$(date -r "$home/cache.db" +%s)"
@@ -80,7 +85,7 @@ if [ -f "$INFO/$PKG.control" ]; then
       [ -f "$INFO/$PKG.$s" ] && cp -p "$INFO/$PKG.$s" "$SAVE/$s.orig"
    done
    # prerm: the backups of the upstream prerm, which uci-defaults of the new package
-   # restores, and those of instances 2..9; no stop
+   # restores, and those of the extra instances; no stop
    cat > "$INFO/$PKG.prerm" <<-'EOF'
 	#!/bin/sh
 	# replaced by openclash_hot_install.sh: back up, do not stop
@@ -91,7 +96,7 @@ if [ -f "$INFO/$PKG.control" ]; then
 		cp -rf "/www/luci-static/resources/openclash/pac" "/tmp/pac" >/dev/null 2>&1
 	fi
 	if [ ! -d "/tmp/openclash_instances.bak" ]; then
-		for n in 2 3 4 5 6 7 8 9; do
+		for n in $(ls /etc/config 2>/dev/null | sed -n 's/^openclash_\([1-9][0-9]*\)$/\1/p'); do
 			[ -f "/etc/config/openclash_$n" ] || continue
 			mkdir -p "/tmp/openclash_instances.bak/$n"
 			cp -f "/etc/config/openclash_$n" "/tmp/openclash_instances.bak/$n/uci"
@@ -115,7 +120,7 @@ cat "$SAVE/opkg.log"
 [ "$enabled1" = 0 ] && [ -x /etc/init.d/openclash ] && /etc/init.d/openclash disable >/dev/null 2>&1
 
 after=""
-for n in 1 2 3 4 5 6 7 8 9; do
+for n in $(instances); do
    [ "$n" = 1 ] && home=/etc/openclash || home="/etc/openclash_$n"
    pids=$(core_pids "$home")
    [ -n "$pids" ] && after="$after $n:$(echo $pids | tr ' ' ',')"

@@ -27,11 +27,11 @@ for img in "$BASE_IMAGE" "$APK_IMAGE"; do
 done
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
    echo "== test host image $IMAGE"
-   docker rm -f oc-vm-provision >/dev/null 2>&1 || true
-   docker run --name oc-vm-provision --label "$LABEL" -v "$VMD/inside/provision.sh:/provision.sh:ro" \
+   docker rm -f "$OC_VM_PREFIX-provision" >/dev/null 2>&1 || true
+   docker run --name "$OC_VM_PREFIX-provision" --label "$LABEL" -v "$VMD/inside/provision.sh:/provision.sh:ro" \
       "$BASE_IMAGE" sh /provision.sh > "$OCVM_DIR/provision.log" 2>&1 || { tail -20 "$OCVM_DIR/provision.log"; exit 1; }
-   docker commit oc-vm-provision "$IMAGE" >/dev/null
-   docker rm oc-vm-provision >/dev/null
+   docker commit "$OC_VM_PREFIX-provision" "$IMAGE" >/dev/null
+   docker rm "$OC_VM_PREFIX-provision" >/dev/null
    created "image $IMAGE"
 fi
 
@@ -53,19 +53,19 @@ if [ ! -f "$OCVM_DIR/id_vm" ]; then
 fi
 
 if [ "$PKGS" = 1 ]; then
-   docker rm -f oc-vm-pkgs >/dev/null 2>&1 || true
-   vmc oc-vm-pkgs
-   docker exec oc-vm-pkgs bash /src/vm/inside/pkgs.sh; rc=$?
-   docker rm -f oc-vm-pkgs >/dev/null
+   docker rm -f "$OC_VM_PREFIX-pkgs" >/dev/null 2>&1 || true
+   vmc "$OC_VM_PREFIX-pkgs"
+   docker exec "$OC_VM_PREFIX-pkgs" bash /src/vm/inside/pkgs.sh; rc=$?
+   docker rm -f "$OC_VM_PREFIX-pkgs" >/dev/null
    exit $rc
 fi
 
 if [ "$REBUILD" = 1 ] || [ ! -f "$OCVM_DIR/base/owrt-stock.img" ]; then
    echo "== stock image"
-   docker rm -f oc-vm-build >/dev/null 2>&1 || true
-   vmc oc-vm-build
-   rc=0; docker exec oc-vm-build bash /src/vm/inside/build-base.sh 2>&1 | tee "$OCVM_DIR/build-base.log" || rc=$?
-   docker rm -f oc-vm-build >/dev/null
+   docker rm -f "$OC_VM_PREFIX-build" >/dev/null 2>&1 || true
+   vmc "$OC_VM_PREFIX-build"
+   rc=0; docker exec "$OC_VM_PREFIX-build" bash /src/vm/inside/build-base.sh 2>&1 | tee "$OCVM_DIR/build-base.log" || rc=$?
+   docker rm -f "$OC_VM_PREFIX-build" >/dev/null
    [ "$rc" = 0 ] && [ -f "$OCVM_DIR/base/owrt-stock.img" ] || { echo "stock image build failed"; exit 1; }
 fi
 echo "ready: $OCVM_DIR/base/owrt-stock.img; run: $(dirname "$0")/run.sh <package.ipk>"

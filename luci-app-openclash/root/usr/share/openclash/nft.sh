@@ -129,10 +129,17 @@ nft()
          oc_nft_fail "cannot map $file"
          return 1
       fi
-      "$OC_NFT_BIN" "$@" -f "$mapped"
+      oc_nft_flush
+      oc_nft_run "$@" -f "$mapped"
       ret=$?
       rm -f "$mapped"
       return $ret
+   fi
+   if [ -n "$OC_NFT_QUEUE" ]; then
+      case "$#:$cmds" in
+         "0:add "*|"0:insert "*|"0:delete "*|"0:flush "*) printf '%s\n' "$cmds" >> "$OC_NFT_QUEUE"; return 0 ;;
+      esac
+      oc_nft_flush
    fi
    if [ -z "$cmds" ]; then
       "$OC_NFT_BIN" "$@"
@@ -141,12 +148,67 @@ nft()
    "$OC_NFT_BIN" "$@" "$(printf '%s\n' "$cmds" | oc_nft_map)"
 }
 
+# Instances from 10 up add and delete their rules in a few transactions (TXE-13739). A single nft
+# call that adds to an interval set reads the whole ruleset first, again each time another process
+# commits: 33 instances starting together, with about 100 calls each, needed over 10 minutes.
+# Between oc_nft_queue and oc_nft_end, nft() collects such commands in a file and applies them
+# before the next call of another kind (list, -f), one instance at a time.
+oc_nft_queue()
+{
+   [ "${OC_INSTANCE:-1}" -ge 10 ] || return 0
+   mkdir -p /tmp/lock
+   OC_NFT_QUEUE="/tmp/openclash${OC_SFX}_nft_queue.$$"
+   : > "$OC_NFT_QUEUE"
+}
+
+oc_nft_end()
+{
+   [ -n "$OC_NFT_QUEUE" ] || return 0
+   oc_nft_flush
+   rm -f "$OC_NFT_QUEUE"
+   OC_NFT_QUEUE=""
+}
+
+# the nft binary, one instance at a time while there is a queue
+oc_nft_run()
+{
+   if [ -z "$OC_NFT_QUEUE" ]; then
+      "$OC_NFT_BIN" "$@"
+      return
+   fi
+   ( flock -x 8; "$OC_NFT_BIN" "$@" ) 8>/tmp/lock/openclash_nft.lock
+}
+
+# applies the queue. A command that nft refuses is left out and the others are applied, as when
+# each ran alone: the init script adds rules for sets that exist only with some settings
+oc_nft_flush()
+{
+   local m="$OC_NFT_QUEUE.batch" out bad line n
+   [ -n "$OC_NFT_QUEUE" ] && [ -s "$OC_NFT_QUEUE" ] || return 0
+   oc_nft_map < "$OC_NFT_QUEUE" > "$m"
+   : > "$OC_NFT_QUEUE"
+   while [ -s "$m" ]; do
+      out=$(oc_nft_run -f "$m" 2>&1) && break
+      bad=$(echo "$out" | sed -n "s|^$m:\\([1-9][0-9]*\\):[^ ]* Error:.*|\\1d|p" | sort -u)
+      # a syntax error can be reported on a later line than its own
+      case "$out" in *"syntax error"*) bad="" ;; esac
+      n=$(wc -l < "$m")
+      [ -z "$bad" ] || sed -i "$bad" "$m"
+      if [ "$(wc -l < "$m")" -ge "$n" ]; then
+         # no line to blame: one by one
+         while read -r line; do oc_nft_run "$line" < /dev/null; done < "$m"
+         break
+      fi
+   done
+   rm -f "$m"
+}
+
 # Filters "nft list" output to the rules of this instance: instance 1 owns the untagged
 # OpenClash rules, instance N the ones tagged "[ocN]".
 oc_nft_own()
 {
    if [ -z "$OC_NFT_TAG" ]; then
-      grep -v '\[oc[2-9]\]'
+      grep -v '\[oc[0-9]*\]'
    else
       grep -F "$OC_NFT_TAG"
    fi

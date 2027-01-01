@@ -7148,7 +7148,7 @@ function action_instances()
 		list[#list + 1] = instance_info(n)
 	end
 	HTTP.prepare_content("application/json")
-	HTTP.write_json({ current = OCI.current(), next_free = OCI.next_free(), instances = list })
+	HTTP.write_json({ current = OCI.current(), next_free = OCI.next_free(OCI.MAX), instances = list })
 end
 
 function action_instance_add()
@@ -7156,8 +7156,12 @@ function action_instance_add()
 		HTTP.status(403, "Forbidden")
 		return
 	end
-	local out = SYS.exec("/usr/share/openclash/openclash_instance.sh add 2>&1")
-	local n = tonumber((out or ""):match("^(%d)%s*$"))
+	-- LuCI adds instances 2..9 only, whatever the limit: the numbers from 10 up belong to the
+	-- program that raised it (TXE-13739)
+	local f = OCI.next_free(OCI.MAX)
+	local out = f and SYS.exec("/usr/share/openclash/openclash_instance.sh add " .. f .. " 2>&1")
+		or "Instances 2 to " .. OCI.MAX .. " all exist already."
+	local n = tonumber((out or ""):match("^(%d+)%s*$"))
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({ result = n and "success" or "error", id = n, message = n and "" or out })
 end

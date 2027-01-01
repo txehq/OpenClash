@@ -14,7 +14,7 @@ module UCI
   # New LuCI resolves the types through ubus, which has no directory argument, so a custom
   # directory would be invisible.
   # UCI package and log names of the instance this runs for (TXE-12019, docs/multi-instance.md)
-  OC_PKG = (ENV['OC_UCI'].to_s =~ /\Aopenclash(_[2-9])?\z/ ? ENV['OC_UCI'] : 'openclash').freeze
+  OC_PKG = (ENV['OC_UCI'].to_s =~ /\Aopenclash(_[1-9][0-9]*)?\z/ ? ENV['OC_UCI'] : 'openclash').freeze
   OC_SFX = OC_PKG.sub('openclash', '').freeze
 
   MAIN_TARGETS = {
