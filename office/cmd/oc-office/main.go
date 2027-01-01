@@ -25,12 +25,16 @@ const usage = `usage: oc-office [-run dir] [-wait] <command>
 
   engineers                        list
   show <id>
-  add <name> <email> [follow]      the subscription link is read from standard input
+  add <name> <email> [follow] [no-wifi]
+                                   the subscription link is read from standard input; no-wifi
+                                   is for wired or tagged devices only
   stop|start|suspend|resume|reload|retry <id>
   follow <id> on|off
   subscription <id>                another link, read from standard input; kept only if it works
-  wifi-password <id>               show it; this works once for each password
+  wifi-password <id>               show it; this works once for each password, or as long as it has
+                                   to be entered in Omada by hand
   wifi-password <id> replace       make a new one
+  wifi-done <id> <step>            what "show" lists as wifi_step was done by hand in Omada
   delete-preview <id>
   delete <id> <name>               the name confirms it
   reload-all
@@ -46,8 +50,9 @@ const usage = `usage: oc-office [-run dir] [-wait] <command>
   op <id>
   log                              the last 90 days
 
-Answers are JSON. With -wait, a command that starts an operation waits for its end.
-Exit status: 0 done, 1 refused or failed, 2 wrong usage.
+Answers are JSON. With -wait, a command that starts an operation waits for its end, but
+not for a person: the state "waiting" means that "show" lists something to do in Omada.
+Exit status: 0 done or waiting, 1 refused or failed, 2 wrong usage.
 `
 
 func main() {
@@ -124,14 +129,21 @@ func request(args []string, stdin io.Reader) (method, path string, body any, err
 		return "POST", id + "/wifi-password/show", nil, nil
 	case cmd == "wifi-password" && len(args) == 2 && args[1] == "replace":
 		return "POST", id + "/wifi-password/replace", nil, nil
+	case cmd == "wifi-done" && len(args) == 2:
+		return "POST", id + "/wifi-step/confirm", map[string]any{"step": args[1]}, nil
 	case cmd == "delete" && len(args) == 2:
 		return "DELETE", id, map[string]any{"confirm_name": args[1]}, nil
 	case cmd == "select" && len(args) == 2:
 		return "PUT", "/v1/control/selections", map[string]any{"group": args[0], "node": args[1]}, nil
-	case cmd == "add" && (len(args) == 2 || len(args) == 3 && args[2] == "follow"):
+	case cmd == "add" && len(args) >= 2:
+		for i, o := range args[2:] {
+			if o != "follow" && o != "no-wifi" || slices.Contains(args[2:][:i], o) {
+				return "", "", nil, wrong
+			}
+		}
 		link, err := input("the subscription link")
 		return "POST", "/v1/engineers", map[string]any{"name": args[0], "email": args[1],
-			"subscription": string(link), "follow": len(args) == 3}, err
+			"subscription": string(link), "follow": slices.Contains(args[2:], "follow"), "wifi": !slices.Contains(args[2:], "no-wifi")}, err
 	case (cmd == "company-rules" || cmd == "office-access") && len(args) == 1 && args[0] == "set":
 		b, err := input("the new list")
 		return "PUT", "/v1/" + cmd, json.RawMessage(b), err

@@ -176,10 +176,22 @@ echo "== fake: the same package on the pretend router"
 vm '/etc/init.d/oc-office stop; sleep 1; cp /usr/sbin/oc-officed /tmp/oc-officed.real
    printf "#!/bin/sh\nexport OC_FAKE_WORLD=/tmp/fake-world.json OC_FAKE_LIVE=1\nexec /tmp/oc-officed-fake \"\$@\"\n" > /usr/sbin/oc-officed
    /etc/init.d/oc-office start'
+check "without the name of the Wi-Fi nobody with a password is added" has 'wifi_name is not set' "echo https://sub.example.net/x | oc-office add alex alex@example.com"
+vm "uci set oc-office.office.wifi_name=Office-Eng; uci commit oc-office; /etc/init.d/oc-office restart; sleep 2"
 check "it starts" until_ok 15 "oc-office engineers"
 add() { vm "echo 'https://sub.example.net/feed/tok3n-Alpha?key=s3cret' | oc-office -wait add $1 $1@example.com"; }
 check "an engineer is set up" add alex
 check "and is online with slot 1" has '"slot": 1' "oc-office engineers"
+
+# the Wi-Fi password by hand: this one is entered and confirmed, and then only entered again
+first() { vm "oc-office engineers | sed -n 's/^ *\"$1\": \"\(.*\)\",*\$/\1/p' | head -1"; }
+alex=$(first id)
+check "what to do in Omada is in the list" has 'Network Config > Profile > PPSK' "oc-office engineers"
+check "it cannot be confirmed before the password was seen" has not_shown "oc-office wifi-done $alex 0-add"
+check "the password is shown for it" has '"password"' "oc-office wifi-password $alex"
+check "the step is there after kill -9" until_ok 30 "{ [ -e /tmp/killed ] || { touch /tmp/killed; kill -9 \$(pidof oc-officed-fake); sleep 2; }; } && oc-office engineers | grep -q '\"do\": \"add\"'"
+check "then it is confirmed" vm "oc-office -wait wifi-done $alex 0-add && ! oc-office engineers | grep -q wifi_step"
+check "a new password waits again, and the old one counts as working" has 'the old Wi-Fi password still works' "oc-office -wait wifi-password $alex replace"
 
 vm "ip link add link eth0 name eth0.402 type vlan id 402"
 check "a live VLAN is refused with its name" has 'VLAN 402 is used by interface eth0.402' "echo https://sub.example.net/x | oc-office add blake blake@example.com"
@@ -228,7 +240,12 @@ check "and the portal's user can still reach its socket" until_ok 15 "$(as ocpor
 echo "== remove"
 vm '/etc/init.d/oc-office stop; sleep 1; cp /usr/sbin/oc-officed /tmp/oc-officed.real
    printf "#!/bin/sh\nexport OC_FAKE_WORLD=/tmp/fake-world.json OC_FAKE_LIVE=1\nexec /tmp/oc-officed-fake \"\$@\"\n" > /usr/sbin/oc-officed; /etc/init.d/oc-office start; sleep 2
-   opkg remove openclash-office' > /work/remove.log 2>&1; rc=$?
+   opkg remove openclash-office' > /work/remove1.log 2>&1; rc=$?
+check "it is not removed while a password may still work on the Wi-Fi" bash -c "[ $rc != 0 ] && grep -q 'oc-401-.*VLAN 401' /work/remove1.log && ! grep -q 'VLAN 402' /work/remove1.log"
+check "but the router is taken down" vm "! grep -qE '\"portal\"|sub.example' /tmp/fake-world.json"
+vm "/etc/init.d/oc-office start; sleep 2"
+check "its removal from Omada is confirmed" vm "oc-office wifi-done $alex 1-remove && sleep 1 && ! oc-office show $alex"
+vm '/etc/init.d/oc-office stop; sleep 1; opkg remove openclash-office' > /work/remove.log 2>&1; rc=$?
 check "the package is removed" [ "$rc" = 0 ]
 check "and has taken down every network, instance and password first" vm "! grep -qE '\"vlan\"|sub.example' /tmp/fake-world.json && ! grep -q '10.40' /tmp/fake-world.json"
 sleep 3

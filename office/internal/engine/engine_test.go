@@ -42,6 +42,7 @@ type rig struct {
 	router *fake.Router
 	live   *live.Static
 	log    *bytes.Buffer
+	byHand bool
 }
 
 // syncBuffer: the engine logs from several goroutines.
@@ -60,14 +61,26 @@ func open(t testing.TB, dir string, start bool) *rig { return openBoot(t, dir, s
 
 func openBoot(t testing.TB, dir string, start bool, boot string) *rig {
 	t.Helper()
+	return openWith(t, dir, start, boot, automatic())
+}
+
+// automatic is a configuration in which the router gives the Wi-Fi passwords to the controller.
+func automatic() config.Config {
+	c := config.Default()
+	c.WiFiByHand, c.WiFiName = false, "Office-Eng"
+	return c
+}
+
+func openWith(t testing.TB, dir string, start bool, boot string, cfg config.Config) *rig {
+	t.Helper()
 	st, err := store.Open(filepath.Join(dir, "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{t: t, st: st, router: fake.New(filepath.Join(dir, "world.json")), live: &live.Static{}, log: &bytes.Buffer{}}
+	r := &rig{t: t, st: st, router: fake.New(filepath.Join(dir, "world.json")), live: &live.Static{}, log: &bytes.Buffer{}, byHand: cfg.WiFiByHand}
 	r.router.AddControl()
 	r.e = engine.New(engine.Options{BootID: boot, Store: st, Log: officelog.Open(filepath.Join(dir, "state", "log.jsonl"), time.Now),
-		Config: config.Default(), Backends: r.router.Backends(), Live: r.live, Now: time.Now,
+		Config: cfg, Backends: r.router.Backends(), Live: r.live, Now: time.Now,
 		Logger: slog.New(slog.NewTextHandler(&syncWriter{b: r.log}, nil))})
 	r.e.PauseLimit = 50 * time.Millisecond
 	if start {
@@ -91,7 +104,11 @@ func (r *rig) create(name string, follow bool) string {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	r.want(op, store.Done)
+	if r.byHand {
+		r.want(op, store.Waiting)
+	} else {
+		r.want(op, store.Done)
+	}
 	return id
 }
 
@@ -212,6 +229,34 @@ var scenarios = map[string]struct{ setup, act func(*rig) }{
 		}
 		r.want(op, store.Done)
 	}},
+	"by_hand_create": {func(r *rig) { r.create("Alex", false) }, func(r *rig) { r.create("Blake", false); r.person() }},
+	"by_hand_replace": {func(r *rig) { r.create("Alex", false); r.person() }, func(r *rig) {
+		op, err := r.e.ReplaceWiFiPassword(r.byName("Alex"), "admin")
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		r.want(op, store.Waiting)
+		r.person()
+	}},
+	"by_hand_suspend": {func(r *rig) { r.create("Alex", false); r.person() }, func(r *rig) {
+		r.want(r.do(r.byName("Alex"), "suspend"), store.Waiting)
+		r.person()
+	}},
+	"by_hand_resume": {func(r *rig) {
+		r.create("Alex", false)
+		r.person()
+		r.want(r.do(r.byName("Alex"), "suspend"), store.Waiting)
+	}, func(r *rig) {
+		r.want(r.do(r.byName("Alex"), "resume"), store.Waiting)
+		r.person()
+	}},
+	"by_hand_delete": {func(r *rig) { r.create("Alex", false); r.person() }, func(r *rig) {
+		r.want(r.do(r.byName("Alex"), "delete"), store.Waiting)
+		r.person()
+		for r.byName("Alex") != "" {
+			time.Sleep(time.Millisecond)
+		}
+	}},
 	"control_profile": {func(r *rig) { r.setControl(link, store.Done) }, func(r *rig) { r.setControl(newLink, store.Done) }},
 	"company_rules": {func(r *rig) { r.create("Alex", false); r.create("Blake", false) }, func(r *rig) {
 		op, err := r.e.SetCompanyRules("admin", 0, rule("c.example.com"))
@@ -247,7 +292,7 @@ func TestCrashChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := open(t, dir, false)
+	r := openWith(t, dir, false, "boot-1", scenarioConfig(name))
 	var count atomic.Int64
 	hook := func(point string) {
 		if count.Add(1) == n {
@@ -269,7 +314,7 @@ func TestKillAtEveryStep(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			base := t.TempDir()
-			r := open(t, base, true)
+			r := openWith(t, base, true, "boot-1", scenarioConfig(name))
 			sc.setup(r)
 			before := len(r.st.Get().Engineers)
 			logged := len(entries(t, r))
@@ -309,15 +354,27 @@ func TestKillAtEveryStep(t *testing.T) {
 // recovered starts a daemon on what the killed one left and checks that the world and the
 // state agree, and that the operation happened once or not at all.
 func recovered(t *testing.T, dir, name string, before, logged int) {
-	r := open(t, dir, true)
+	r := openWith(t, dir, true, "boot-1", scenarioConfig(name))
 	r.idle()
+	if r.byHand { // the steps are still there, and a person can do them
+		r.consistent()
+		r.person()
+		r.idle()
+	}
 	s := r.st.Get()
 	for _, o := range s.Ops {
 		if o.State != store.Done {
 			t.Errorf("operation %s is %s after the restart: %+v", o.Kind, o.State, o.Steps)
 		}
 	}
-	if n := len(entries(t, r)) - logged; n > 1 {
+	keys := map[string]bool{}
+	for _, l := range entries(t, r) {
+		if keys[l.Key] && l.Key != "" {
+			t.Errorf("twice in the log: %+v", l)
+		}
+		keys[l.Key] = true
+	}
+	if n := len(entries(t, r)) - logged; n > 1 && !r.byHand {
 		t.Errorf("%d new log entries for one operation", n)
 	}
 	switch name {
@@ -325,7 +382,7 @@ func recovered(t *testing.T, dir, name string, before, logged int) {
 		if n := len(s.Engineers) - before; n < 0 || n > 1 {
 			t.Errorf("%d new engineers", n)
 		}
-	case "delete":
+	case "delete", "by_hand_delete":
 		if n := before - len(s.Engineers); n < 0 || n > 1 {
 			t.Errorf("%d engineers gone", n)
 		}
@@ -369,20 +426,26 @@ func (r *rig) consistent() {
 				r.t.Errorf("slot %d belongs to %s and %s", eng.Alloc.Slot, id, other)
 			}
 			slots[eng.Alloc.Slot] = id
-			net, inst, wifi := w.Nets[eng.Alloc.CIDR.String()], w.Instances[eng.Alloc.Instance], w.WiFi[id]
-			if net == nil || inst == nil || wifi == nil {
-				r.t.Errorf("%s (%s) lacks a part: %v %v %v", eng.Name, eng.State, net, inst, wifi)
+			if wrong := wifiWrong(w, eng); wrong != "" {
+				r.t.Errorf("%s: %s", eng.Name, wrong)
+			}
+			net, inst := w.Nets[eng.Alloc.CIDR.String()], w.Instances[eng.Alloc.Instance]
+			if eng.State == store.Deleting { // it waits for a person
+				if r.byHand && (net != nil || inst != nil) {
+					r.t.Errorf("%s is deleted, but %v %v", eng.Name, net, inst)
+				}
+				continue
+			}
+			if net == nil || inst == nil {
+				r.t.Errorf("%s (%s) lacks a part: %v %v", eng.Name, eng.State, net, inst)
 				continue
 			}
 			up := eng.State == store.Online
 			if net.Portal != (up || eng.State == store.Stopped) {
 				r.t.Errorf("%s is %s, but portal=%v", eng.Name, eng.State, net.Portal)
 			}
-			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) {
-				r.t.Errorf("%s is %s, but open=%v running=%v wifi=%v", eng.Name, eng.State, net.Open, inst.Running, wifi.Enabled)
-			}
-			if wifi.Enabled && (wifi.Password != eng.WiFiPassword.Reveal() || eng.WiFiPending) {
-				r.t.Errorf("%s: the controller has another Wi-Fi password, or it is not known that it has this one: %v", eng.Name, eng.WiFiPending)
+			if net.Open != up || inst.Running != up {
+				r.t.Errorf("%s is %s, but open=%v running=%v", eng.Name, eng.State, net.Open, inst.Running)
 			}
 			p, err := r.st.LoadRules(id)
 			if err != nil {
@@ -392,8 +455,19 @@ func (r *rig) consistent() {
 				r.t.Errorf("%s runs rules %v, stored are %v and %v", eng.Name, inst.Rules, s.Company.Rules, p.Rules)
 			}
 		}
-		if len(w.Nets) != len(s.Engineers) || len(w.WiFi) != len(s.Engineers) || len(w.Instances) != len(s.Engineers)+1 {
-			r.t.Errorf("left over: %d networks, %d passwords, %d instances for %d engineers", len(w.Nets), len(w.WiFi), len(w.Instances), len(s.Engineers))
+		there := 0
+		for _, eng := range s.Engineers {
+			if !eng.Alloc.Reserved {
+				there++
+			}
+		}
+		if len(w.Nets) != there || len(w.Instances) != there+1 {
+			r.t.Errorf("left over: %d networks, %d instances for %d engineers", len(w.Nets), len(w.Instances), there)
+		}
+		for id := range w.WiFi {
+			if s.Engineers[id] == nil {
+				r.t.Errorf("a Wi-Fi password of nobody is left")
+			}
 		}
 	})
 	left, _ := filepath.Glob(filepath.Join(r.st.Dir(), "rules", "*"))
@@ -846,7 +920,7 @@ func TestSessionsEndAfterEightHours(t *testing.T) {
 	r := open(t, dir, true)
 	r.create("Alex", false)
 	now := time.Now()
-	e := engine.New(engine.Options{Store: r.st, Log: r.e.Log, Config: config.Default(), Backends: r.router.Backends(),
+	e := engine.New(engine.Options{Store: r.st, Log: r.e.Log, Config: automatic(), Backends: r.router.Backends(),
 		Live: r.live, Now: func() time.Time { return now }, Logger: slog.Default()})
 	h, exp, err := e.SignIn(idtoken.Claims{Issuer: "i", Subject: "s", Email: "alex@example.com", EmailVerified: true})
 	if err != nil || exp.Sub(now) > 8*time.Hour {

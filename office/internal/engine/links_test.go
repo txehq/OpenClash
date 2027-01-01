@@ -198,7 +198,7 @@ func TestWiFiPasswordIsShownOnce(t *testing.T) {
 	id := r.create("Alex", false)
 	show := func(code string) string {
 		t.Helper()
-		p, err := r.e.ShowWiFiPassword(id, "admin")
+		p, _, err := r.e.ShowWiFiPassword(id, "admin")
 		if code != "" {
 			wantCode(t, err, code)
 		} else if err != nil || p == "" {
@@ -488,13 +488,13 @@ func TestShownPasswordIsAlwaysLogged(t *testing.T) {
 	if err := errors.Join(os.Remove(log), os.Mkdir(log, 0o700)); err != nil {
 		t.Fatal(err)
 	}
-	if p, err := r.e.ShowWiFiPassword(id, "admin"); err == nil || p != "" {
+	if p, _, err := r.e.ShowWiFiPassword(id, "admin"); err == nil || p != "" {
 		t.Error("it was shown")
 	}
 	if err := os.Remove(log); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.e.ShowWiFiPassword(id, "admin"); err != nil {
+	if _, _, err := r.e.ShowWiFiPassword(id, "admin"); err != nil {
 		t.Errorf("it is lost: %v", err)
 	}
 }

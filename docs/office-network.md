@@ -109,7 +109,9 @@ The portal's own section is [below](#portal).
 - Port 53, TCP and UDP, goes to the engineer's own instance. Other DNS services are not involved.
   The portal's name resolves there to the router, outside fake-IP.
 - Wi-Fi: one network name with a private password for each person, which leads to their VLAN. The
-  router asks the Wi-Fi controller for it; a guided manual step is the fallback.
+  router gives it to the Wi-Fi controller, or shows an administrator what to enter there
+  ([Wi-Fi passwords by hand](#wi-fi-passwords-by-hand)). An engineer with wired or tagged devices
+  only needs none.
 - An administrator can see a password once, and after that only replace it. A replaced password may
   be known to others, so the daemon repeats the change until the controller has it, and the new one
   can't be seen before. For someone suspended it waits until they are resumed.
@@ -244,12 +246,13 @@ with `{"op":"<id>"}`.
 | | |
 |---|---|
 | `GET /v1/engineers`, `GET /v1/engineers/{id}` | |
-| `POST /v1/engineers` | `{name,email,subscription,follow}`; answers `{op,id}` |
+| `POST /v1/engineers` | `{name,email,subscription,follow,wifi?}`; answers `{op,id}`. `wifi` is true when absent; false is for wired or tagged devices only |
 | `POST /v1/engineers/{id}/{stop,start,suspend,resume,reload,retry}` | |
 | `PUT /v1/engineers/{id}/follow` | `{follow}` |
 | `PUT /v1/engineers/{id}/subscription` | `{subscription}`; stored once it has passed the checks |
-| `POST /v1/engineers/{id}/wifi-password/show` | answers `{password}`, once for each password |
-| `POST /v1/engineers/{id}/wifi-password/replace` | makes a new one |
+| `POST /v1/engineers/{id}/wifi-password/show` | answers `{password}`, once for each password; by hand `{password,step}`, as long as it has to be entered |
+| `POST /v1/engineers/{id}/wifi-password/replace` | makes a new one; who had none gets one |
+| `POST /v1/engineers/{id}/wifi-step/confirm` | `{step}`: a person has done the step with this `id` in Omada. Answers `{op}` when an operation waited for it |
 | `GET /v1/engineers/{id}/delete-preview` | what goes and what stays |
 | `DELETE /v1/engineers/{id}` | `{confirm_name}` |
 | `GET /v1/control` | `{state,exit_ip,fault}`; the state is `not_set_up`, `online` or `unhealthy` |
@@ -266,8 +269,14 @@ with `{"op":"<id>"}`.
 
 A caller may name the administrator for the log in the header `X-Office-Actor`. The subscription
 link is never returned. The Wi-Fi password is returned by `show` only; an engineer's
-`wifi_password` says `pending` (the controller does not have it yet), `ready` or `shown`. Each
+`wifi_password` says `pending` (the controller does not have it yet), `ready`, `shown` or `none`. Each
 `show` is in the 90-day log, without the password.
+
+`wifi_step` of an engineer is what a person has to do in Omada, and absent when there is nothing:
+`{id,do,wifi_name,vlan,entry,until,todo,confirm}`. `do` is `add`, `replace` or `remove`, `until` says
+what is so as long as it is not confirmed, `todo` is the list of steps and `confirm` the text of the
+button. The state of an operation, and of a step in it, can be `waiting`: the router's part is done and
+a person has to do theirs.
 
 `devices` of an engineer is the number of connected devices. It is absent when that is not known.
 
@@ -308,7 +317,8 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
   up yet are blocked. Going down never waits, and only what was decided last can go up.
 - Stop: no internet; the Wi-Fi password stays; the portal shows and changes nothing. Keycloak
   cannot be reached either, so this is for those who are signed in already.
-- Suspend: no internet, Wi-Fi password off, portal blocked, data kept.
+- Suspend: no internet, Wi-Fi password off, portal blocked, data kept. By hand, the password works
+  until a person has removed it; internet and portal do not wait for that.
 - Delete: block traffic and close connections, end sessions, delete the Wi-Fi password, erase
   files, release the slot. Where nothing was made yet, nothing of the router is touched. A failed step leaves the person blocked and the slot reserved until a
   retry succeeds. The sign-in account and shared settings are never deleted.
@@ -320,11 +330,73 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
 - What stays after a deletion is a log for 90 days: who, by whom, when, the action and its result.
   No link, password, rule or profile.
 
+## Wi-Fi passwords by hand
+
+`wifi_passwords` is `manual` (the default) or `automatic`, and `wifi_name` is the network name the
+passwords are for. By hand, the router never talks to the Wi-Fi controller. It says what to do in
+Omada and waits until an administrator confirms it. The list of engineers and the page of the engineer
+show the step, and so does `oc-office show <id>`; `oc-office wifi-done <id> <step>` confirms it.
+
+| | The router does at once | A person does in Omada | Until that is confirmed |
+|---|---|---|---|
+| Setup | everything, and opens the network | adds the entry | the password counts as not there |
+| Suspend | blocks internet and portal | deletes the entry | the password still works on the Wi-Fi |
+| Resume | opens the network | adds the entry again, with the same password | the password counts as not there |
+| Replace | makes a new password | changes the entry | the old password still works |
+| Delete | blocks, erases everything | deletes the entry | the password still works, and the slot and its VLAN are not given out again |
+
+- **The network opens before the password is confirmed.** Without the password nobody can get into that
+  VLAN over Wi-Fi, so waiting would protect nothing. It lets wired and tagged devices start, and the
+  exit address and the rules are checked before anybody touches Omada.
+- **A step that waits is not running and not failed.** It holds nothing, survives a restart, and only
+  its own engineer waits for it. They can still be stopped, suspended or deleted, and everyone else
+  goes on.
+- **What nobody has seen is not in Omada.** The daemon shows the password only for the step that needs
+  it, and remembers that it did. Before that, a suspend or a deletion has nothing to wait for, and the
+  step cannot be confirmed. Afterwards the password counts as being there until somebody confirms that
+  it was removed.
+- **A confirmation is for one step.** When the password was replaced or the engineer suspended since the
+  page was opened, it is refused.
+- Every showing and every confirmation is in the 90-day log, without the password.
+
+The entry is called `oc-<vlan>-<six characters>`. It is the same in both ways, and a later engineer
+with the same VLAN has another.
+
+**Changing the setting** takes effect when the service restarts.
+
+- From automatic to by hand always works, also when the controller does not answer. A password the
+  controller had stays as it is. Where a change was not finished, and for everyone suspended, there is
+  a step.
+- From by hand to automatic an engineer changes only when Omada surely has nothing of theirs: nobody
+  has seen the password, or its removal was confirmed. An entry that a person made could have another
+  name, and then the router could neither change nor remove it. Everyone else stays by hand. To
+  change them, suspend them, remove the entry, confirm, and resume.
+- A version that cannot reach the controller refuses `automatic`: preflight says so, passwords go on by
+  hand, and nobody is added until the setting is changed.
+
+**In Omada**, the steps use the words of its documentation for PPSK without RADIUS: "How to
+Configure PPSK Without RADIUS Using PPSK Profile on Omada Controller v6.1" and the release notes of
+6.4.0.53. Set up once: a PPSK profile (Network Config > Profile > PPSK) and the network name (Network
+Config > Network Settings > WLAN) with the security PPSK without RADIUS and that profile. It works on
+2.4 and 5 GHz, not on 6 GHz. An entry has a name, a passphrase and a VLAN Assignment. The documentation
+has no way to turn one off, so a suspend deletes it.
+
+Not checked on a real controller:
+
+- the exact words of 6.4 for editing an entry and saving the profile, for which only the guide of 6.1
+  was found;
+- whether a device that is connected stays so after its entry was changed or deleted. The steps
+  therefore say to disconnect the devices on that VLAN under Clients;
+- whether a PPSK profile may be empty, which it is before the first engineer and after the last.
+
 ## Turning it on and removing it
 
 `oc-office preflight --offline` lists what stands in the way before anything is turned on. It needs no
 daemon and changes nothing. `oc-office preflight` asks the daemon the same, which runs when
 `oc-office.office.enabled` is 1 and changes nothing by itself. Removing the package first takes
 down every engineer's network, instance and Wi-Fi password, then erases the state. If that fails
-the package stays, so that no network is left without the program that knows it. An upgrade keeps
+the package stays, so that no network is left without the program that knows it. It also stays while a
+password that was entered by hand may still work: after another installation its VLAN could belong to
+somebody else. The router is taken down by then, and the message names the entries. Remove them in
+Omada, start the office network, confirm each, and remove the package again. An upgrade keeps
 the state.

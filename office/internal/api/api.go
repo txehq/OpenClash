@@ -34,7 +34,9 @@ func answer(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	if v != nil {
-		_ = json.NewEncoder(w).Encode(v)
+		out := json.NewEncoder(w)
+		out.SetEscapeHTML(false) // nothing puts this into a page as it is, and people read it on the command line
+		_ = out.Encode(v)
 	}
 }
 

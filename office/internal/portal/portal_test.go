@@ -186,7 +186,7 @@ func newRig(t *testing.T) *rig {
 		t.Fatal(err)
 	}
 	cfg := config.Default()
-	cfg.Issuer, cfg.ClientID = r.idp.URL, "office"
+	cfg.Issuer, cfg.ClientID, cfg.WiFiName = r.idp.URL, "office", "Office-Eng"
 	r.router = fake.New("")
 	r.router.AddControl()
 	r.engine = engine.New(engine.Options{Store: r.st, Log: officelog.Open(filepath.Join(r.dir, "log"), time.Now), Config: cfg,

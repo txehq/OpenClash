@@ -106,7 +106,7 @@ type Engine struct {
 
 func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
+	return &Engine{Options: o.settled(), Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
 		places: make(chan struct{}, atOnce), access: access{wake: make(chan struct{}, 1)}, control: control{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, turns: map[string]chan struct{}{}, taken: map[string]bool{},
 		RetryEvery: time.Minute, CheckEvery: time.Minute, StepTimeout: 2 * time.Minute, PauseLimit: 10 * time.Second, Hook: func(string) {}}
 }
@@ -268,7 +268,7 @@ func (e *Engine) addOp(s *store.State, op *store.Op) {
 		needed[eng.LastOp] = true
 	}
 	for id, o := range s.Ops {
-		if o.State == store.Running || e.Now().Sub(o.Ended) < keepOps || needed[id] && o.State != store.Done {
+		if o.State == store.Running || o.State == store.Waiting || e.Now().Sub(o.Ended) < keepOps || needed[id] && o.State != store.Done {
 			continue
 		}
 		delete(s.Ops, id)
@@ -342,6 +342,9 @@ func (e *Engine) begin(engineer, name, by string, link secret.Text, change func(
 		}
 		if k.during != "" {
 			eng.State = k.during
+		}
+		if k.during == store.Suspended || k.during == store.Deleting || name == replaceWiFi && eng.State != store.Suspended {
+			e.turnOver(s, eng, op)
 		}
 		// a follow change must not hide a failed operation that still waits for its retry
 		last := s.Ops[eng.LastOp]
@@ -419,7 +422,7 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 	}
 	// what is retried is decided again below, in the write that accepts it
 	last := s.Ops[eng.LastOp]
-	if last == nil || last.State == store.Done {
+	if last == nil || last.State == store.Done || last.State == store.Waiting {
 		switch {
 		case eng.State == store.Online && eng.Fault != "":
 			return e.Begin(engineer, "reload", by, nil)
@@ -571,7 +574,7 @@ func (e *Engine) finish(id string, fn func(*store.State, *store.Op)) error {
 		fn(s, o)
 		o.Ended = e.Now().UTC()
 		o.Company, o.Access, o.Selection = nil, nil, nil
-		if o.State == store.Done || o.Engineer == "" { // an engineer's can be retried
+		if o.State == store.Done || o.State == store.Waiting || o.Engineer == "" { // an engineer's can be retried
 			o.Link = ""
 		}
 		entry.Result, entry.Key = o.State, fmt.Sprintf("%s/%d/%s", o.ID, o.Attempt, o.State)
@@ -595,6 +598,7 @@ func (e *Engine) Preflight(ctx context.Context) []config.Problem {
 func PreflightOffline(ctx context.Context, o Options, s *store.State) []config.Problem {
 	ctx, cancel := context.WithTimeout(ctx, readLimit)
 	defer cancel()
+	o = o.settled()
 	return preflight(ctx, o, s, o.Live.Snapshot)
 }
 
@@ -605,6 +609,9 @@ func preflight(ctx context.Context, o Options, s *store.State, snapshot func(con
 	}
 	if o.Config.Issuer == "" || o.Config.ClientID == "" {
 		out = append(out, config.Problem{Code: "config", Field: "issuer", Message: "issuer and client_id are not set: nobody can sign in to the portal"})
+	}
+	if o.Config.WiFiByHand && o.Config.WiFiName == "" {
+		out = append(out, config.Problem{Code: "config", Field: "wifi_name", Message: noName + ": only engineers without Wi-Fi can be added"})
 	}
 	snap, err := snapshot(ctx)
 	if err != nil {
