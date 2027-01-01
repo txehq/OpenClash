@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/txehq/OpenClash/office/internal/uci"
 )
@@ -33,6 +35,12 @@ type Config struct {
 	FakeIPPrefix int
 	Issuer       string
 	ClientID     string
+	// PortalHost is the portal's name, in lower case: each engineer's core answers it with the
+	// engineer's gateway address. Empty: there is none.
+	PortalHost string
+	// DNS are the servers the engineers' cores ask: 192.0.2.53, 192.0.2.53:5353,
+	// tls://192.0.2.53 or https://192.0.2.53/dns-query. Empty: those of the router's own uplink.
+	DNS []string
 }
 
 // Default is the configuration of an empty file.
@@ -110,6 +118,20 @@ func Load(path string) (Config, []Problem, error) {
 			bad("issuer", "issuer must be an https address")
 			c.Issuer = ""
 		}
+		if v := strings.ToLower(s.Get("portal_host", "")); v != "" {
+			if goodHost(v) {
+				c.PortalHost = v
+			} else {
+				bad("portal_host", "portal_host must be a full name such as office.example.com")
+			}
+		}
+		for _, v := range s.Values("dns") {
+			if _, ok := dnsAddr(v); !ok {
+				bad("dns", "dns entries must be 192.0.2.53, 192.0.2.53:5353, tls://192.0.2.53 or https://192.0.2.53/dns-query, not an address of the router itself")
+				continue
+			}
+			c.DNS = append(c.DNS, v)
+		}
 	}
 	return c, append(problems, c.check()...), nil
 }
@@ -121,6 +143,44 @@ func goodIssuer(s string) bool {
 		return false
 	}
 	return u.Scheme == "https" || u.Scheme == "http" && u.Hostname() == "127.0.0.1"
+}
+
+var label = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// goodHost wants a name of two labels or more; the last one is not a number, so it is no address.
+func goodHost(s string) bool {
+	labels := strings.Split(s, ".")
+	for _, l := range labels {
+		if !label.MatchString(l) {
+			return false
+		}
+	}
+	_, err := strconv.Atoi(labels[len(labels)-1])
+	return len(s) <= 253 && len(labels) > 1 && err != nil
+}
+
+// dnsAddr gives the address of a DNS server. It must be written as an address, a name would
+// need another DNS server first; and not as a loopback one, where the router's own dnsmasq may
+// answer with another instance's fake addresses.
+func dnsAddr(s string) (netip.Addr, bool) {
+	host := s
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" && u.Scheme != "tls" ||
+			u.Scheme == "tls" && u.Path != "" || strings.ContainsAny(s, "#& \t\r\n") {
+			return netip.Addr{}, false
+		}
+		host = u.Host
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		p, err := netip.ParseAddrPort(host)
+		if err != nil || p.Port() == 0 {
+			return netip.Addr{}, false
+		}
+		a = p.Addr()
+	}
+	return a, a.Is4() && !a.IsLoopback() && !a.IsUnspecified() && !a.IsMulticast() && a != netip.AddrFrom4([4]byte{255, 255, 255, 255})
 }
 
 // check finds values that do not fit together.
@@ -137,6 +197,14 @@ func (c Config) check() []Problem {
 	}
 	if top := c.PortBase + 10*(c.MaxEngineers+1); top > 65536 {
 		bad("port_base", "%d engineers from port %d do not fit below port 65536", c.MaxEngineers, c.PortBase)
+	}
+	for _, v := range c.DNS {
+		a, _ := dnsAddr(v)
+		for _, p := range append([]netip.Prefix{c.CIDRBase}, c.FakeIPPools...) {
+			if p.Contains(a) {
+				bad("dns", "the DNS server %s is inside %s, which the engineers' networks use", a, p)
+			}
+		}
 	}
 	for i, p := range c.FakeIPPools {
 		if p.Bits() > c.FakeIPPrefix {
