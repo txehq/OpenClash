@@ -66,27 +66,27 @@ EOF
                     -H "X-Age-Public-Key: ${SECRET_KEY}" \
                     -H "$ETAG_HEADER" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
             elif [ -n "$SECRET_KEY" ]; then
                 curl -# -L --connect-timeout 30 -m 180 --speed-time 30 --speed-limit 1 --retry 2 \
                     -D "$HEADER_TMP" \
                     -H "User-Agent: ${DOWNLOAD_UA}" \
                     -H "X-Age-Public-Key: ${SECRET_KEY}" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
             elif [ -n "$ETAG_HEADER" ]; then
                 curl -# -L --connect-timeout 30 -m 180 --speed-time 30 --speed-limit 1 --retry 2 \
                     -D "$HEADER_TMP" \
                     -H "User-Agent: ${DOWNLOAD_UA}" \
                     -H "$ETAG_HEADER" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
             else
                 curl -# -L --connect-timeout 30 -m 180 --speed-time 30 --speed-limit 1 --retry 2 \
                     -D "$HEADER_TMP" \
                     -H "User-Agent: ${DOWNLOAD_UA}" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>"$TEMP_LOG"
             fi
             echo $? > "${TEMP_LOG}.exit"
         ) &
@@ -149,27 +149,27 @@ EOF
                     -H "X-Age-Public-Key: ${SECRET_KEY}" \
                     -H "$ETAG_HEADER" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
             elif [ -n "$SECRET_KEY" ]; then
                 CURL_OUTPUT=$(curl -w "\n%{http_code}" -SsL --connect-timeout 30 -m 180 --speed-time 30 --speed-limit 1 --retry 2 \
                     -D "$HEADER_TMP" \
                     -H "User-Agent: ${DOWNLOAD_UA}" \
                     -H "X-Age-Public-Key: ${SECRET_KEY}" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
             elif [ -n "$ETAG_HEADER" ]; then
                 CURL_OUTPUT=$(curl -w "\n%{http_code}" -SsL --connect-timeout 30 -m 180 --speed-time 30 --speed-limit 1 --retry 2 \
                     -D "$HEADER_TMP" \
                     -H "User-Agent: ${DOWNLOAD_UA}" \
                     -H "$ETAG_HEADER" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
             else
                 CURL_OUTPUT=$(curl -w "\n%{http_code}" -SsL --connect-timeout 30 -m 180 --speed-time 30 --speed-limit 1 --retry 2 \
                     -D "$HEADER_TMP" \
                     -H "User-Agent: ${DOWNLOAD_UA}" \
                     "$@" \
-                    "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
+                    --url "$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)
             fi
             EXIR_CODE=$?
             HTTP_CODE=$(echo "$CURL_OUTPUT" | tail -n1)
