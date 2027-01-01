@@ -61,6 +61,8 @@ module YAML
 					if decrypted && !decrypted.empty? && !decrypted.include?("BEGIN AGE ENCRYPTED FILE")
 						return fix_and_load(decrypted, *args, **kwargs)
 					end
+				rescue TagNotAllowed
+					raise
 				rescue => e
 					last_error = e.message
 				end

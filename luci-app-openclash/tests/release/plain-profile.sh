@@ -60,6 +60,14 @@ for form in tag short-id; do
    check "p03 a tag for another kind of object is refused ($form)" refused "$got"
 done
 
+# an encrypted profile; the core and its keys are stood in for
+printf 'BEGIN AGE ENCRYPTED FILE\n' > "$D/age.yaml"
+check "p03 a tag for another kind of object is refused (encrypted)" refused \
+   "$(PLAIN=$D/tag.yaml load '
+      def YAML.find_age_keys_for_filename(_) { publics: [], secrets: ["test"] } end
+      def YAML.decrypt_content_with_secret(_, _) File.read(ENV["PLAIN"]) end
+      begin; YAML.load_file(ARGV[0]); puts "loaded"; rescue => e; puts e.is_a?(YAML::TagNotAllowed) ? "refused" : e.message; end' "$D/age.yaml")"
+
 # the two checks as installed, on copies: <file the function is in> <its name>
 body() { sed -n "/^$2()/,/^}/p" "$1"; }
 (
