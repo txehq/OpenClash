@@ -1,0 +1,15 @@
+{
+	"openclash-office": {
+		"description": "Manage the office network: engineers, control, company rules",
+		"read": {
+			"openclash-office": {
+				"daemon": [ "read" ]
+			}
+		},
+		"write": {
+			"openclash-office": {
+				"daemon": [ "write" ]
+			}
+		}
+	}
+}
