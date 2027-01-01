@@ -484,13 +484,16 @@ func TestTooManySignIns(t *testing.T) {
 	r.add("alex", "Alex")
 	in := func(i int) *page {
 		b := r.browser() // each from a network of its own, or the portal's own limit comes first
-		b.c.Transport.(*http.Transport).DialContext = func(ctx context.Context, n, _ string) (net.Conn, error) {
+		b.c.Transport.(*http.Transport).DialContext = func(ctx context.Context, n, addr string) (net.Conn, error) {
+			if addr != "network.example.com:443" { // the sign-in service
+				return (&net.Dialer{}).DialContext(ctx, n, addr)
+			}
 			return (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, byte(i), 1)}}).DialContext(ctx, n, r.addr)
 		}
 		return b.signIn("alex")
 	}
 	for i := range 20 {
-		in(i + 1).want(t, 200)
+		in(i+1).want(t, 200)
 	}
 	in(21).want(t, 429, "Too many sign-ins with this account", "Your rules stay as they are. Try again in an hour.")
 }

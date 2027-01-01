@@ -145,6 +145,7 @@ sleep 6
 check "a replaced certificate is used" bash -c "ip netns exec ocA openssl s_client -connect 10.40.1.1:443 -servername network.example.com </dev/null 2>/dev/null | grep -i 'subject.*second'"
 check "without a restart" has "$(cat /work/portal.pid)" "pidof oc-portal"
 check "it listens on the engineers' addresses only" vm "netstat -lntp | grep oc-portal | awk '{print \$4}' | grep -vE '^10\.40\.([1-9]|[12][0-9]|3[01])\.1:(19443|19080)\$' | { ! grep .; } && [ \$(netstat -lntp | grep -c oc-portal) = 62 ]"
+check "its ports are not taken for another program's" bash -c "! grep -q portal.port <<< \"\$1\"" _ "$(vm "oc-office preflight" 2>&1)"
 check "it has no capability" has "CapEff:	0000000000000000" "cat /proc/\$(pidof oc-portal)/status"
 check "and can get none back" has "CapPrm:	0000000000000000" "cat /proc/\$(pidof oc-portal)/status"
 vm "cd /proc/\$(pidof oc-portal)/root && find . -xdev | sort; echo; find . -type f -o -type s | sort" > /work/sees 2>&1
