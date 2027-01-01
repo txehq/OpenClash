@@ -75,6 +75,27 @@ define Package/$(PKG_NAME)/conffiles
 endef
 
 define Package/$(PKG_NAME)/preinst
+#! /bin/sh
+	# TXE-13744: openclash_hot_install.sh has checked the space and kept the settings
+	[ "$$OC_HOT_INSTALL" = 1 ] && exit 0
+	# refuse <reason>: an upgrade with plain opkg stops here, before the installed version's postrm
+	# deletes the settings. Its prerm may have stopped OpenClash already: start it again after opkg
+	refuse() {
+		echo "luci-app-openclash: upgrade refused, nothing was deleted: $$1" >&2
+		rm -rf /tmp/openclash.bak /tmp/openclash /tmp/openclash_ui /tmp/pac /tmp/openclash_instances.bak
+		(while pidof opkg >/dev/null; do sleep 1; done
+		for s in /etc/init.d/openclash /etc/init.d/openclash_[1-9]*; do [ -x "$$s" ] && "$$s" enabled && "$$s" start; done) </dev/null >/dev/null 2>&1 &
+		exit 1
+	}
+	if [ "$$PKG_UPGRADE" = 1 ] && [ -f /etc/config/openclash ] && [ ! -f /etc/uci-defaults/luci-openclash ]; then
+		# Installed-Size is that of the compressed files, about a third of what they take
+		need=$$(awk '/^Installed-Size:/ { print int($$2 * 3 / 1024) }' "$${0%/*}/control" 2>/dev/null)
+		had=$$(sed "s#^#$$([ ! -d /overlay/upper ] || echo /overlay/upper)#" /usr/lib/opkg/info/luci-app-openclash.list 2>/dev/null | tr '\n' '\0' | xargs -0 ls -lnd 2>/dev/null | awk '{ n += $$5 } END { print int(n / 1024) }')
+		free=$$(df -kP /etc | awk 'END { print $$(NF-2) + 0 }')
+		[ "$$((free + $${had:-0}))" -ge "$$(($${need:-0} + 4096))" ] || refuse "not enough space on the disk: $$free kB free"
+		# the prerm of this version has kept them on the disk
+		[ -f /etc/openclash.keep/complete ] && exit 0
+	fi
 #!/bin/sh
 	# instances 2..9 (TXE-12019): postrm deletes them, uci-defaults restores this copy
 	if [ ! -d "/tmp/openclash_instances.bak" ]; then
@@ -92,6 +113,17 @@ define Package/$(PKG_NAME)/preinst
 		cp -rf "/usr/share/openclash/ui" "/tmp/openclash_ui" >/dev/null 2>&1
 		cp -rf "/www/luci-static/resources/openclash/pac" "/tmp/pac" >/dev/null 2>&1
 	fi
+	# TXE-13744: the installed version's prerm, or the lines above, copied to /tmp without looking
+	# whether it fitted. After this its postrm deletes the originals
+	if [ "$$PKG_UPGRADE" = 1 ] && [ -f /etc/config/openclash ] && [ ! -f /etc/uci-defaults/luci-openclash ]; then
+		sizes() { (cd "$$1" 2>/dev/null && find . -type f ! -name 'cache.db*' -exec ls -ln {} + | awk '{ print $$5, $$9 }' | sort); }
+		cmp -s /etc/config/openclash /tmp/openclash.bak && [ "$$(sizes /etc/openclash)" = "$$(sizes /tmp/openclash)" ] || refuse "the settings could not be copied to /tmp"
+		for c in /etc/config/openclash_*; do
+			n=$${c##*_}
+			[ -f "$$c" ] && [ "$$n" -gt 1 ] 2>/dev/null || continue
+			cmp -s "$$c" "/tmp/openclash_instances.bak/$$n/uci" && [ "$$(sizes "/etc/openclash_$$n")" = "$$(sizes "/tmp/openclash_instances.bak/$$n/home")" ] || refuse "the settings of instance $$n could not be copied to /tmp"
+		done
+	fi
 	exit 0
 endef
 
@@ -101,6 +133,14 @@ define Package/$(PKG_NAME)/postinst
 endef
 
 define Package/$(PKG_NAME)/prerm
+#! /bin/sh
+	# TXE-13744: an upgrade with plain opkg keeps the settings on the disk, and postrm deletes
+	# nothing. Without room for that it is refused
+	if [ "$$PKG_UPGRADE" = 1 ] && [ -f /usr/share/openclash/openclash_hot_install.sh ]; then
+		sh /usr/share/openclash/openclash_hot_install.sh --keep && exit 0
+		(while pidof opkg >/dev/null; do sleep 1; done; /etc/init.d/openclash enabled && /etc/init.d/openclash start) </dev/null >/dev/null 2>&1 &
+		exit 1
+	fi
 #!/bin/sh
 	# instances 2..9 (TXE-12019): postrm deletes them, uci-defaults restores this copy
 	if [ ! -d "/tmp/openclash_instances.bak" ]; then
@@ -127,6 +167,9 @@ endef
 
 define Package/$(PKG_NAME)/postrm
 #!/bin/sh
+	# TXE-13744: an upgrade: uci-defaults of the new version puts the settings back
+	[ "$$PKG_UPGRADE" = 1 ] && [ -f /etc/openclash.keep/complete ] && exit 0
+	rm -rf /etc/openclash.keep
 	DEFAULT_DNSMASQ_CFGID="$$(uci -q show "dhcp.@dnsmasq[0]" | awk 'NR==1 {split($0, conf, /[.=]/); print conf[2]}' 2>/dev/null)"
 	if [ -f "/tmp/etc/dnsmasq.conf.$DEFAULT_DNSMASQ_CFGID" ]; then
 	   DNSMASQ_CONF_DIR="$$(awk -F '=' '/^conf-dir=/ {print $2}' "/tmp/etc/dnsmasq.conf.$DEFAULT_DNSMASQ_CFGID" 2>/dev/null)"

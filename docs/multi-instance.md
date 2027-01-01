@@ -274,19 +274,32 @@ tar -xzOf luci-app-openclash.ipk ./data.tar.gz \
 sh /tmp/oc-hot.sh luci-app-openclash.ipk
 ```
 
-It writes down every running core's pid and the inode and mtime of every
-instance's `cache.db`, replaces the installed package's `prerm` and `postrm` with
-ones that only take backups and delete nothing, and runs
-`opkg install --force-reinstall` with `OC_HOT_INSTALL=1`. With it, the new
-`uci-defaults` restores only the files opkg wrote anew, the package's own files
-under `/etc/openclash` (custom lists, overwrite modules, data files) and
-`/etc/config/openclash`, each by rename, leaves every other file and the homes of
-instances 2..9 as they are (nothing rolls back, no open file is rewritten), and
-restarts nothing. Afterwards the helper checks that every core kept its pid and
-every `cache.db` its inode and mtime, and exits 1 if not (a core that writes its
-`cache.db` during the install also trips it: check again). No nft rule of any instance is
-touched; LuCI (uhttpd) is restarted. With no core running it is a plain
-`opkg install --force-reinstall`.
+The same command upgrades and rolls back. In order:
+
+1. **Check.** The package is read to its end, then the free space on the disk, in `/tmp` and
+   in memory is compared with what the install needs at its worst moment, and opkg is asked
+   with `--noaction`. If anything is missing it prints `refused, nothing was changed: ...` and
+   exits 1. `--check <ipk>` does only this.
+2. **Keep.** The settings (`/etc/config/openclash`, the custom lists and overwrite modules),
+   the data files, the dashboards, the boot link, `/etc/config/{firewall,dhcp,uhttpd,ucitrack}`
+   and opkg's list of installed packages (which opkg cuts off when the disk fills up) are copied or linked to `/etc/openclash.keep`, on the disk.
+3. **Install.** The installed package's `prerm` and `postrm` are replaced with ones that do
+   nothing, and `opkg install --force-reinstall` runs with `OC_HOT_INSTALL=1`, which makes the
+   new `uci-defaults` restart nothing. opkg ignores write errors and reports success, so the
+   helper compares every installed file with the package itself.
+4. **Put back.** Each kept file that differs is written beside the live one, synced, compared
+   and renamed. Homes of other instances and every file the package does not bring stay as
+   they are. Last, every core must still have its pid and every `cache.db` its inode.
+
+If a write fails in step 3, the old settings are put back and the exit code is 1. Files of the
+package are then missing: free some space and run it again before the next reboot. If it is
+killed, or the power fails, run it again: it goes on from `/etc/openclash.keep` and puts the
+settings and the boot link back.
+
+No nft rule of any instance is touched, and the connections of the web servers stay open:
+uhttpd and nginx are neither restarted nor reloaded. When the package changes one of their
+settings (the first install over stock adds `/etc/nginx/conf.d/openclash.conf`), it says so, and
+`/etc/init.d/nginx reload` can wait for a quiet moment.
 
 It is an explicit opt-in, not what `opkg install` does, because only the
 installed package's scripts decide what an upgrade stops: the new package cannot
@@ -298,12 +311,44 @@ applies at each instance's next start, restart or firewall reload. Run the
 helper from a copy outside `/usr/share/openclash`, which opkg replaces. It needs
 opkg; apk-based releases are not covered.
 
+**A full `/tmp` restarts the router**, whoever fills it. OpenWrt's procd (process 1) keeps a
+debug ring buffer in `/tmp/shm`, a sparse file mapped into memory. When it touches a page of it
+that has no memory yet and `/tmp` is full, the kernel sends it SIGBUS, and the death of process
+1 is a kernel panic (`Attempted to kill init! exitcode=0x00000007`). Adding and removing 150
+services on stock OpenWrt 24.10.3 with 0 kB left in `/tmp`, and no package being installed, is
+enough; with 4 MB left nothing happens. The old installer filled `/tmp` with its backups. The
+helper keeps its copies on the disk and refuses with less than 8 MB left in `/tmp`.
+
+**Rolling back to upstream's package** with the helper exits 0 and keeps the cores running, but
+upstream's own `uci-defaults` restarts uhttpd and reloads nginx, which closes the open
+connections to both. That script belongs to the package being installed. Upstream's package
+knows one instance, so the helper refuses it while others exist: remove them first
+(`openclash_instance.sh remove <n>`).
+
+### What protects which upgrade
+
+The scripts of the *installed* version run first, so the way matters when you come from
+upstream 0.48.002 or from v0.48.002_p1:
+
+| | hot install helper of the new package | plain `opkg install`, from stock or v0.48.002_p1 | plain `opkg install`, from a later version |
+| --- | --- | --- | --- |
+| cores keep running | yes | no | no |
+| too little disk space | refused | refused, and OpenClash is started again | refused, and OpenClash is started again |
+| too little space in `/tmp` | refused | refused when the old scripts' copy is incomplete, but those scripts fill `/tmp` first, which can restart the router | settings are kept on the disk |
+| killed or power cut half-way | run it again | the settings are only in `/tmp` from the moment the old `postrm` deletes them: a power cut loses them | run it again |
+| `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked | a removal for the package scripts: not checked |
+
+So use the helper from the new package, above all for the first upgrade. The in-app updater of
+v0.48.002_p1 still uses plain opkg; later ones use the helper.
+
 ### Later package upgrades
 
 The in-app updater installs this fork's own releases, never upstream's package: see
 [releases.md](releases.md).
 
-An opkg upgrade or reinstall runs the package's `postrm`, which deletes every
+A plain opkg upgrade from a version with this section keeps the settings in
+`/etc/openclash.keep` and its `postrm` deletes nothing. From an earlier version, and in a
+reinstall, `postrm` deletes every
 file of the app, extra instances included. As upstream does for instance 1,
 `preinst` and `prerm` first copy instances 2..9 (UCI file, home, enabled flag)
 to `/tmp/openclash_instances.bak`, and `uci-defaults` puts them back with

@@ -89,6 +89,10 @@ The plugin update (Update in LuCI, the version list and the one-key update) read
   entry for it, is refused (for this fork's release URLs the check is required, not best
   effort as it is for upstream's files).
 
+With opkg the package is installed by the hot install helper
+([multi-instance.md](multi-instance.md#hot-install)), which is asked first: without enough space
+on the disk or in `/tmp` the update is refused before OpenClash is stopped, and the log says why.
+
 The repository is named once, in `/usr/share/openclash/res/plugin_release_repo`; the Lua
 helpers (`luci.openclash`: `plugin_release_url`, `github_fetch_urls`), the shell checksum
 lookup in `openclash_curl.sh` and LuCI's page all read it from there.

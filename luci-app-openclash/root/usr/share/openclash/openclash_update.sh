@@ -403,6 +403,18 @@ install_retry_count=0
 max_install_retries=3
 install_success=false
 
+# opkg (TXE-13744): installed by the hot install helper, from a copy, because opkg replaces it. It
+# refuses without enough space: ask before OpenClash is stopped
+HOT=/tmp/openclash_hot_install.sh
+if [ "$PKG_TYPE" = "opkg" ]; then
+   cp -f /usr/share/openclash/openclash_hot_install.sh "$HOT"
+   if ! check_err=$(sh "$HOT" --check /tmp/openclash.ipk 2>&1); then
+      LOG_ERROR "OpenClash was not updated and keeps running:【$(echo "$check_err" | tail -n 1 | head -c 500)】, the file is saved in /tmp/openclash.ipk"
+      dec_job_counter_and_restart 0
+      exit 1
+   fi
+fi
+
 stop_openclash_before_install
 
 while [ $install_retry_count -lt $max_install_retries ]; do
@@ -417,7 +429,7 @@ while [ $install_retry_count -lt $max_install_retries ]; do
             installed_before="$installed_before $pkg"
          fi
       done
-      opkg --force-downgrade install /tmp/openclash.ipk >/dev/null 2>&1
+      sh "$HOT" /tmp/openclash.ipk >/tmp/openclash_install.log 2>&1
       install_err=$(cat /tmp/openclash_install.log 2>/dev/null)
    else
       for pkg in $packages_to_check; do
