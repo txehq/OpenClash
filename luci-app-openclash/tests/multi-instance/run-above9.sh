@@ -343,6 +343,20 @@ a12_stop_mid_reload() {
       /etc/init.d/openclash_20 start >/dev/null 2>&1
       wait_started 20 || bad="$bad no-start"
    done
+   # a start that waits for the lock while a stop holds it adds nothing afterwards
+   /etc/init.d/openclash_20 stop >/dev/null 2>&1
+   (flock -x 9; sleep 12) 9>/tmp/lock/openclash_20.rules &
+   : > /tmp/openclash_20.log
+   /etc/init.d/openclash_20 start >/dev/null 2>&1 9>&-
+   sleep 6
+   : > /tmp/lock/openclash_20.stopped
+   wait; sleep 5
+   if [ "$(nft list table inet fw4 | grep -c oc20)" = 0 ] && ! grep -q 'Start Successful' /tmp/openclash_20.log; then pass "a start overtaken by a stop adds no rules"
+   else fail "a start overtaken by a stop added rules"; fi
+   /etc/init.d/openclash_20 stop >/dev/null 2>&1
+   : > /tmp/openclash_20.log
+   /etc/init.d/openclash_20 start >/dev/null 2>&1
+   wait_started 20 || bad="$bad no-start-after-wait"
    [ -z "$bad" ] && pass "stops 5, 6 and 7 s into a reload leave no rule and no mark, and it stays enabled" || fail "stop during a reload:$bad"
    sh "$RS" check-ranges >/dev/null 2>&1 && pass "check-ranges matches" || fail "check-ranges: $(sh "$RS" check-ranges 2>&1 | head -2)"
 }

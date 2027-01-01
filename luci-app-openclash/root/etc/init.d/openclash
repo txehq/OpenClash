@@ -907,10 +907,10 @@ check_core_status()
    # redirect dns setting after core started, prevent core dns lookup failure
    if [ "$1" == "start" ]; then
       change_dnsmasq "$enable_redirect_dns"
-      set_firewall_locked
+      set_firewall_locked || return 1
       LOG_TIP "OpenClash Start Successful!"
    else
-      set_firewall_locked
+      set_firewall_locked || return 1
       LOG_TIP "Firewall Reload Successful!"
    fi
 
@@ -1335,20 +1335,25 @@ firewall_lan_ac_traffic()
 
 # An instance from 10 up reloads in the background after a fw4 reload, so its rules are set,
 # reloaded and removed by one process at a time (TXE-13739): the lock is held by its include
-# (which sets OC_RULES_LOCKED), here, by its stop and by "openclash_instance.sh remove"
+# (which sets OC_RULES_LOCKED), here, by its stop and by "openclash_instance.sh remove".
+# Returns 1, and sets nothing, when the instance was stopped or removed during the wait.
 set_firewall_locked()
 {
    if [ "$OC_INSTANCE" -lt 10 ] || [ "$OC_RULES_LOCKED" = "1" ]; then
       set_firewall
-      return
+      return 0
    fi
    mkdir -p /tmp/lock
    {
       flock -x 9
+      if [ -e "/tmp/lock/openclash${OC_SFX}.stopped" ] || [ ! -f "/etc/config/$OC_UCI" ] || ! oc_core_running; then
+         return 1
+      fi
       # a reload may have set them while this start waited
       revert_firewall
       set_firewall
    } 9>"/tmp/lock/openclash${OC_SFX}.rules"
+   return 0
 }
 
 set_firewall()
