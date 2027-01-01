@@ -52,22 +52,48 @@ type Running struct {
 	// the same boot, such as the process id with its start time.
 	Process string
 	// Config is a fingerprint of the configuration this process has loaded: numbers, profile
-	// and settings, without the rules of package rules and without proxy choices.
+	// and settings, without the rules of package rules and without proxy choices. It is empty
+	// when that is not known for certain, such as after a Load that was cut off.
 	Config string
 }
+
+// Version names one of the two profiles an instance can have on disk. A reload goes: Prepare the
+// new one, Load it, check it, then Keep it, or Load the working one again. Until Load nothing
+// changes for the engineer, and with Load the core keeps running and the gate stays open.
+type Version string
+
+const (
+	// Working is the last profile that passed every check. Only Keep replaces it.
+	Working Version = "working"
+	// New is what Prepare has made last. Nothing uses it but a call that names it.
+	New Version = "new"
+)
+
+// ErrRestart is the answer of Load when the running core cannot take the profile in place. Load has
+// then changed nothing. The daemon closes the gate and calls Restart.
+var ErrRestart = errors.New("the core has to restart for this")
 
 // Instances controls OpenClash instances 10 and up. The numbers in the allocation are the
 // daemon's decision: ports, mark, route table and fake-IP pool are written as given.
 //
 // A core that is started again without the daemon, by procd or by hand, must come up with the
-// configuration and rules last applied, or not at all. No instance starts by itself at boot.
+// working profile and the rules last applied, or not at all. No instance starts by itself at boot.
 type Instances interface {
 	// Ensure creates the instance, stopped, or corrects its settings.
 	Ensure(ctx context.Context, a numbering.Alloc) error
-	// Start returns once the core answers. A healthy core keeps its process.
+	// Start returns once the core answers on the working profile. A healthy core that has loaded
+	// it keeps its process; one that has loaded another is restarted. The gate is closed.
 	Start(ctx context.Context, a numbering.Alloc) error
-	// Reload restarts the core on the current profile.
-	Reload(ctx context.Context, a numbering.Alloc) error
+	// Load puts a profile into the running core while the engineer's traffic passes. The process
+	// stays the same, and so do the connections as far as the core allows. The company and
+	// personal rules go in together with the profile, in one step: there is no moment without
+	// them, and the rejected ranges (see Rules) hold all the time. Node choices stay where the
+	// profile still has the group and the node.
+	// Return nil only when the core answers and has loaded exactly this. After an error the
+	// daemon asks Inspect what is loaded. Return ErrRestart rather than restart anything.
+	Load(ctx context.Context, a numbering.Alloc, v Version, s rules.Set) error
+	// Restart starts the core again on a profile, whether it runs or not. The gate is closed.
+	Restart(ctx context.Context, a numbering.Alloc, v Version) error
 	Stop(ctx context.Context, a numbering.Alloc) error
 	// Healthy is a quick check: nil when the core runs and answers.
 	Healthy(ctx context.Context, a numbering.Alloc) error
@@ -145,10 +171,16 @@ type WiFi interface {
 
 // Profiles turns a subscription link into an instance's profile.
 type Profiles interface {
-	// Import fetches the link, takes proxies, groups and rules from it and stores the
-	// result for the instance. On failure the last working profile stays.
-	Import(ctx context.Context, a numbering.Alloc, link secret.Text) error
-	// ExitIP returns the address the internet sees for the running instance.
+	// Prepare fetches the link, takes proxies, groups and rules from it, has a core test the
+	// result without running it, and stores it as New. It touches neither the running core nor
+	// the working profile, and the gate may be open. After an error New must not be used.
+	Prepare(ctx context.Context, a numbering.Alloc, link secret.Text) error
+	// Keep makes New the working profile, in one step that a crash cannot cut in half. The daemon
+	// calls it once the checks have passed, and for the first profile of an instance before the
+	// first start. When it has been done already, it succeeds.
+	Keep(ctx context.Context, a numbering.Alloc) error
+	// ExitIP returns the address the internet sees for the running instance. It asks by name
+	// through the core, so it fails when the core's DNS or its exit does not work.
 	ExitIP(ctx context.Context, a numbering.Alloc) (string, error)
 }
 

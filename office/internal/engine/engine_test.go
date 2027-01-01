@@ -377,7 +377,7 @@ func TestStepOrder(t *testing.T) {
 		r.router.Edit(func(w *fake.World) { calls = append([]string(nil), w.Calls...) })
 		if kind == "reload" { // the gate closes at once, beside the first step
 			i := slices.Index(calls, "Gate.Close "+strconv.Itoa(a.Instance))
-			if i < 0 || i > slices.Index(calls, "Instances.Reload "+strconv.Itoa(a.Instance)) {
+			if i < 0 || i > slices.Index(calls, "Instances.Restart "+strconv.Itoa(a.Instance)) {
 				t.Errorf("the core is reloaded behind an open gate: %v", calls)
 			}
 			calls = slices.Delete(calls, i, i+1)
@@ -395,7 +395,7 @@ func TestStepOrder(t *testing.T) {
 	}
 	record("stop", "Gate.Close", "Instances.Stop")
 	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
-	record("reload", "Profiles.Import", "Instances.Reload", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+	record("reload", "Profiles.Prepare", "Profiles.Keep", "Instances.Restart", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("suspend", "Gate.Close", "WiFi.Disable", "Instances.Stop")
 	record("resume", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("delete", "Gate.Close", "WiFi.Delete", "Instances.Remove", "Network.Remove")
@@ -403,7 +403,7 @@ func TestStepOrder(t *testing.T) {
 
 // The exit is checked before the network is opened, and a failure leaves it closed.
 func TestFailedOnboardingStaysClosedAndCanBeRetried(t *testing.T) {
-	for _, call := range []string{"Instances.Ensure", "Profiles.Import", "Network.Ensure", "WiFi.Ensure", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Gate.Open"} {
+	for _, call := range []string{"Instances.Ensure", "Profiles.Prepare", "Network.Ensure", "WiFi.Ensure", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Gate.Open"} {
 		r := open(t, t.TempDir(), true)
 		r.fail(call, "broken on purpose")
 		id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
@@ -491,7 +491,7 @@ func TestSuspendTakesOver(t *testing.T) {
 	id := r.create("Alex", false)
 	reached := make(chan struct{})
 	r.router.Before = func(ctx context.Context, call string, _ int) error {
-		if call == "Instances.Reload" {
+		if call == "Instances.Restart" {
 			close(reached)
 			<-ctx.Done() // a reload that hangs
 			return ctx.Err()
@@ -518,7 +518,7 @@ func TestLateLoserTouchesNothing(t *testing.T) {
 	hold := make(chan struct{})
 	var held atomic.Int32
 	r.router.Before = func(_ context.Context, call string, n int) error {
-		if call == "Instances.Reload" && n != 13 {
+		if call == "Instances.Restart" && n != 13 {
 			held.Add(1)
 			<-hold
 		}
@@ -550,7 +550,7 @@ func TestReloadAllTwoAtATimeWithEachResult(t *testing.T) {
 	r.want(r.do(ids[5], "stop"), store.Done)
 	var now, most atomic.Int32
 	r.router.Before = func(_ context.Context, call string, n int) error {
-		if call != "Instances.Reload" {
+		if call != "Instances.Restart" {
 			return nil
 		}
 		v := now.Add(1)
@@ -600,7 +600,7 @@ func TestReloadAllTwoAtATimeWithEachResult(t *testing.T) {
 func TestFailedRefreshKeepsTheProfile(t *testing.T) {
 	r := open(t, t.TempDir(), true)
 	id := r.create("Alex", false)
-	r.fail("Profiles.Import", "no answer from "+link)
+	r.fail("Profiles.Prepare", "no answer from "+link)
 	o := r.want(r.do(id, "reload"), store.Done)
 	if r.st.Get().Engineers[id].Warning != "profile_refresh_failed" || !r.openNet(id) {
 		t.Error("no warning, or not online")
@@ -893,7 +893,7 @@ func TestNoSecretGetsOut(t *testing.T) {
 	pw := r.st.Get().Engineers[id].WiFiPassword.Reveal()
 	// a careless part: a plain error and a shown one, both with the link and the password
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Instances.Reload" {
+		if call == "Instances.Restart" {
 			return fmt.Errorf("Get %q: dial tcp: refused, path /feed/tok3n-Alpha-9f8e7d, password %s", link, pw)
 		}
 		if call == "Gate.Close" {
@@ -903,7 +903,7 @@ func TestNoSecretGetsOut(t *testing.T) {
 	}
 	r.want(r.do(id, "reload"), store.Failed)
 	r.router.Before = nil
-	r.fail("Instances.Reload", "cannot fetch "+link+" with "+pw)
+	r.fail("Instances.Restart", "cannot fetch "+link+" with "+pw)
 	op, err := r.e.Retry(id, "admin")
 	if err != nil {
 		t.Fatal(err)
@@ -1477,7 +1477,7 @@ func TestRestartBlocksOnlyWhoDoesNotMatch(t *testing.T) {
 			}
 			for _, c := range r.calls() {
 				for _, other := range []string{ids[0], ids[2]} {
-					for _, call := range []string{"Gate.Close", "Gate.Open", "Instances.Start", "Instances.Stop", "Instances.Reload", "Rules.Apply"} {
+					for _, call := range []string{"Gate.Close", "Gate.Open", "Instances.Start", "Instances.Stop", "Instances.Restart", "Rules.Apply"} {
 						if c == r.call(call, other) {
 							t.Errorf("another engineer: %s", c)
 						}
@@ -1546,8 +1546,8 @@ func TestKillInTheMiddleBlocksOnlyThatEngineer(t *testing.T) {
 		call string
 		act  func(r *rig, id string)
 	}{
-		"reload":                       {"Instances.Reload", func(r *rig, id string) { r.do(id, "reload") }},
-		"before the block of a reload": {"Profiles.Import", func(r *rig, id string) { r.do(id, "reload") }},
+		"reload":                       {"Instances.Restart", func(r *rig, id string) { r.do(id, "reload") }},
+		"before the block of a reload": {"Profiles.Prepare", func(r *rig, id string) { r.do(id, "reload") }},
 		"follow": {"Follow.Copy", func(r *rig, id string) {
 			_, err := r.e.Begin(id, "follow_on", "admin", func(p *store.Engineer) error { p.Follow = true; return nil })
 			if err != nil {
@@ -1853,7 +1853,7 @@ func TestSuspendWaitsForNobody(t *testing.T) {
 		"cleanup after a failed reload": func(r *rig, id string, set func(before), reached func()) {
 			var n atomic.Int32
 			set(func(ctx context.Context, call string, _ int) error {
-				if call == "Instances.Reload" {
+				if call == "Instances.Restart" {
 					return errors.New("no")
 				}
 				if call == "Gate.Close" && !r.suspended(id) && n.Add(1) == 1 {
@@ -1935,7 +1935,7 @@ func TestSuspendBlocksPastAStuckCall(t *testing.T) {
 	id := r.create("Alex", false)
 	stuck, goOn := make(chan struct{}), make(chan struct{})
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Profiles.Import" {
+		if call == "Profiles.Prepare" {
 			close(stuck)
 			<-goOn
 		}
@@ -1968,7 +1968,7 @@ func TestSuspendOvertakesWhoeverWaits(t *testing.T) {
 			return nil
 		}
 		switch call {
-		case "Profiles.Import":
+		case "Profiles.Prepare":
 			close(stuck)
 			<-goOn
 		case "WiFi.Disable":
@@ -2015,7 +2015,7 @@ func TestLateFailureIsNotPutOnANewerReload(t *testing.T) {
 	full := make(chan func(), 1)
 	var once sync.Once
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Instances.Reload" {
+		if call == "Instances.Restart" {
 			once.Do(func() { full <- breakDisk(t, dir) })
 		}
 		return nil
@@ -2048,7 +2048,7 @@ func TestFaultIsWrittenLater(t *testing.T) {
 	full := make(chan func(), 1)
 	var once sync.Once
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Instances.Reload" || call == "Instances.Start" { // recovery fails too, so the fault stays
+		if call == "Instances.Restart" || call == "Instances.Start" { // recovery fails too, so the fault stays
 			once.Do(func() { full <- breakDisk(t, dir) }) // it is tried again later
 			return errors.New("no")
 		}

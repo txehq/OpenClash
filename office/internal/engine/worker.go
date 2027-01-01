@@ -593,15 +593,22 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		e.Hook("after step " + name)
 	}()
 	b, a := e.Backends, p.Alloc
-	fetch := func(ctx context.Context, link secret.Text) error { return b.Profiles.Import(ctx, a, link) }
+	fetch := func(ctx context.Context, link secret.Text) error { return b.Profiles.Prepare(ctx, a, link) }
 	switch name {
 	case "create_instance":
 		return "", do(e, ctx, b.Instances.Ensure, a)
-	case "import_profile":
-		return "", do(e, ctx, fetch, p.Subscription)
+	case "import_profile": // the first one: there is no other to go back to
+		if err := do(e, ctx, fetch, p.Subscription); err != nil {
+			return "", err
+		}
+		return "", do(e, ctx, b.Profiles.Keep, a)
 	case "refresh_profile":
 		warning := ""
-		if err := do(e, ctx, fetch, p.Subscription); err != nil {
+		err := do(e, ctx, fetch, p.Subscription)
+		if err == nil {
+			err = do(e, ctx, b.Profiles.Keep, a)
+		}
+		if err != nil {
 			if context.Cause(ctx) != nil {
 				return "", err
 			}
@@ -624,7 +631,9 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		run := b.Instances.Start
 		if name == "reload_instance" {
-			run = b.Instances.Reload
+			run = func(ctx context.Context, a numbering.Alloc) error {
+				return b.Instances.Restart(ctx, a, backend.Working)
+			}
 		}
 		if err := e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, run, a) }); err != nil {
 			return "", err
