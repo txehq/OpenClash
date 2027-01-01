@@ -353,3 +353,35 @@ func TestConfigFile(t *testing.T) {
 		}
 	}
 }
+
+// Something of someone else in one of our places is named before anything is made.
+func TestThingsOfOthers(t *testing.T) {
+	c := config.Default()
+	control, first := plan(c, 0), plan(c, 1)
+	for what, k := range map[string]struct {
+		snap live.Snapshot
+		slot int
+	}{
+		"interface oceng1":     {live.Snapshot{Names: []string{"oceng1"}}, 1},
+		"inet oc_office":       {live.Snapshot{Foreign: []string{"the firewall table inet oc_office"}}, 0},
+		"route table 16385 of": {live.Snapshot{Tables: []live.Table{{ID: first.Table, Where: "route table 16385"}}}, 1},
+	} {
+		got := Check(c, k.snap, []Alloc{control, first})
+		if len(got) != 1 || got[0].Slot != k.slot || !strings.Contains(got[0].Message, what) {
+			t.Errorf("%s: %+v", what, got)
+		}
+	}
+	if got := Check(c, live.Snapshot{Names: []string{"oceng2"}}, []Alloc{control}); len(got) != 1 || got[0].Slot != 2 {
+		t.Errorf("a name that is needed later: %+v", got)
+	}
+}
+
+// The firewall closes the control instance's ports by port_base.
+func TestPortBaseStaysWhileThereIsAControlInstance(t *testing.T) {
+	c := config.Default()
+	control := plan(c, 0)
+	c.PortBase = 30000
+	if got := Check(c, live.Snapshot{}, []Alloc{control}); len(got) != 1 || got[0].Field != "port_base" {
+		t.Errorf("%+v", got)
+	}
+}

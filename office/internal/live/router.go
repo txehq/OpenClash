@@ -77,6 +77,9 @@ func (r *Router) Snapshot(ctx context.Context) (Snapshot, error) {
 			return snap, fmt.Errorf("read the open ports: %w", err)
 		}
 	}
+	if b, err := os.ReadFile(filepath.Join(r.ProcDir, "sys/net/netfilter/nf_conntrack_max")); err == nil {
+		snap.Connections, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
 	if err := readUCI(r.ConfigDir, &snap); err != nil {
 		return snap, err
 	}
@@ -111,6 +114,9 @@ func readLinks(snap *Snapshot) (map[int]string, error) {
 		attrs := parseAttrs(m.Data[syscall.SizeofIfInfomsg:])
 		name := strings.TrimRight(string(attrs[syscall.IFLA_IFNAME]), "\x00")
 		names[index] = name
+		if g := attrs[iflaGroup]; strings.HasPrefix(name, "oceng") && (len(g) != 4 || binary.NativeEndian.Uint32(g) != OfficeLinkGroup) {
+			snap.Names = append(snap.Names, name)
+		}
 		info := parseAttrs(attrs[syscall.IFLA_LINKINFO])
 		const kind, data, vlanID = 1, 2, 1 // IFLA_INFO_KIND, IFLA_INFO_DATA, IFLA_VLAN_ID
 		if strings.TrimRight(string(info[kind]), "\x00") == "vlan" {
@@ -152,6 +158,9 @@ func readRoutes(snap *Snapshot, names map[int]string) error {
 		if t := attrs[syscall.RTA_TABLE]; len(t) == 4 {
 			table = binary.NativeEndian.Uint32(t)
 		}
+		if m.Data[5] == OfficeRuleProtocol {
+			continue // ours
+		}
 		if table != syscall.RT_TABLE_MAIN && table != syscall.RT_TABLE_LOCAL {
 			snap.Tables = append(snap.Tables, Table{table, fmt.Sprintf("route table %d", table)})
 		}
@@ -172,21 +181,25 @@ func readRoutes(snap *Snapshot, names map[int]string) error {
 	return nil
 }
 
-// OfficeRuleProtocol marks the office network's policy rules that name no engineer interface.
-const OfficeRuleProtocol = 204
+// How the office network marks what it makes. Names alone say nothing about the owner.
+const (
+	OfficeRuleProtocol = 204    // who made it: on each policy rule and each route of its route tables
+	OfficeLinkGroup    = 0x6f63 // the group of its interfaces
+	iflaGroup          = 27     // IFLA_GROUP
+)
 
 func readPolicyRules(snap *Snapshot) error {
 	msgs, err := dump(syscall.RTM_GETRULE)
 	if err != nil {
 		return err
 	}
-	const iifAttr, tableAttr, markAttr, maskAttr, protoAttr = 3, 15, 10, 16, 21 // FRA_IIFNAME, _TABLE, _FWMARK, _FWMASK, _PROTOCOL
+	const tableAttr, markAttr, maskAttr, protoAttr = 15, 10, 16, 21 // FRA_TABLE, _FWMARK, _FWMASK, _PROTOCOL
 	for _, m := range msgs {
 		if m.Header.Type != syscall.RTM_NEWRULE || len(m.Data) < syscall.SizeofRtMsg {
 			continue
 		}
 		attrs := parseAttrs(m.Data[syscall.SizeofRtMsg:])
-		if p := attrs[protoAttr]; strings.HasPrefix(string(attrs[iifAttr]), "oceng") || len(p) == 1 && p[0] == OfficeRuleProtocol {
+		if p := attrs[protoAttr]; len(p) == 1 && p[0] == OfficeRuleProtocol {
 			continue // ours
 		}
 		table := uint32(m.Data[4])
@@ -391,26 +404,32 @@ func allMarks(elements string) bool {
 
 // withoutOurs drops what this feature has put into the firewall: its own table, and its rules in
 // that of firewall4. They compare marks with masks that cover every free slot.
-func withoutOurs(ruleset string) string {
+// Without our comment a table of that name is someone else's, and foreign names it.
+func withoutOurs(ruleset string) (rest string, foreign []string) {
 	var out []string
 	ours := false
-	for _, line := range strings.Split(ruleset, "\n") {
+	lines := strings.Split(ruleset, "\n")
+	for i, line := range lines {
+		name := strings.TrimSuffix(strings.TrimPrefix(line, "table "), " {")
 		switch {
-		case line == "table inet oc_office {":
-			ours = true
+		case line == "table inet oc_office {" || line == "table inet oc_office_limits {":
+			if ours = i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\tcomment \"made by openclash-office"); !ours {
+				foreign = append(foreign, "the firewall table "+name)
+				out = append(out, line)
+			}
 		case ours:
 			ours = line != "}"
 		case !strings.Contains(line, ` comment "oc-office`):
 			out = append(out, line)
 		}
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(out, "\n"), foreign
 }
 
 // parseMarks adds every mark that a firewall rule or set names. It is an error when one
 // cannot be told: a mark in use must not be given to an engineer.
 func parseMarks(snap *Snapshot, ruleset string) error {
-	ruleset = withoutOurs(ruleset)
+	ruleset, snap.Foreign = withoutOurs(ruleset)
 	ruleset = nftWrapped.ReplaceAllString(nftQuoted.ReplaceAllString(ruleset, `""`), ", ")
 	lines := strings.Split(ruleset, "\n")
 	sets, err := readSets(lines)

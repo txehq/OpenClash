@@ -70,6 +70,8 @@ share, see below for when it cannot be set.
 | `mark_base` | 0x4000 | one mark and route table for each instance from 10 up; the same numbers + 0x10000 and `mark_base` + 0x20000 are marks too |
 | `fakeip_pool` (list) | 198.19.0.0/16 | |
 | `fakeip_prefix` | 21 | the size of one instance's pool |
+| `max_connections` | 0 | open connections of one engineer; 0: from the router's table, [below](#limits-of-connections) |
+| `max_connections_all` | 0 | the same for all engineers together, with what their instances open |
 | `issuer`, `client_id` | empty | the OpenID Connect sign-in of the portal |
 | `portal_host` | empty | the portal's name |
 
@@ -87,9 +89,12 @@ The portal's own section is [below](#portal).
 - The firewall adds the bit 0x10000 to an engineer's mark for connections, and 0x20000 to the control
   instance's. The check tries these marks too, and refuses a `mark_base` that has one of the bits.
 - The ports of the portal are checked while it is turned on.
-- What the feature itself has made is not a clash: its firewall table, rules with a comment that
-  starts with `oc-office`, policy rules for its interfaces, and the portal's sockets, which are
-  known by their user.
+- What the feature itself has made is not a clash. It is known by a mark, never by its name
+  ([ownership](#what-is-ours)); the portal's sockets are known by their user. Something of someone
+  else that has one of the names or numbers is a clash, also for the slots still free.
+- `port_base` cannot change while there is a control instance: the firewall closes its ports by it.
+- A problem with `note` true is only a remark, as for a small table of connections. It stops nothing, and
+  `ok` stays true.
 - The portal finds the engineer networks by `cidr_base` and `max_engineers`. When one was changed so
   that an engineer's network is no longer where the portal looks, the check says so for each of them.
   Nobody is moved and others can still be added.
@@ -143,8 +148,18 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
 - The engineer's gateway address answers that engineer only. From the LAN, WAN, a VPN, containers and other
   engineers, packets to it are dropped.
 - A core marks what it sends itself with the engineer's mark + 0x10000. With that mark it
-  cannot reach private ranges or the router. Loopback packets carry no mark, so the core's own rules have to
+  cannot reach private ranges or the router, and it can leave only [through a way out](#where-a-core-can-go).
+  Loopback packets carry no mark, so the core's own rules have to
   refuse 127.0.0.0/8 too.
+- The ports of the instances from 10 up are closed on every address of the router, IPv4 and IPv6, from
+  everywhere, whatever address a core listens on. Only loopback reaches them, and what the table itself
+  redirects to them.
+- Connections of engineers are never offloaded, software or hardware, by fw4's `flow_offloading` or by a
+  rule of anyone else. An offloaded connection skips every table, this one too. firewall4 has its
+  `flow add` rule before everything a file can add, so no place for our rule would be early enough.
+  Instead each such connection gets, before any forward chain, a connection helper that does nothing (the
+  object `never-offload`); the kernel does not offload a connection with a helper. Other clients'
+  connections are offloaded as before.
 - `mark_base` cannot change while there are engineers: the table knows one base.
 - DHCP is one small dnsmasq for each network, run by procd, next to the router's own. Both hold port 67;
   each answers on its own interfaces only. While an engineer has no instance to ask, it also answers the
@@ -152,6 +167,72 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
   the network is blocked, so that a device works at once when it is opened.
 - Closing ends the engineer's open connections: their entries in the kernel's connection table are
   deleted, offloaded ones too. They do not come back when the network is opened again.
+
+### Where a core can go
+
+A rule with the target Direct makes the core itself connect, and an office host can have a public address. So
+the table does not go by lists of addresses alone. A core's packet may leave only
+
+- to the gateway of a default route, on that route's interface, or
+- through the interface of a default route that has no gateway, such as PPPoE or a VPN.
+
+Everything else is refused, whatever its address: a host on the LAN's own segment, or a network behind
+another router. Default routes are read from every route table, so several WANs with a table each (mwan3)
+all count; two halves (0.0.0.0/1 and 128.0.0.0/1, as VPNs set them) count as one, and so do IPv6 routes of /3
+or wider. When the default route is a VPN, that is a way out too. Where the gateway is itself a host in
+the LAN, packets through it may leave, and packets to it or its neighbours may not. That gateway must not
+lead back into the office: what it does with a packet is its own affair.
+
+The daemon follows changes of the routes at once, and looks every minute besides. While it is not running, a
+new gateway is not known: then Direct and the cores' own connections fail until it is back. They never go
+somewhere else.
+
+### Limits of connections
+
+The router has one table for the connections of everybody (`nf_conntrack_max`), and a connection through a
+core takes two or three entries. One device that opens hundreds a second fills the usual 65,536 in under a
+minute, and then nobody gets a new one. So engineers have limits, in a table of their own
+(`inet oc_office_limits`), worked out from the router's limit when networks are made:
+
+| | of the router's table | 65,536 | 262,144 and more |
+|---|---|---|---|
+| all engineers, with what their cores open | half | 32,768 | half |
+| one engineer, open TCP and UDP | 1/32, at most 4,000 | 2,048 | 4,000 |
+| what one engineer's core opens | a quarter more than that | 2,560 | 5,000 |
+| new TCP connections of one engineer | a quarter of the limit a minute, and half of it at once | 512 a minute | 1,000 a minute |
+
+- Half stays free of engineers, whatever they do and however many there are. At most three quarters can be
+  given to them by `max_connections_all`.
+- Busy people need far less than 2,048: 600 entries each were measured with a page a second all the time.
+  4,000 for everyone is too many on a table of 65,536, where four engineers would fill their half.
+- Above a limit new connections are refused (TCP reset, UDP dropped), and open ones stay. DNS and the portal
+  have a small share of their own, so they work at the limit.
+- The half for all is divided: open connections, TCP connections that are new or were just closed, and DNS
+  and the portal. The kernel keeps a closed one for two minutes, and its own counter leaves those out. That
+  is why short ones are counted apart.
+- The daemon never changes `nf_conntrack_max`. The check has a note when the table is small for
+  `max_engineers` (1,000 entries each).
+- Open connections are counted by the kernel, so a count is right after a reload, a closed gate or a restart of the
+  daemon. When the limits themselves change, the count starts anew from the connections that come then.
+  A deleted engineer's counters go with them.
+- Cost, measured on four virtual CPUs: 0.1% while three devices at their limit try 2,100 new connections
+  a second.
+
+### What is ours
+
+Nothing that the feature did not make is changed or deleted, whatever it is called. What it makes carries a
+mark from the first moment: interfaces the link group 28515, routes and policy rules the protocol
+204, firewall tables a comment (`made by openclash-office`), its files their first line, a directory it
+made a file `.made-by-openclash-office`. DHCP servers are its own procd service. If something without the mark has
+a name or number it needs, the network is refused with a message that says what it is, it stays as it
+is, and the check reports it. Turning off and removing leave it alone too.
+
+### Asking often
+
+The daemon asks about each network, the gate and the office list about once a minute. These questions wait for no
+change of another engineer, and many at once share one look at the router, at most two seconds old. With 254
+networks the longest took 73 ms, 67 ms during firewall reloads, and 537 ms with eight busy processes on four
+CPUs. The same office list again changes nothing and ends no connection.
 
 Good to know:
 

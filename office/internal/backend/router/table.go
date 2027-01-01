@@ -11,7 +11,10 @@ import (
 )
 
 const (
-	table = "oc_office"
+	table        = "oc_office"
+	neverOffload = "never-offload"
+	// madeBy is the comment of both tables. One of that name without it is someone else's.
+	madeBy = "made by openclash-office"
 	// ifacePrefix is how numbering names every engineer interface. The rules match it, so what
 	// has no element in a set yet is refused, not let through.
 	ifacePrefix = "oceng"
@@ -26,9 +29,10 @@ type Portal struct {
 	Enabled             bool
 	Host                string // the name the portal answers to; empty: no name is answered
 	Port, HTTPPort, DNS int
+	Control             int // the first of the ten ports of the control instance
 }
 
-func passMark(a numbering.Alloc) uint32 { return (a.Mark - uint32(a.Slot)) | passBit }
+func passMark(a numbering.Alloc) uint32 { return base(a) | passBit }
 
 // private is every range an engineer or a core must not reach.
 const private = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3"
@@ -37,17 +41,21 @@ const private = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/
 // their elements, above all those of the gate, so a new version or setting opens and closes
 // nothing.
 //
-// Three facts decide the order of the chains:
+// Four facts decide how the chains are:
 //   - Every nat chain runs at the same point, dstnat (-100), whatever its priority says; that
 //     only orders them among themselves. Ours is before fw4's, so nobody else redirects an
 //     engineer's packet.
 //   - A tproxy rule ties a packet to a socket. One of OpenClash instance 1 can do that between
 //     prerouting and after_mangle. For UDP our own tproxy follows and wins; what else carries a
 //     foreign mark then is dropped.
+//   - What a core sends leaves only to the gateway of a default route, where the router sends what
+//     it knows nothing about (uplinks.go). So an office host with a public address is as far away
+//     for a core as one with a private address, and no list of networks can be out of date.
 //   - A drop is final and an accept ends only its own chain. So this table can refuse what fw4
 //     accepts, and needs fw4's consent for the rest (fw4.go).
 func script(mark uint32, p Portal) string {
 	r := strings.NewReplacer(
+		"CONTROL", fmt.Sprintf("%d-%d", p.Control, p.Control+9), "MADE_BY", madeBy,
 		"PASS", fmt.Sprintf("%#x", mark|passBit),
 		"CORES", fmt.Sprintf("%#x-%#x", mark|coreBit, mark|coreBit+maxSlot),
 		"PRIVATE", "{ "+private+" }",
@@ -69,7 +77,7 @@ func script(mark uint32, p Portal) string {
 
 // Every rule of the portal has a comment that starts with "portal:". script leaves them out while
 // the portal is turned off, and PortalOnly is the same as Blocked then.
-const rules = `add table inet oc_office
+const rules = `add table inet oc_office { comment "MADE_BY"; }
 flush table inet oc_office
 table inet oc_office {
 	set open { type ifname; }
@@ -80,6 +88,10 @@ table inet oc_office {
 	set pool { type ifname . ipv4_addr; flags interval; }
 	set own { type ifname . mark; }
 	set office { type ipv4_addr . inet_proto . inet_service; }
+	set ports { type inet_service; flags interval; }
+	set ways { type ifname; }
+	set gates { type ifname . ipv4_addr; }
+	set gates6 { type ifname . ipv6_addr; }
 	map to_mark { type ifname : mark; }
 	map to_redir { type ifname : inet_service; }
 	map to_tproxy { type ifname : inet_service; }
@@ -105,6 +117,7 @@ table inet oc_office {
 		iifname @portal iifname != @open meta l4proto { tcp, udp } th dport 53 meta mark set PASS counter accept comment "portal: its name"
 		iifname != @open counter goto refuse comment "closed"
 		meta l4proto { tcp, udp } th dport 53 meta mark set iifname map @to_mark counter accept comment "DNS"
+		ip daddr . meta l4proto . th dport @office ct state new ct expectation set "never-offload"
 		ip daddr . meta l4proto . th dport @office meta mark set PASS counter accept comment "office service"
 		iifname . ip daddr != @pool ip daddr PRIVATE counter goto refuse comment "private"
 		fib daddr type != unicast counter goto refuse comment "the router itself"
@@ -134,12 +147,19 @@ table inet oc_office {
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
-		iifname != OCENG accept
+		iifname != OCENG goto elsewhere
 		iifname . meta mark @own meta mark set PASS counter accept comment "to the core"
 		meta mark PASS udp dport 67 accept
 		meta mark PASS tcp dport { PORT_TLS, PORT_HTTP } counter accept comment "portal: page"
 		meta mark PASS meta l4proto { tcp, udp } th dport PORT_DNS counter accept comment "portal: its name"
 		counter drop
+	}
+	chain elsewhere {
+		iif "lo" accept
+		ct direction reply accept
+		fib daddr type != { local, broadcast, anycast, multicast } accept
+		meta l4proto { tcp, udp } th dport @ports counter goto refuse comment "a core's port from elsewhere"
+		meta l4proto { tcp, udp } th dport CONTROL counter goto refuse comment "a core's port from elsewhere"
 	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
@@ -164,9 +184,16 @@ table inet oc_office {
 		fib daddr type local counter reject comment "a core to the router"
 		ip daddr PRIVATE counter reject comment "a core to a private network"
 		ip6 daddr { ::/127, fc00::/7, fe80::/10, ff00::/8 } counter reject comment "a core to a private network"
+		oifname @ways accept
+		oifname . rt ip nexthop @gates accept
+		oifname . rt ip6 nexthop @gates6 accept
+		counter reject comment "a core not by a default route"
 	}
 }
 `
+
+// portBlock is every port of an engineer's core, those without a use too.
+func portBlock(a numbering.Alloc) string { return fmt.Sprintf("%d-%d", a.Ports.HTTP, a.Ports.HTTP+9) }
 
 // elements is what an engineer has in the sets and maps, as nft reads and lists it.
 func elements(a numbering.Alloc) map[string]string {
@@ -177,6 +204,7 @@ func elements(a numbering.Alloc) map[string]string {
 		"cidrs":     a.CIDR.String(),
 		"pool":      fmt.Sprintf("%s . %s", i, a.FakeIP),
 		"own":       fmt.Sprintf("%s . %d", i, a.Mark),
+		"ports":     portBlock(a),
 		"to_mark":   fmt.Sprintf("%s : %d", i, a.Mark),
 		"to_redir":  fmt.Sprintf("%s : %d", i, a.Ports.Redir),
 		"to_tproxy": fmt.Sprintf("%s : %d", i, a.Ports.TProxy),

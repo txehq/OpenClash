@@ -31,9 +31,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/uci"
@@ -69,13 +72,22 @@ type Network struct {
 	// that was done once, because an earlier daemon may have been cut off in between
 	dropped map[string]bool
 	swept   bool
+
+	settled   atomic.Pointer[[]string] // the list that SetOfficeAccess last finished
+	noOffload func() error             // addNeverOffload; tests replace it
+	ways      sync.Mutex               // for the sets of uplinks.go only
+	changes   atomic.Int64             // counts the changes this makes, for seen
+	seen      struct {
+		sync.Mutex
+		*reading
+	}
 }
 
 // New makes both parts for this router.
 func New() (*Network, *Gate) {
 	n := &Network{ConfigDir: "/etc/config", RunDir: "/var/run/oc-office/net", FW4Dir: "/usr/share/nftables.d/chain-pre",
 		FW4Lock: "/var/run/fw4.lock", SysDir: "/sys/class/net", ProcDir: "/proc/sys/net",
-		run: command, end: endFlows, turn: make(chan struct{}, 1)}
+		run: command, end: endFlows, noOffload: addNeverOffload, turn: make(chan struct{}, 1)}
 	return n, NewGate(func() Portal { p, _ := n.portal(); return p })
 }
 
@@ -118,7 +130,8 @@ func isAbsent(err error) bool {
 func (n *Network) lock(ctx context.Context) (func(), error) {
 	select {
 	case n.turn <- struct{}{}:
-		return func() { <-n.turn }, nil
+		n.changes.Add(1)
+		return func() { n.changes.Add(1); <-n.turn }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -130,14 +143,18 @@ var goodHost = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])
 
 // portal reads the section portal, and the portal's name from the section office. What cannot be used turns the portal off.
 func (n *Network) portal() (Portal, error) {
-	sections, err := uci.Load(filepath.Join(n.ConfigDir, "oc-office"))
+	c, _, err := config.Load(filepath.Join(n.ConfigDir, "oc-office"))
 	if errors.Is(err, os.ErrNotExist) {
-		return Portal{}, nil
+		return Portal{Control: c.PortBase}, nil
 	}
 	if err != nil {
 		return Portal{}, err
 	}
-	p := Portal{Port: 19443, HTTPPort: 19080, DNS: 19053}
+	sections, err := uci.Load(filepath.Join(n.ConfigDir, "oc-office"))
+	if err != nil {
+		return Portal{}, err
+	}
+	p := Portal{Port: 19443, HTTPPort: 19080, DNS: 19053, Control: c.PortBase}
 	for _, s := range sections {
 		if s.Type == "office" {
 			p.Host = s.Get("portal_host", "")
@@ -211,11 +228,13 @@ func (n *Network) Ensure(ctx context.Context, a alloc) error {
 	if err != nil {
 		return err
 	}
-	if why, err := n.overtaken(ctx, a); err != nil || why != "" {
-		if err == nil {
-			err = &backend.Error{Message: why}
+	for _, check := range []func(context.Context, alloc) (string, error){n.overtaken, n.foreign} {
+		if why, err := check(ctx, a); err != nil || why != "" {
+			if err == nil {
+				err = &backend.Error{Message: why}
+			}
+			return err
 		}
-		return err
 	}
 	// a VLAN that someone else has is refused here by the kernel; down and without an address,
 	// the interface does nothing yet
@@ -224,6 +243,12 @@ func (n *Network) Ensure(ctx context.Context, a alloc) error {
 		return err
 	}
 	if err := n.ensureTable(ctx, a, portal); err != nil {
+		return err
+	}
+	if err := n.ensureLimits(ctx, a); err != nil {
+		return err
+	}
+	if err := n.ensureUplinks(ctx); err != nil {
 		return err
 	}
 	if err := n.ensureElements(ctx, a); err != nil {
@@ -241,26 +266,119 @@ func (n *Network) Ensure(ctx context.Context, a alloc) error {
 	if err := n.startDHCP(ctx, a, n.dhcpConfig(a, index, portal)); err != nil {
 		return err
 	}
-	why, err := n.wrong(ctx, a)
+	now, err := n.read(ctx)
+	if err != nil {
+		return err
+	}
+	why, err := n.wrong(now, a)
 	if err == nil && why != "" {
 		err = errors.New("the network is not as it should be: " + why)
 	}
 	return err
 }
 
-// Inspect implements backend.Network.
+// Inspect implements backend.Network. It waits for no change that runs, whoever's network that is
+// for. Everybody's state is read at once, and calls within two seconds share what was read, so to ask
+// for all engineers costs little more than to ask for one.
 func (n *Network) Inspect(ctx context.Context, a alloc) (bool, error) {
-	unlock, err := n.lock(ctx)
+	now, err := n.recent(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer unlock()
-	why, err := n.wrong(ctx, a)
+	why, err := n.wrong(now, a)
 	return err == nil && why == "", err
 }
 
-// wrong names the first thing that is not as Ensure leaves it. It changes nothing.
-func (n *Network) wrong(ctx context.Context, a alloc) (string, error) {
+// state is what the router has, for all engineers.
+type state struct {
+	links       map[string]linkInfo
+	rules       []map[string]any
+	ourRules    map[string][]policyRule // those of rules that are ours, as policyRules lists them
+	routes      map[string][]route
+	table, caps string // the two tables as nft lists them
+	sets        map[string][]string
+	fw4         map[string]fw4Live
+	dhcp        map[string]procdInstance
+}
+
+// reading is one read of the state, which may still go on.
+type reading struct {
+	done    chan struct{}
+	change  int64 // what Network.changes was before it
+	ended   time.Time
+	state   *state
+	failure error
+}
+
+// recent is a state that was read after the last change of this program and at most two seconds ago.
+func (n *Network) recent(ctx context.Context) (*state, error) {
+	n.seen.Lock()
+	r := n.seen.reading
+	fresh := r != nil && r.change == n.changes.Load()
+	if fresh {
+		select {
+		case <-r.done:
+			fresh = r.failure == nil && time.Since(r.ended) < 2*time.Second
+		default:
+		}
+	}
+	if !fresh {
+		r = &reading{done: make(chan struct{}), change: n.changes.Load()}
+		n.seen.reading = r
+		go func() { // not with ctx: others may wait for it as well
+			own, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+			defer cancel()
+			r.state, r.failure = n.read(own)
+			r.ended = time.Now()
+			close(r.done)
+		}()
+	}
+	n.seen.Unlock()
+	select {
+	case <-r.done:
+		return r.state, r.failure
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (n *Network) read(ctx context.Context) (*state, error) {
+	s := &state{fw4: map[string]fw4Live{}}
+	var err error
+	if s.links, err = n.links(ctx); err != nil {
+		return nil, err
+	}
+	if s.table, err = n.listed(ctx, table); err != nil {
+		return nil, err
+	}
+	if s.caps, err = n.listed(ctx, limitsTable); err != nil {
+		return nil, err
+	}
+	if s.sets, err = n.sets(ctx); err != nil {
+		return nil, err
+	}
+	if s.rules, err = n.rawRules(ctx); err != nil {
+		return nil, err
+	}
+	if s.ourRules, err = sortRules(s.rules); err != nil {
+		return nil, err
+	}
+	if s.routes, err = n.routes(ctx, "all"); err != nil {
+		return nil, err
+	}
+	for _, c := range fw4Chains(0) {
+		var l fw4Live
+		if l.rules, l.loaded, err = n.liveFW4(ctx, c.name); err != nil {
+			return nil, err
+		}
+		s.fw4[c.name] = l
+	}
+	s.dhcp, err = n.dhcpInstances(ctx)
+	return s, err
+}
+
+// wrong names the first thing that is not as Ensure leaves it.
+func (n *Network) wrong(now *state, a alloc) (string, error) {
 	portal, err := n.portal()
 	if err != nil {
 		return "", err
@@ -269,45 +387,37 @@ func (n *Network) wrong(ctx context.Context, a alloc) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	l, err := n.link(ctx, a.Iface)
-	if err != nil {
-		return "", err
-	}
+	l := now.links[a.Iface]
 	if !l.right(a, parent) || !slices.Contains(l.Flags, "UP") || len(l.Addrs) != 1 || l.Addrs[0] != a.Gateway.String()+"/24" || !n.noIPv6(a.Iface) {
 		return "the interface", nil
 	}
-	if ok, err := n.tableRight(ctx, a, portal); !ok || err != nil {
-		return "the firewall table", err
+	if !n.tableRight(table, script(base(a), portal), now.table) {
+		return "the firewall table", nil
 	}
-	del, add, err := n.elementChanges(ctx, a)
+	caps, err := n.limits()
 	if err != nil {
 		return "", err
 	}
-	if len(del)+len(add) > 0 {
+	if !n.tableRight(limitsTable, limitsScript(base(a), caps, false), now.caps) {
+		return "the limits of connections", nil
+	}
+	if del, add := elementChanges(now.sets, a); len(del)+len(add) > 0 {
 		return "an entry of the firewall table", nil
 	}
-	rules, err := n.policyRules(ctx)
-	if err != nil {
-		return "", err
-	}
-	if !sameSet(rules[a.Iface], wantRules(a)) || !sameSet(rules[toNet(a)], wantBarrier(a)) {
+	if !sameSet(now.ourRules[a.Iface], wantRules(a)) || !sameSet(now.ourRules[toNet(a)], wantBarrier(a)) {
 		return "a policy rule", nil
 	}
-	if why, err := n.overtaken(ctx, a); why != "" || err != nil {
-		return why, err
+	if why := overtakes(now.rules, a); why != "" {
+		return why, nil
 	}
-	routes, err := n.routes(ctx, a)
-	if err != nil {
-		return "", err
-	}
-	if !sameSet(routes, wantRoutes(a)) {
+	if !sameSet(now.routes[fmt.Sprint(a.Table)], wantRoutes(a)) {
 		return "the route table", nil
 	}
-	if ok, err := n.fw4Open(ctx, passMark(a)); !ok || err != nil {
-		return "the rules in firewall4", err
+	if !n.fw4Right(now.fw4, passMark(a)) {
+		return "the rules in firewall4", nil
 	}
-	if ok, err := n.dhcpReady(ctx, a, n.dhcpConfig(a, l.Index, portal)); !ok || err != nil {
-		return "the DHCP server", err
+	if !n.dhcpRight(now.dhcp, a, n.dhcpConfig(a, l.Index, portal)) {
+		return "the DHCP server", nil
 	}
 	return "", nil
 }
@@ -405,6 +515,9 @@ func (n *Network) Remove(ctx context.Context, a alloc) error {
 			return err
 		}
 	}
+	if err := n.forgetCounts(ctx, a); err != nil {
+		return err
+	}
 	if sets, err = n.sets(ctx); err != nil {
 		return err
 	}
@@ -419,10 +532,26 @@ func (n *Network) closeShared(ctx context.Context) error {
 	if err := n.closeFW4(ctx); err != nil {
 		return err
 	}
-	if _, err := n.run(ctx, "", "nft", "delete", "table", "inet", table); err != nil && !isAbsent(err) {
-		return err
+	for _, name := range []string{table, limitsTable} {
+		if l, err := n.listed(ctx, name); err != nil {
+			return err
+		} else if l == "" || !ourTable(l) {
+			continue
+		}
+		if _, err := n.run(ctx, "", "nft", "delete", "table", "inet", name); err != nil && !isAbsent(err) {
+			return err
+		}
 	}
-	return os.RemoveAll(n.RunDir)
+	for _, pattern := range []string{"*.json", ifacePrefix + "*.conf", ifacePrefix + "*.pid", ifacePrefix + "*.leases", "*.new"} {
+		files, _ := filepath.Glob(filepath.Join(n.RunDir, pattern))
+		for _, f := range files {
+			if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	_ = os.Remove(n.RunDir) // stays when something else is in it
+	return nil
 }
 
 // Off removes every engineer network, whoever it belongs to: the office network was turned off,
@@ -434,13 +563,13 @@ func (n *Network) Off(ctx context.Context) error {
 	}
 	defer unlock()
 	names := map[string]bool{}
-	links, err := os.ReadDir(n.SysDir)
+	links, err := n.links(ctx)
 	if err != nil {
 		return err
 	}
-	for _, l := range links {
-		if ours(l.Name()) {
-			names[l.Name()] = true
+	for name, l := range links {
+		if l.ours() {
+			names[name] = true
 		}
 	}
 	rules, err := n.policyRules(ctx)
@@ -526,11 +655,20 @@ func (n *Network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule
 	}
 	sort.Strings(want)
 	want = slices.Compact(want)
+	// asked for again and again: when the list is in place, nothing is touched and nobody waited for
+	if done := n.settled.Load(); done != nil && slices.Equal(*done, want) {
+		if now, err := n.recent(ctx); err != nil {
+			return err
+		} else if now.sets == nil || slices.Equal(now.sets["office"], want) {
+			return nil
+		}
+	}
 	unlock, err := n.lock(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	n.settled.Store(nil)
 	sets, err := n.sets(ctx)
 	if err != nil {
 		return err
@@ -580,6 +718,7 @@ func (n *Network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule
 		n.dropped, n.swept = nil, true
 	}
 	n.office = want
+	n.settled.Store(&want)
 	return nil
 }
 
@@ -588,6 +727,8 @@ func (n *Network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule
 type linkInfo struct {
 	Index  int      `json:"ifindex"`
 	Parent string   `json:"link"`
+	Name   string   `json:"ifname"`
+	Group  string   `json:"group"`
 	Flags  []string `json:"flags"`
 	Info   struct {
 		Kind string `json:"info_kind"`
@@ -604,27 +745,45 @@ type linkInfo struct {
 	Addrs []string `json:"-"`
 }
 
+// linkGroup is the group of our interfaces: the kernel takes it in the same step that makes one, so
+// there is none of ours without it. The name alone says nothing about who made an interface.
+const linkGroup = live.OfficeLinkGroup
+
+func (l linkInfo) ours() bool {
+	return l.Index != 0 && ours(l.Name) && l.Group == fmt.Sprint(linkGroup)
+}
+
 func (l linkInfo) right(a alloc, parent string) bool {
-	return l.Parent == parent && l.Info.Kind == "vlan" && l.Info.Data.ID == a.VLAN && l.Info.Data.Protocol == "802.1Q"
+	return l.ours() && l.Parent == parent && l.Info.Kind == "vlan" && l.Info.Data.ID == a.VLAN && l.Info.Data.Protocol == "802.1Q"
 }
 
 // link describes an interface; Index is 0 when there is none.
 func (n *Network) link(ctx context.Context, name string) (linkInfo, error) {
-	out, err := n.run(ctx, "", "ip", "-j", "-d", "addr", "show", "dev", name)
+	l, err := n.links(ctx, "dev", name)
+	return l[name], err
+}
+
+// links describes every interface, or those that which names.
+func (n *Network) links(ctx context.Context, which ...string) (map[string]linkInfo, error) {
+	out, err := n.run(ctx, "", "ip", append([]string{"-j", "-d", "addr", "show"}, which...)...)
 	if isAbsent(err) {
-		return linkInfo{}, nil
+		return nil, nil
 	}
 	if err != nil {
-		return linkInfo{}, err
+		return nil, err
 	}
-	var l []linkInfo
-	if err := json.Unmarshal(out, &l); err != nil || len(l) != 1 {
-		return linkInfo{}, fmt.Errorf("read the interface %s: %v", name, err)
+	var all []linkInfo
+	if err := json.Unmarshal(out, &all); err != nil {
+		return nil, fmt.Errorf("read the interfaces: %w", err)
 	}
-	for _, a := range l[0].AddrInfo {
-		l[0].Addrs = append(l[0].Addrs, fmt.Sprintf("%s/%d", a.Local, a.Bits))
+	by := map[string]linkInfo{}
+	for _, l := range all {
+		for _, a := range l.AddrInfo {
+			l.Addrs = append(l.Addrs, fmt.Sprintf("%s/%d", a.Local, a.Bits))
+		}
+		by[l.Name] = l
 	}
-	return l[0], nil
+	return by, nil
 }
 
 func (n *Network) ipv6Switch(iface string) string {
@@ -641,8 +800,8 @@ func (n *Network) ensureLink(ctx context.Context, a alloc, parent string) (int, 
 	if err != nil {
 		return 0, err
 	}
-	if l.Index != 0 && l.Info.Kind != "vlan" {
-		return 0, &backend.Error{Message: "the interface name " + a.Iface + " is already used by something else"}
+	if l.Index != 0 && !l.ours() {
+		return 0, &backend.Error{Message: notOurs("interface " + a.Iface)}
 	}
 	if l.Index != 0 && !l.right(a, parent) {
 		if err := n.removeLink(ctx, a.Iface); err != nil {
@@ -651,7 +810,7 @@ func (n *Network) ensureLink(ctx context.Context, a alloc, parent string) (int, 
 		l.Index = 0
 	}
 	if l.Index == 0 {
-		if _, err := n.run(ctx, "", "ip", "link", "add", "link", parent, "name", a.Iface, "type", "vlan", "id", fmt.Sprint(a.VLAN)); err != nil {
+		if _, err := n.run(ctx, "", "ip", "link", "add", "link", parent, "name", a.Iface, "group", fmt.Sprint(linkGroup), "type", "vlan", "id", fmt.Sprint(a.VLAN)); err != nil {
 			var c *commandError
 			if errors.As(err, &c) && (strings.Contains(c.text, "File exists") || strings.Contains(c.text, "already exists")) {
 				return 0, &backend.Error{Message: fmt.Sprintf("VLAN %d on %s is already used by another interface", a.VLAN, parent)}
@@ -698,6 +857,9 @@ func (n *Network) removeLink(ctx context.Context, iface string) error {
 	if !ours(iface) {
 		return fmt.Errorf("%q is not an engineer interface", iface)
 	}
+	if l, err := n.link(ctx, iface); err != nil || !l.ours() {
+		return err // gone, or someone else's: that one stays
+	}
 	if _, err := n.run(ctx, "", "ip", "link", "del", iface); err != nil && !isAbsent(err) {
 		return err
 	}
@@ -719,18 +881,21 @@ type policyRule struct {
 	Protocol string `json:"protocol"` // who made it
 }
 
+// madeProtocol is on every policy rule and route of ours: in Linux the "protocol" says who made it.
+// Package live knows the number too.
+var madeProtocol = fmt.Sprint(live.OfficeRuleProtocol)
+
 func wantRules(a alloc) []policyRule {
 	return []policyRule{
-		{Priority: prefCore, Src: "all", Iif: a.Iface, Mark: fmt.Sprintf("%#x", a.Mark), Table: fmt.Sprint(a.Table)},
-		{Priority: prefPassed, Src: "all", Iif: a.Iface, Mark: fmt.Sprintf("%#x", passMark(a)), Table: "main"},
-		{Priority: prefStop, Src: "all", Iif: a.Iface, Action: "prohibit"},
+		{Priority: prefCore, Src: "all", Iif: a.Iface, Mark: fmt.Sprintf("%#x", a.Mark), Table: fmt.Sprint(a.Table), Protocol: madeProtocol},
+		{Priority: prefPassed, Src: "all", Iif: a.Iface, Mark: fmt.Sprintf("%#x", passMark(a)), Table: "main", Protocol: madeProtocol},
+		{Priority: prefStop, Src: "all", Iif: a.Iface, Action: "prohibit", Protocol: madeProtocol},
 	}
 }
 
-// What keeps packets from elsewhere out of an engineer's network. They name no engineer interface,
-// so they carry a protocol number (who made the rule); package live knows it too.
+// What keeps packets from elsewhere out of an engineer's network.
 func wantBarrier(a alloc) []policyRule {
-	own := policyRule{Priority: prefOwn, Src: "all", Dst: a.CIDR.Addr().String(), DstLen: a.CIDR.Bits(), Iif: "lo", Table: "main", Protocol: fmt.Sprint(live.OfficeRuleProtocol)}
+	own := policyRule{Priority: prefOwn, Src: "all", Dst: a.CIDR.Addr().String(), DstLen: a.CIDR.Bits(), Iif: "lo", Table: "main", Protocol: madeProtocol}
 	reply, shut := own, own
 	reply.Priority, reply.Iif, reply.Mark = prefReply, "", fmt.Sprintf("%#x", passMark(a))
 	shut.Priority, shut.Iif, shut.Table, shut.Action = prefShut, "", "", "prohibit"
@@ -770,18 +935,27 @@ func (r policyRule) args() []string {
 // packets go, whatever their destination is. Then neither the way to the core nor "stop" counts. A
 // rule for certain destinations only is left alone: the table still refuses those.
 func (n *Network) overtaken(ctx context.Context, a alloc) (string, error) {
+	all, err := n.rawRules(ctx)
+	return overtakes(all, a), err
+}
+
+func (n *Network) rawRules(ctx context.Context) ([]map[string]any, error) {
 	out, err := n.run(ctx, "", "ip", "-4", "-j", "rule", "show")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var all []map[string]any
 	if err := json.Unmarshal(out, &all); err != nil {
-		return "", fmt.Errorf("read the policy rules: %w", err)
+		return nil, fmt.Errorf("read the policy rules: %w", err)
 	}
+	return all, nil
+}
+
+func overtakes(all []map[string]any, a alloc) string {
 	for _, r := range all {
 		text := func(k string) string { s, _ := r[k].(string); return s }
 		pref, _ := r["priority"].(float64)
-		if pref > prefStop || text("table") == "local" || text("oif") != "" || pref >= prefCore && text("iif") == a.Iface {
+		if pref > prefStop || text("table") == "local" || text("oif") != "" || text("protocol") == madeProtocol {
 			continue // the last: our own, which wrong compares one by one
 		}
 		if _, not := r["not"]; !not {
@@ -808,58 +982,116 @@ func (n *Network) overtaken(ctx context.Context, a alloc) (string, error) {
 				}
 			}
 		}
-		return fmt.Sprintf("the policy rule with priority %.0f comes before or among those of the engineer networks (%d and up) and matches their packets: give it a priority above %d", pref, prefCore, prefShut), nil
+		return fmt.Sprintf("the policy rule with priority %.0f comes before or among those of the engineer networks (%d and up) and matches their packets: give it a priority above %d", pref, prefCore, prefShut)
 	}
-	return "", nil
+	return ""
 }
 
-// policyRules lists the rules of every interface, and those of wantBarrier by network.
+// policyRules lists our rules: those of wantRules by interface, those of wantBarrier by network.
 func (n *Network) policyRules(ctx context.Context) (map[string][]policyRule, error) {
-	out, err := n.run(ctx, "", "ip", "-4", "-j", "rule", "show")
+	all, err := n.rawRules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return sortRules(all)
+}
+
+func sortRules(raw []map[string]any) (map[string][]policyRule, error) {
+	b, err := json.Marshal(raw)
 	if err != nil {
 		return nil, err
 	}
 	var all []policyRule
-	if err := json.Unmarshal(out, &all); err != nil {
+	if err := json.Unmarshal(b, &all); err != nil {
 		return nil, fmt.Errorf("read the policy rules: %w", err)
 	}
 	by := map[string][]policyRule{}
 	for _, r := range all {
-		if r.Protocol == fmt.Sprint(live.OfficeRuleProtocol) {
-			key := fmt.Sprintf("%s%s/%d", toNetPrefix, r.Dst, r.DstLen)
-			by[key] = append(by[key], r)
-		} else if r.Iif != "" {
-			by[r.Iif] = append(by[r.Iif], r)
+		if r.Protocol != madeProtocol {
+			continue
 		}
+		key := r.Iif
+		if !ours(key) {
+			key = fmt.Sprintf("%s%s/%d", toNetPrefix, r.Dst, r.DstLen)
+		}
+		by[key] = append(by[key], r)
 	}
 	return by, nil
+}
+
+func notOurs(what string) string {
+	return "the " + what + " exists and was not made by the office network, which needs the name or number: it is left as it is. Remove or rename it, or change the numbers of the office network"
+}
+
+// foreign names something of another owner in the place of what this network needs.
+func (n *Network) foreign(ctx context.Context, a alloc) (string, error) {
+	if l, err := n.link(ctx, a.Iface); err != nil {
+		return "", err
+	} else if l.Index != 0 && !l.ours() {
+		return notOurs("interface " + a.Iface), nil
+	}
+	for _, name := range []string{table, limitsTable} {
+		if l, err := n.listed(ctx, name); err != nil {
+			return "", err
+		} else if l != "" && !ourTable(l) {
+			return notOurs("firewall table inet " + name), nil
+		}
+	}
+	routes, err := n.routes(ctx, fmt.Sprint(a.Table))
+	if err != nil {
+		return "", err
+	}
+	for _, r := range routes[fmt.Sprint(a.Table)] {
+		if r.Protocol != madeProtocol {
+			return notOurs(fmt.Sprintf("route %s in route table %d", r.Dst, a.Table)), nil
+		}
+	}
+	for _, c := range fw4Chains(0) {
+		if b, err := os.ReadFile(c.file(n.FW4Dir)); err == nil && !strings.Contains(string(b), fw4Comment) {
+			return notOurs("file " + c.file(n.FW4Dir)), nil
+		}
+	}
+	return "", nil
 }
 
 type route struct {
 	Type string `json:"type"`
 	Dst  string `json:"dst"`
 	Dev  string `json:"dev"`
+
+	Protocol string `json:"protocol"`
 }
 
 func wantRoutes(a alloc) []route {
 	// The engineer's own range is not in this table, for source checks that look here
 	// (net.ipv4.conf.*.src_valid_mark).
-	return []route{{"local", "default", "lo"}, {"throw", a.CIDR.String(), ""}}
+	return []route{{"local", "default", "lo", madeProtocol}, {"throw", a.CIDR.String(), "", madeProtocol}}
 }
 
-func (n *Network) routes(ctx context.Context, a alloc) ([]route, error) {
-	out, err := n.run(ctx, "", "ip", "-4", "-j", "route", "show", "table", fmt.Sprint(a.Table))
+// routes lists the routes by route table, of one table or of "all". The main one is "".
+func (n *Network) routes(ctx context.Context, which string) (map[string][]route, error) {
+	out, err := n.run(ctx, "", "ip", "-4", "-j", "route", "show", "table", which)
 	if isAbsent(err) || err == nil && len(bytes.TrimSpace(out)) == 0 {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var r []route
-	if err := json.Unmarshal(out, &r); err != nil {
-		return nil, fmt.Errorf("read route table %d: %w", a.Table, err)
+	var all []struct {
+		route
+		Table string `json:"table"`
 	}
-	return r, nil
+	if err := json.Unmarshal(out, &all); err != nil {
+		return nil, fmt.Errorf("read the routes: %w", err)
+	}
+	by := map[string][]route{}
+	for _, r := range all {
+		if r.Table == "" && which != "all" { // ip names it only in a list of all
+			r.Table = which
+		}
+		by[r.Table] = append(by[r.Table], r.route)
+	}
+	return by, nil
 }
 
 func sameSet[T comparable](a, b []T) bool {
@@ -882,14 +1114,15 @@ func (n *Network) ensureRoutes(ctx context.Context, a alloc) error {
 		return err
 	}
 	// after the rules: they say which table to empty when this is cut off
-	routes, err := n.routes(ctx, a)
+	tables, err := n.routes(ctx, fmt.Sprint(a.Table))
 	if err != nil {
 		return err
 	}
+	routes := tables[fmt.Sprint(a.Table)]
 	if !sameSet(routes, wantRoutes(a)) {
 		for _, r := range routes {
 			if !slices.Contains(wantRoutes(a), r) {
-				if _, err := n.run(ctx, "", "ip", "-4", "route", "flush", "table", fmt.Sprint(a.Table)); err != nil {
+				if _, err := n.run(ctx, "", "ip", "-4", "route", "flush", "table", fmt.Sprint(a.Table), "proto", madeProtocol); err != nil {
 					return err
 				}
 				break
@@ -900,7 +1133,7 @@ func (n *Network) ensureRoutes(ctx context.Context, a alloc) error {
 			if r.Dev != "" {
 				args = append(args, "dev", r.Dev)
 			}
-			if _, err := n.run(ctx, "", "ip", append(args, "table", fmt.Sprint(a.Table))...); err != nil {
+			if _, err := n.run(ctx, "", "ip", append(args, "table", fmt.Sprint(a.Table), "proto", madeProtocol)...); err != nil {
 				return err
 			}
 		}
@@ -928,11 +1161,11 @@ func (n *Network) ensureRules(ctx context.Context, have, want []policyRule) erro
 	return nil
 }
 
-// removeRoutes empties the route table and removes the rules of each key. The table goes first: a
+// removeRoutes takes our routes out of the route table and removes the rules of each key. The table goes first: a
 // later try finds its number in the rules.
 func (n *Network) removeRoutes(ctx context.Context, tab uint32, keys ...string) error {
 	if tab > 255 { // never the router's own tables
-		if _, err := n.run(ctx, "", "ip", "-4", "route", "flush", "table", fmt.Sprint(tab)); err != nil && !isAbsent(err) {
+		if _, err := n.run(ctx, "", "ip", "-4", "route", "flush", "table", fmt.Sprint(tab), "proto", madeProtocol); err != nil && !isAbsent(err) {
 			return err
 		}
 	}
@@ -958,48 +1191,47 @@ type fingerprint struct{ Asked, Listed string }
 
 func sum(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 
-func (n *Network) listed(ctx context.Context) (string, error) {
-	out, err := n.run(ctx, "", "nft", "-s", "-t", "list", "table", "inet", table)
+// base is the mark base of the numbering.
+func base(a alloc) uint32 { return a.Mark - uint32(a.Slot) }
+
+// ourTable says whether a listed table has our comment.
+func ourTable(listed string) bool { return strings.Contains(listed, "\n\tcomment \""+madeBy) }
+
+func (n *Network) listed(ctx context.Context, name string) (string, error) {
+	out, err := n.run(ctx, "", "nft", "-s", "-t", "list", "table", "inet", name)
 	if isAbsent(err) {
 		return "", nil
 	}
 	return string(out), err
 }
 
-func (n *Network) tableRight(ctx context.Context, a alloc, p Portal) (bool, error) {
+// tableRight: the table was made with this script, and is listed as it was then.
+func (n *Network) tableRight(name, asked, listed string) bool {
 	var f fingerprint
-	b, err := os.ReadFile(filepath.Join(n.RunDir, "table.json"))
-	if err != nil || json.Unmarshal(b, &f) != nil || f.Asked != sum(script(a.Mark-uint32(a.Slot), p)) {
-		return false, nil
-	}
-	l, err := n.listed(ctx)
-	return err == nil && l != "" && f.Listed == sum(l), err
+	b, err := os.ReadFile(filepath.Join(n.RunDir, name+".json"))
+	return err == nil && json.Unmarshal(b, &f) == nil && f.Asked == sum(asked) && listed != "" && f.Listed == sum(listed)
 }
 
 func (n *Network) ensureTable(ctx context.Context, a alloc, p Portal) error {
-	if ok, err := n.tableRight(ctx, a, p); ok || err != nil {
+	s := script(base(a), p)
+	asked := s
+	before, err := n.listed(ctx, table)
+	if err != nil || n.tableRight(table, asked, before) {
 		return err
 	}
-	before, err := n.listed(ctx)
-	if err != nil {
-		return err
+	// the rules name an object that the nft command cannot make
+	if before == "" {
+		if _, err := n.run(ctx, strings.SplitAfter(s, "\n")[0], "nft", "-f", "-"); err != nil {
+			return err
+		}
 	}
-	s := script(a.Mark-uint32(a.Slot), p)
+	if err := n.noOffload(); err != nil {
+		return fmt.Errorf("prepare the firewall table: %w", err)
+	}
 	if before == "" && len(n.office) > 0 {
 		s += "add element inet " + table + " office { " + strings.Join(n.office, ", ") + " }\n"
 	}
-	if _, err := n.run(ctx, s, "nft", "-f", "-"); err != nil {
-		return err
-	}
-	l, err := n.listed(ctx)
-	if err != nil {
-		return err
-	}
-	b, err := json.Marshal(fingerprint{sum(script(a.Mark-uint32(a.Slot), p)), sum(l)})
-	if err != nil {
-		return err
-	}
-	return writeFile(filepath.Join(n.RunDir, "table.json"), string(b))
+	return n.makeTable(ctx, table, s, asked)
 }
 
 // sets lists the elements of every set and map, sorted; nil when there is no table.
@@ -1080,10 +1312,14 @@ func elementText(b json.RawMessage) (string, error) {
 			Addr string `json:"addr"`
 			Len  int    `json:"len"`
 		} `json:"prefix"`
+		Range []json.RawMessage `json:"range"`
 	}
 	if json.Unmarshal(b, &o) == nil {
 		if o.Prefix != nil {
 			return fmt.Sprintf("%s/%d", o.Prefix.Addr, o.Prefix.Len), nil
+		}
+		if len(o.Range) == 2 {
+			return join(o.Range, "-")
 		}
 		if len(o.Concat) > 0 {
 			return join(o.Concat, " . ")
@@ -1097,16 +1333,18 @@ func belongs(a alloc, set, e string) bool {
 	if set == "cidrs" {
 		return e == a.CIDR.String()
 	}
+	if set == "ports" {
+		return e == portBlock(a)
+	}
+	if set == "ways" || set == "gates" || set == "gates6" {
+		return false
+	}
 	first, _, _ := strings.Cut(e, " ")
 	return first == a.Iface
 }
 
 // elementChanges is what has to go from and come to the sets. The gate is not looked at.
-func (n *Network) elementChanges(ctx context.Context, a alloc) (del, add []string, err error) {
-	sets, err := n.sets(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
+func elementChanges(sets map[string][]string, a alloc) (del, add []string) {
 	want := elements(a)
 	for _, set := range sortedKeys(want) {
 		found := false
@@ -1122,7 +1360,7 @@ func (n *Network) elementChanges(ctx context.Context, a alloc) (del, add []strin
 			add = append(add, set+" { "+want[set]+" }")
 		}
 	}
-	return del, add, nil
+	return del, add
 }
 
 func (n *Network) ensureElements(ctx context.Context, a alloc) error {
@@ -1130,9 +1368,9 @@ func (n *Network) ensureElements(ctx context.Context, a alloc) error {
 	if err != nil {
 		return err
 	}
-	del, add, err := n.elementChanges(ctx, a)
-	if err != nil || len(del)+len(add) == 0 {
-		return err
+	del, add := elementChanges(sets, a)
+	if len(del)+len(add) == 0 {
+		return nil
 	}
 	// a network that was not there begins closed, whatever a removal that was cut off left
 	if !slices.ContainsFunc(sets["src"], func(e string) bool { return belongs(a, "src", e) }) {

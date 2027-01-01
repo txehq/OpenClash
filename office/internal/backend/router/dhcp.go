@@ -88,17 +88,18 @@ func (n *Network) dhcpCommand(iface string) []string {
 // dhcpReady: procd runs it with this configuration, and it wrote its pid, which it does once
 // it holds its sockets.
 func (n *Network) dhcpReady(ctx context.Context, a alloc, config string) (bool, error) {
-	if b, err := os.ReadFile(n.dhcpFile(a.Iface, "conf")); err != nil || string(b) != config {
-		return false, nil
-	}
 	all, err := n.dhcpInstances(ctx)
-	if err != nil {
-		return false, err
+	return err == nil && n.dhcpRight(all, a, config), err
+}
+
+func (n *Network) dhcpRight(all map[string]procdInstance, a alloc, config string) bool {
+	if b, err := os.ReadFile(n.dhcpFile(a.Iface, "conf")); err != nil || string(b) != config {
+		return false
 	}
 	i := all[a.Iface]
 	pid, err := os.ReadFile(n.dhcpFile(a.Iface, "pid"))
 	return err == nil && i.Running && i.PID > 0 && strings.TrimSpace(string(pid)) == fmt.Sprint(i.PID) &&
-		strings.Join(i.Command, " ") == strings.Join(n.dhcpCommand(a.Iface), " "), nil
+		strings.Join(i.Command, " ") == strings.Join(n.dhcpCommand(a.Iface), " ")
 }
 
 func (n *Network) startDHCP(ctx context.Context, a alloc, config string) error {

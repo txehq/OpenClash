@@ -23,6 +23,7 @@ const (
 	nftNewElem       = subsysNFT | 12
 	nftGetElem       = subsysNFT | 13
 	nftDelElem       = subsysNFT | 14
+	nftNewObj        = subsysNFT | 18
 	ctGet            = subsysConntrack | 1
 	ctDelete         = subsysConntrack | 2
 	familyINET       = 1 // NFPROTO_INET
@@ -172,6 +173,33 @@ func elementMessage(kind, flags int, seq uint32, e element) []byte {
 
 // writeElements adds, then deletes, in one transaction: all of it happens or nothing.
 func writeElements(add, del []element) error {
+	var all []func(seq uint32) []byte
+	for _, e := range add {
+		all = append(all, func(seq uint32) []byte {
+			return elementMessage(nftNewElem, syscall.NLM_F_CREATE|syscall.NLM_F_ACK, seq, e)
+		})
+	}
+	for _, e := range del {
+		all = append(all, func(seq uint32) []byte { return elementMessage(nftDelElem, syscall.NLM_F_ACK, seq, e) })
+	}
+	return transact(all)
+}
+
+// addNeverOffload makes the object "never-offload" of the table. A connection that had it set has
+// the extension of a helper, and the kernel never offloads one that has (nft_flow_offload_eval),
+// whoever's rule asks for it. The object is a "ct expectation" that expects nothing: its size is 0,
+// which the nft command cannot write.
+func addNeverOffload() error {
+	return transact([]func(uint32) []byte{func(seq uint32) []byte {
+		return message(nftNewObj, syscall.NLM_F_CREATE|syscall.NLM_F_ACK, seq, familyINET, 0, join(
+			attr(1, str(table)), attr(2, str(neverOffload)), attr(3, []byte{0, 0, 0, 9}), // NFTA_OBJ_TABLE, _NAME, _TYPE: NFT_OBJECT_CT_EXPECT
+			attr(4|nested, join(attr(1, []byte{0, syscall.AF_INET}), attr(2, []byte{syscall.IPPROTO_TCP}), // NFTA_CT_EXPECT_L3PROTO, _L4PROTO
+				attr(3, []byte{0, 9}), attr(4, binary.NativeEndian.AppendUint32(nil, 1000)), attr(5, []byte{0}))))) // _DPORT, _TIMEOUT, _SIZE
+	}})
+}
+
+// transact sends the messages as one transaction. Each must ask for an acknowledgement.
+func transact(all []func(seq uint32) []byte) error {
 	c, err := dial()
 	if err != nil {
 		return err
@@ -179,19 +207,15 @@ func writeElements(add, del []element) error {
 	defer c.close()
 	batch := message(batchBegin, 0, 1, 0, subsysNFT>>8, nil)
 	seq := uint32(1)
-	for _, e := range add {
+	for _, m := range all {
 		seq++
-		batch = append(batch, elementMessage(nftNewElem, syscall.NLM_F_CREATE|syscall.NLM_F_ACK, seq, e)...)
-	}
-	for _, e := range del {
-		seq++
-		batch = append(batch, elementMessage(nftDelElem, syscall.NLM_F_ACK, seq, e)...)
+		batch = append(batch, m(seq)...)
 	}
 	batch = append(batch, message(batchEnd, 0, seq+1, 0, subsysNFT>>8, nil)...)
 	if err := c.send(batch); err != nil {
 		return err
 	}
-	left := len(add) + len(del)
+	left := len(all)
 	return c.receive(func(m syscall.NetlinkMessage) (bool, error) {
 		if m.Header.Type != syscall.NLMSG_ERROR {
 			return false, nil

@@ -8,6 +8,9 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/../../../luci-app-openclash/tests/vm/common-host.sh"
 NAME=${OC_OFFICE_VM:-oc-office-vm}
 
+# names <pins>: the packages in it
+names() { grep -oE ' [^ _]+_[^ ]+\.ipk ' "$1" | cut -d_ -f1 | sort -u; }
+
 # fetch <pins>: every file of a pins list, checked by sha256
 fetch() {
    # shellcheck disable=SC2016
@@ -32,6 +35,11 @@ ensure_base() {
    # The package lines then come from the feed's index, by the harness's own pkgs.sh, into a
    # pins file of this directory; the image, stock OpenClash and the core stay as pinned.
    local pins=$OCVM_DIR/pins
+   # a package that came to the list since then: everything is made again
+   if [ -f "$pins" ] && [ -n "$(comm -23 <(names "$VMD/pins") <(names "$pins"))" ]; then
+      rm -f "$pins" # the images belong to root
+      docker run --rm -v "$OCVM_DIR:/state" "$IMAGE" rm -f /state/base/owrt-stock.img /state/base/office-network.img
+   fi
    if [ ! -f "$pins" ]; then
       if fetch "$VMD/pins"; then cp "$VMD/pins" "$pins"
       else

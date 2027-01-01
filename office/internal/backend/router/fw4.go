@@ -141,6 +141,15 @@ func sameRules(live []fw4Rule, want []string) bool {
 	return true
 }
 
+// fw4Live is a chain of the running fw4.
+type fw4Live struct {
+	rules  []fw4Rule
+	loaded bool
+}
+
+// dirMark is a file in the directories for includes that were not there before. fw4 reads *.nft only.
+const dirMark = ".made-by-openclash-office"
+
 // openFW4 puts the rules into the files and the running firewall.
 func (n *Network) openFW4(ctx context.Context, pass uint32) error {
 	unlock, err := n.lockFW4(ctx)
@@ -149,6 +158,15 @@ func (n *Network) openFW4(ctx context.Context, pass uint32) error {
 	}
 	defer unlock()
 	for _, c := range fw4Chains(pass) {
+		for _, dir := range []string{n.FW4Dir, filepath.Join(n.FW4Dir, c.name)} {
+			if err := os.Mkdir(dir, 0o755); err == nil {
+				if err := os.WriteFile(filepath.Join(dir, dirMark), nil, 0o644); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, os.ErrExist) {
+				return err
+			}
+		}
 		if err := writeFile(c.file(n.FW4Dir), c.text()); err != nil {
 			return err
 		}
@@ -182,21 +200,26 @@ func (n *Network) openFW4(ctx context.Context, pass uint32) error {
 	return nil
 }
 
-// fw4Open reports whether the files and the running firewall have exactly our rules.
-func (n *Network) fw4Open(ctx context.Context, pass uint32) (bool, error) {
+// fw4Right reports whether the files and the running firewall have exactly our rules.
+func (n *Network) fw4Right(live map[string]fw4Live, pass uint32) bool {
 	for _, c := range fw4Chains(pass) {
 		if b, err := os.ReadFile(c.file(n.FW4Dir)); err != nil || string(b) != c.text() {
-			return false, nil
+			return false
 		}
-		rules, loaded, err := n.liveFW4(ctx, c.name)
-		if err != nil {
-			return false, err
-		}
-		if loaded && !sameRules(oursIn(rules), c.rules) {
-			return false, nil
+		if l := live[c.name]; l.loaded && !sameRules(oursIn(l.rules), c.rules) {
+			return false
 		}
 	}
-	return true, nil
+	return true
+}
+
+// removeMarkedDir removes an empty directory that openFW4 made.
+func removeMarkedDir(dir string) {
+	left, err := os.ReadDir(dir)
+	if err == nil && len(left) == 1 && left[0].Name() == dirMark {
+		_ = os.Remove(filepath.Join(dir, dirMark))
+		_ = os.Remove(dir)
+	}
 }
 
 // closeFW4 takes out our rules, and nothing else.
@@ -207,11 +230,12 @@ func (n *Network) closeFW4(ctx context.Context) error {
 	}
 	defer unlock()
 	for _, c := range fw4Chains(0) {
-		if err := os.Remove(c.file(n.FW4Dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if b, err := os.ReadFile(c.file(n.FW4Dir)); err == nil && strings.Contains(string(b), fw4Comment) {
+			if err := os.Remove(c.file(n.FW4Dir)); err != nil {
+				return err
+			}
 		}
-		// the directories are ours only when the package found none; an empty one is no use to fw4
-		_ = os.Remove(filepath.Join(n.FW4Dir, c.name))
+		removeMarkedDir(filepath.Join(n.FW4Dir, c.name))
 		rules, _, err := n.liveFW4(ctx, c.name)
 		if err != nil {
 			return err
@@ -227,6 +251,6 @@ func (n *Network) closeFW4(ctx context.Context) error {
 			return err
 		}
 	}
-	_ = os.Remove(n.FW4Dir)
+	removeMarkedDir(n.FW4Dir)
 	return nil
 }

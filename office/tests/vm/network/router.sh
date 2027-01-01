@@ -5,10 +5,7 @@ cores_up 60; put; clients
 r 'uci -q delete dhcp.lan.ignore; uci set dhcp.lan=dhcp; uci set dhcp.lan.interface=lan; uci set dhcp.lan.start=100; uci set dhcp.lan.limit=50; uci set dhcp.lan.leasetime=1h; uci set dhcp.lan.force=1; uci commit dhcp; /etc/init.d/dnsmasq restart'; sleep 20
 rm -f /tmp/cont.json*; ip netns exec ocA python3 /src/multi-instance/host/cont.py 10.0.0.1 7874 /tmp/cont.json > /tmp/cont.log 2>&1 &
 sleep 6
-# instance 1's watchdog adds the WAN's address to its own list about a minute after the boot
-for _ in $(seq 1 45); do r 'nft list set inet fw4 localnetwork' | grep -q 203.0.113 && break; sleep 2; done
-for _ in $(seq 1 10); do snap /tmp/s0; sleep 4; snap /tmp/s0b; cmp -s /tmp/s0 /tmp/s0b && break; done
-cmp -s /tmp/s0 /tmp/s0b && ok "the router is at rest" || bad "not at rest: $(diff /tmp/s0 /tmp/s0b | head -5)"
+at_rest
 base() { r 'nft -s list chain inet fw4 input; nft -s list chain inet fw4 forward' | grep -v 'OpenClash\|openclash\|\[oc1'; }
 echo "== refused before the first change"
 r 'ip link add link br-lan name other type vlan id 401'; snap /tmp/a; want "a VLAN in use" '^error: VLAN 401 on br-lan is already used' "$(r "$P ensure 1" 2>/dev/null)"; snap /tmp/b

@@ -585,7 +585,8 @@ func (e *Engine) record(entry officelog.Entry) {
 	}
 }
 
-// Preflight lists everything that keeps the feature from being used as configured.
+// Preflight lists everything that keeps the feature from being used as configured, then notes, which
+// keep nothing from it.
 func (e *Engine) Preflight(ctx context.Context) []config.Problem {
 	return preflight(ctx, e.Options, e.Store.Get(), e.snapshot)
 }
@@ -610,5 +611,5 @@ func preflight(ctx context.Context, o Options, s *store.State, snapshot func(con
 	if err != nil {
 		return append(out, config.Problem{Code: "live_read_failed", Message: "the router's state cannot be read: " + secret.Scrub(err.Error(), s.Secrets()...)})
 	}
-	return append(out, numbering.Check(o.Config, snap, s.Allocs())...)
+	return append(append(out, numbering.Check(o.Config, snap, s.Allocs())...), o.Config.Notes(snap.Connections)...)
 }

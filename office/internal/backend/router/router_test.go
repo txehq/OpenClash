@@ -22,7 +22,7 @@ import (
 )
 
 var one = numbering.Alloc{Slot: 1, Instance: 11, VLAN: 401, CIDR: netip.MustParsePrefix("10.40.1.0/24"), Gateway: netip.MustParseAddr("10.40.1.1"),
-	Iface: "oceng1", Mark: 0x4001, Table: 0x4001, Ports: numbering.Ports{Redir: 20012, DNS: 20014, TProxy: 20015}, FakeIP: netip.MustParsePrefix("198.19.8.0/21")}
+	Iface: "oceng1", Mark: 0x4001, Table: 0x4001, Ports: numbering.Ports{HTTP: 20010, Redir: 20012, DNS: 20014, TProxy: 20015}, FakeIP: netip.MustParsePrefix("198.19.8.0/21")}
 
 // kernel stands in for the sets of the gate and for the connections.
 type kernel struct {
@@ -227,24 +227,25 @@ func TestGateWhileAQuestionHangs(t *testing.T) {
 
 func TestOvertaken(t *testing.T) {
 	for rule, want := range map[string]bool{
-		`{"priority":0,"src":"all","table":"local"}`:                                             false,
-		`{"priority":400,"src":"all","fwmark":"0x162","table":"354"}`:                            false,
-		`{"priority":400,"src":"all","fwmark":"0x4001","table":"7"}`:                             true,
-		`{"priority":400,"src":"all","fwmark":"0x0","fwmask":"0xff","table":"7"}`:                true,
-		`{"priority":100,"src":"all","table":"7"}`:                                               true,
-		`{"priority":100,"not":null,"src":"all","fwmark":"0xca6c","table":"51820"}`:              true,
-		`{"priority":100,"src":"10.0.0.0","srclen":8,"table":"7"}`:                               true,
-		`{"priority":100,"src":"192.0.2.0","srclen":24,"table":"7"}`:                             false,
-		`{"priority":100,"src":"192.0.2.7","table":"7"}`:                                         false,
-		`{"priority":100,"src":"all","iif":"br-lan","table":"7"}`:                                false,
-		`{"priority":100,"src":"all","dst":"198.51.100.0","dstlen":24,"table":"7"}`:              false,
-		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385"}`:          false,
-		`{"priority":401,"src":"all","table":"7"}`:                                               true,
-		`{"priority":402,"src":"all","table":"7"}`:                                               true,
-		`{"priority":403,"src":"all","table":"7"}`:                                               true,
-		`{"priority":403,"src":"all","iif":"oceng2","action":"prohibit"}`:                        false,
-		`{"priority":404,"src":"all","dst":"10.40.1.0","dstlen":24,"iif":"lo","protocol":"204"}`: false,
-		`{"priority":32766,"src":"all","table":"main"}`:                                          false,
+		`{"priority":0,"src":"all","table":"local"}`:                                                     false,
+		`{"priority":400,"src":"all","fwmark":"0x162","table":"354"}`:                                    false,
+		`{"priority":400,"src":"all","fwmark":"0x4001","table":"7"}`:                                     true,
+		`{"priority":400,"src":"all","fwmark":"0x0","fwmask":"0xff","table":"7"}`:                        true,
+		`{"priority":100,"src":"all","table":"7"}`:                                                       true,
+		`{"priority":100,"not":null,"src":"all","fwmark":"0xca6c","table":"51820"}`:                      true,
+		`{"priority":100,"src":"10.0.0.0","srclen":8,"table":"7"}`:                                       true,
+		`{"priority":100,"src":"192.0.2.0","srclen":24,"table":"7"}`:                                     false,
+		`{"priority":100,"src":"192.0.2.7","table":"7"}`:                                                 false,
+		`{"priority":100,"src":"all","iif":"br-lan","table":"7"}`:                                        false,
+		`{"priority":100,"src":"all","dst":"198.51.100.0","dstlen":24,"table":"7"}`:                      false,
+		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385"}`:                  true,
+		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385","protocol":"204"}`: false,
+		`{"priority":401,"src":"all","table":"7"}`:                                                       true,
+		`{"priority":402,"src":"all","table":"7"}`:                                                       true,
+		`{"priority":403,"src":"all","table":"7"}`:                                                       true,
+		`{"priority":403,"src":"all","iif":"oceng2","action":"prohibit","protocol":"204"}`:               false,
+		`{"priority":404,"src":"all","dst":"10.40.1.0","dstlen":24,"iif":"lo","protocol":"204"}`:         false,
+		`{"priority":32766,"src":"all","table":"main"}`:                                                  false,
 	} {
 		n := &Network{run: func(context.Context, string, string, ...string) ([]byte, error) { return []byte("[" + rule + "]"), nil }}
 		if why, err := n.overtaken(context.Background(), one); err != nil || (why != "") != want {
@@ -306,7 +307,7 @@ func TestTableWithoutPortal(t *testing.T) {
 	if !strings.Contains(on, "meta mark 0x14000-0x140fe ct direction original goto core") || !strings.Contains(on, "meta mark set 0x24000") {
 		t.Error("the marks are not those of the mark base")
 	}
-	if !strings.HasPrefix(on, "add table inet oc_office\nflush table inet oc_office\n") || strings.Contains(on, "delete") {
+	if !strings.HasPrefix(on, "add table inet oc_office { comment \"made by openclash-office\"; }\nflush table inet oc_office\n") || strings.Contains(on, "delete") {
 		t.Error("an update must keep the sets, or the gate changes with it")
 	}
 }
@@ -321,7 +322,7 @@ func TestParseSets(t *testing.T) {
 {"set":{"name":"pool","elem":[{"concat":["oceng1",{"prefix":{"addr":"198.19.8.0","len":21}}]}]}},
 {"set":{"name":"own","elem":[{"concat":["oceng1",16385]}]}},
 {"set":{"name":"office"}},
-{"map":{"name":"to_mark","map":"mark","elem":[["oceng1",16385]]}},{"map":{"name":"to_redir","elem":[["oceng1",20012]]}},
+{"set":{"name":"ports","elem":[{"range":[20010,20019]}]}},{"map":{"name":"to_mark","map":"mark","elem":[["oceng1",16385]]}},{"map":{"name":"to_redir","elem":[["oceng1",20012]]}},
 {"map":{"name":"to_tproxy","elem":[["oceng1",20015]]}},{"map":{"name":"to_dns","elem":[["oceng1",20014]]}}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +335,7 @@ func TestParseSets(t *testing.T) {
 			t.Errorf("%s: %q is not taken for this engineer's", set, want)
 		}
 	}
-	if _, err := parseSets([]byte(`{"nftables":[{"set":{"name":"x","elem":[{"range":[1,2]}]}}]}`)); err == nil {
+	if _, err := parseSets([]byte(`{"nftables":[{"set":{"name":"x","elem":[{"other":[1,2]}]}}]}`)); err == nil {
 		t.Error("an entry that cannot be read was passed over")
 	}
 }
@@ -353,7 +354,7 @@ func onDisk(t *testing.T, files map[string]string) *Network {
 	}
 	return &Network{ConfigDir: dir, RunDir: filepath.Join(dir, "run"), FW4Dir: filepath.Join(dir, "fw4"), FW4Lock: filepath.Join(dir, "lock"),
 		SysDir: filepath.Join(dir, "sys"), ProcDir: filepath.Join(dir, "proc"), turn: make(chan struct{}, 1),
-		end: func(context.Context, func(flow) bool) error { return nil },
+		end: func(context.Context, func(flow) bool) error { return nil }, noOffload: func() error { return nil },
 		run: func(_ context.Context, _, name string, args ...string) ([]byte, error) {
 			t.Errorf("this ran: %s %v", name, args)
 			return nil, errors.New("no")
@@ -395,7 +396,7 @@ func TestRefusedBeforeTheFirstChange(t *testing.T) {
 
 func TestPortalSettings(t *testing.T) {
 	p, err := onDisk(t, map[string]string{"oc-office": "config office 'office'\n\toption portal_host 'portal.example.net'\nconfig portal 'portal'\n\toption enabled '1'\n\toption dns_port '19153'\n"}).portal()
-	if want := (Portal{true, "portal.example.net", 19443, 19080, 19153}); p != want || err != nil {
+	if want := (Portal{true, "portal.example.net", 19443, 19080, 19153, 20000}); p != want || err != nil {
 		t.Errorf("%+v, %v", p, err)
 	}
 	for _, files := range []map[string]string{nil, {"oc-office": "config office\n"}, {"oc-office": "config portal\n\toption enabled '0'\n"}} {
@@ -460,7 +461,6 @@ const liveInput = `table inet fw4 {
 // Rules in the running firewall: added once, before fw4's own, an older mark replaced, and only ours go.
 func TestFW4Rules(t *testing.T) {
 	n := onDisk(t, nil)
-	_ = os.MkdirAll(filepath.Join(n.FW4Dir, "input"), 0o755)
 	old := "\t\tiifname \"oceng*\" meta mark 0x00029000 accept comment \"" + fw4Comment + "\" # handle 55\n"
 	live := old
 	var scripts []string
@@ -487,8 +487,9 @@ func TestFW4Rules(t *testing.T) {
 		t.Fatalf("%q, want %q", scripts, want)
 	}
 	live = "\t\t" + rule + " # handle 56\n"
-	if ok, err := n.fw4Open(ctx, 0x24000); !ok || err != nil {
-		t.Errorf("complete: %v %v", ok, err)
+	rules, loaded, err := n.liveFW4(ctx, "input")
+	if !n.fw4Right(map[string]fw4Live{"input": {rules, loaded}}, 0x24000) || err != nil {
+		t.Errorf("not complete: %v", err)
 	}
 	if err := n.openFW4(ctx, 0x24000); err != nil || len(scripts) != 1 {
 		t.Errorf("a second time: %v, %q", err, scripts)
@@ -524,6 +525,9 @@ func TestOfficeAccess(t *testing.T) {
 	now := `{"set":{"name":"cidrs","elem":[{"prefix":{"addr":"10.40.1.0","len":24}}]}},{"set":{"name":"office","elem":[{"concat":["192.168.7.5","tcp",443]}]}}`
 	var ran []string
 	n.run = func(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+		if name != "nft" {
+			return []byte(map[string]string{"ip": "[]", "ubus": "{}"}[name]), nil
+		}
 		if stdin != "" {
 			ran = append(ran, stdin)
 			now = strings.Replace(now, "443", "80", 1)
@@ -563,7 +567,11 @@ func TestOfficeAccess(t *testing.T) {
 	}
 	// a UDP service that goes is known by the list it was on
 	now = strings.Replace(now, `"192.168.7.5","tcp",80`, `"192.0.2.9","udp",443`, 1)
-	n.run = func(_ context.Context, stdin, _ string, _ ...string) ([]byte, error) {
+	n.changes.Add(1) // or it would trust what it read a moment ago
+	n.run = func(_ context.Context, stdin, name string, _ ...string) ([]byte, error) {
+		if name != "nft" {
+			return []byte(map[string]string{"ip": "[]", "ubus": "{}"}[name]), nil
+		}
 		if stdin != "" {
 			now = strings.Replace(now, `"192.0.2.9","udp",443`, `"192.168.7.5","tcp",80`, 1)
 		}

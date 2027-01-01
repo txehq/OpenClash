@@ -5,6 +5,9 @@
 //
 //	netctl ensure|inspect|remove <slot> ; netctl open|portal|block|state <slot> ; netctl off
 //	netctl clashes           the numbering check, with slots 1 and 2 given out
+//	netctl watch             as the daemon does all the time; until it is killed
+//	netctl beside <slot> <other>   inspect slot while Ensure of the other hangs, with an ip in /tmp/hangs
+//	netctl minute <n> <seconds> [<service>]...   ask for n engineers again and again
 //	netctl hung <slot>        with an nft in /tmp/hangs that never returns
 //	netctl office [<ip> <tcp|udp> <port>]...
 package main
@@ -35,7 +38,7 @@ func alloc(slot int) numbering.Alloc {
 
 func main() {
 	n, g := router.New()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	args := os.Args[1:]
 	slot := 0
@@ -92,6 +95,65 @@ func main() {
 			fmt.Printf("access: %v, opened and blocked in %d ms while nft hangs\n", s, time.Since(t).Milliseconds())
 			stop()
 			<-left
+		}
+	case "watch":
+		n.Watch(context.Background(), func(err error) { fmt.Println("error:", err) })
+	case "beside":
+		if err = os.Setenv("PATH", "/tmp/hangs:"+os.Getenv("PATH")); err != nil {
+			break
+		}
+		other, _ := strconv.Atoi(args[2])
+		end, stop := context.WithCancel(ctx)
+		left := make(chan error)
+		go func() { left <- n.Ensure(end, alloc(other)) }()
+		time.Sleep(time.Second)
+		soon, done := context.WithTimeout(ctx, 5*time.Second)
+		t := time.Now()
+		ok, e := n.Inspect(soon, alloc(slot))
+		done()
+		fmt.Printf("complete: %v %v after %d ms while another hangs\n", ok, e, time.Since(t).Milliseconds())
+		stop()
+		err = fmt.Errorf("the other: %w", <-left)
+	case "minute": // as the engine asks again and again, for <seconds>: the slowest answer
+		var list []backend.AccessRule
+		for a := args[3:]; len(a) >= 3; a = a[3:] {
+			port, _ := strconv.Atoi(a[2])
+			list = append(list, backend.AccessRule{Address: a[0], Protocol: a[1], Port: port})
+		}
+		secs, _ := strconv.Atoi(args[2])
+		if err = n.SetOfficeAccess(ctx, list); err != nil {
+			break
+		}
+		var worst [3]time.Duration
+		bad, asked := 0, 0
+		for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+			s := 1 + asked%slot
+			asked += 7
+			one, done := context.WithTimeout(context.Background(), 10*time.Second)
+			t := time.Now()
+			ok, e := n.Inspect(one, alloc(s))
+			worst[0] = max(worst[0], time.Since(t))
+			t = time.Now()
+			_, e2 := g.State(one, alloc(s))
+			worst[1] = max(worst[1], time.Since(t))
+			t = time.Now()
+			e3 := n.SetOfficeAccess(one, list)
+			worst[2] = max(worst[2], time.Since(t))
+			done()
+			if !ok || e != nil || e2 != nil || e3 != nil {
+				bad++
+				fmt.Println("slot", s, ok, e, e2, e3)
+			}
+		}
+		fmt.Printf("bad=%d inspect=%dms state=%dms access=%dms\n", bad, worst[0].Milliseconds(), worst[1].Milliseconds(), worst[2].Milliseconds())
+	case "inspect-all": // as the engine asks for everybody
+		for s := 1; s <= slot; s++ {
+			if ok, e := n.Inspect(ctx, alloc(s)); !ok || e != nil {
+				err = fmt.Errorf("slot %d: %v %v", s, ok, e)
+			}
+			if _, e := g.State(ctx, alloc(s)); e != nil {
+				err = e
+			}
 		}
 	case "clashes": // what the check before the first change says while slots 1 and 2 are set up
 		var snap live.Snapshot

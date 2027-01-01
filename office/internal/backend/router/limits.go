@@ -1,0 +1,171 @@
+//go:build linux
+
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/txehq/OpenClash/office/internal/config"
+)
+
+// The kernel has one table of connections for the whole router. When it is full, the packets of
+// everybody are dropped. So the engineers together, with what their cores open, get a part of it
+// (config.Limits), and nobody of them can take all of that.
+//
+// This is a table of its own because its sets hold an entry a connection: whoever lists the other
+// table, as Inspect does, would have to read them.
+const limitsTable = "oc_office_limits"
+
+// A connection needs room in two counts:
+//
+//   - "ct count" counts what is open. The kernel looks each one up when a new one comes, so what
+//     ended, in whatever way, is not counted any more. It does not know TCP connections that were
+//     closed, and those stay in the kernel's table for two more minutes.
+//   - The set "short" has every TCP connection that is new or closing, for two minutes from its
+//     last packet; it is full at its size. An entry goes by itself.
+//
+// The sets keep their elements when the rules are loaded again. "together" is cut into 64 parts by the
+// number of the connection, because a count is as slow as it is long.
+const limitRules = `table inet oc_office_limits {
+	set each { type ifname; size 255; flags dynamic; }
+	set each_new { type ifname; size 255; flags dynamic; }
+	set each_core { type mark; size 255; flags dynamic; }
+	set each_core_new { type mark; size 255; flags dynamic; }
+	set each_spare { type ifname; size 255; flags dynamic; }
+	set each_spare_new { type ifname; size 255; flags dynamic; }
+	set together { typeof ct id; size 64; flags dynamic; }
+	set short { typeof ct id; size SHORT; flags dynamic,timeout; }
+	set spare { typeof ct id; size SPARE; flags dynamic,timeout; }
+
+	chain engineers {
+		type filter hook prerouting priority mangle - 14; policy accept;
+		iifname != "oceng*" accept
+		ct status confirmed goto known
+		meta l4proto tcp add @each_new { iifname limit rate over EACH_RATE/minute burst EACH_BURST packets } goto full
+		add @each { iifname ct count over EACH_OPEN } goto full
+		goto room
+	}
+	chain cores {
+		type filter hook output priority filter - 9; policy accept;
+		meta mark != CORES accept
+		ct direction reply accept
+		ct status confirmed goto known
+		meta l4proto tcp add @each_core_new { meta mark limit rate over CORE_RATE/minute burst CORE_BURST packets } goto full
+		add @each_core { meta mark ct count over CORE_OPEN } goto full
+		goto room
+	}
+	chain known {
+		meta l4proto tcp ct expiration <= 2m update @short { ct id timeout 125s }
+		accept
+	}
+	chain room {
+		add @together { ct id & 0x3f ct count over PART } goto full
+		meta l4proto != tcp accept
+		add @short { ct id timeout 125s } accept
+		goto full
+	}
+	chain full {
+		iifname "oceng*" th dport { 53, 67 } jump last
+		iifname "oceng*" tcp dport { 80, 443 } fib daddr type local jump last
+		iifname "oceng*" meta l4proto tcp counter reject with tcp reset comment "over the limit"
+		iifname "oceng*" counter drop comment "over the limit"
+		counter reject comment "a core over the limit"
+	}
+	chain last {
+		add @each_spare_new { iifname limit rate over 240/minute burst 120 packets } return
+		add @each_spare { iifname ct count over 120 } return
+		add @spare { ct id timeout 185s } counter accept comment "DNS and the portal over the limit"
+	}
+}
+`
+
+// limitsScript makes the table. fresh throws the counts away, which changed numbers need.
+func limitsScript(mark uint32, l config.Limits, fresh bool) string {
+	r := strings.NewReplacer(
+		"CORES", fmt.Sprintf("%#x-%#x", mark|coreBit|1, mark|coreBit+maxSlot),
+		"SHORT", fmt.Sprint(l.Short()), "SPARE", fmt.Sprint(l.Spare()), "PART", fmt.Sprint(l.Open()/64),
+		"EACH_OPEN", fmt.Sprint(l.Each), "EACH_BURST", fmt.Sprint(l.Each/2), "EACH_RATE", fmt.Sprint(l.Each/4),
+		"CORE_OPEN", fmt.Sprint(l.Core()), "CORE_BURST", fmt.Sprint(l.Core()/2), "CORE_RATE", fmt.Sprint(l.Core()/4),
+	)
+	head := "add table inet " + limitsTable + " { comment \"" + limitsComment(l) + "\"; }\n"
+	if fresh {
+		return head + "delete table inet " + limitsTable + "\n" + head + r.Replace(limitRules)
+	}
+	return head + "flush table inet " + limitsTable + "\n" + r.Replace(limitRules)
+}
+
+// limitsComment has the numbers the sets were made with. The sets, and each entry in them, keep those.
+func limitsComment(l config.Limits) string {
+	return fmt.Sprintf("%s: %d each, %d together", madeBy, l.Each, l.All)
+}
+
+// limits are the numbers for this router, now.
+func (n *Network) limits() (config.Limits, error) {
+	b, err := os.ReadFile(filepath.Join(n.ProcDir, "netfilter", "nf_conntrack_max"))
+	if err != nil {
+		return config.Limits{}, fmt.Errorf("read the size of the connection table: %w", err)
+	}
+	size, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return config.Limits{}, fmt.Errorf("read the size of the connection table: %w", err)
+	}
+	c, _, err := config.Load(filepath.Join(n.ConfigDir, "oc-office"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return config.Limits{}, err
+	}
+	return c.Limits(size), nil
+}
+
+func (n *Network) ensureLimits(ctx context.Context, a alloc) error {
+	l, err := n.limits()
+	if err != nil {
+		return err
+	}
+	keep := limitsScript(base(a), l, false)
+	listed, err := n.listed(ctx, limitsTable)
+	if err != nil || n.tableRight(limitsTable, keep, listed) {
+		return err
+	}
+	if strings.Contains(listed, `"`+limitsComment(l)+`"`) { // only the rules: everybody stays counted
+		err := n.makeTable(ctx, limitsTable, keep, keep)
+		var c *commandError
+		if err == nil || ctx.Err() != nil || !errors.As(err, &c) {
+			return err
+		}
+	}
+	return n.makeTable(ctx, limitsTable, limitsScript(base(a), l, true), keep)
+}
+
+// makeTable runs the script and writes down what was asked for and how nft lists the result.
+func (n *Network) makeTable(ctx context.Context, name, script, asked string) error {
+	if _, err := n.run(ctx, script, "nft", "-f", "-"); err != nil {
+		return err
+	}
+	l, err := n.listed(ctx, name)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(fingerprint{sum(asked), sum(l)})
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(n.RunDir, name+".json"), string(b))
+}
+
+// forgetCounts removes the counters of an engineer who is removed.
+func (n *Network) forgetCounts(ctx context.Context, a alloc) error {
+	for set, key := range map[string]string{"each": a.Iface, "each_new": a.Iface, "each_spare": a.Iface, "each_spare_new": a.Iface,
+		"each_core": fmt.Sprintf("%#x", a.Mark|coreBit), "each_core_new": fmt.Sprintf("%#x", a.Mark|coreBit)} {
+		if _, err := n.run(ctx, "", "nft", "delete", "element", "inet", limitsTable, set, "{ "+key+" }"); err != nil && !isAbsent(err) {
+			return err
+		}
+	}
+	return nil
+}

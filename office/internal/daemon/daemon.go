@@ -122,6 +122,11 @@ func run(ctx context.Context, p paths, parts backend.Set, reader live.Reader, lo
 		return err
 	}
 	defer e.Close()
+	if n, ok := parts.Network.(interface {
+		Watch(context.Context, func(error))
+	}); ok {
+		go n.Watch(ctx, func(err error) { log.Error("network", "error", err.Error()) })
+	}
 	admin, portal, err := listen(p.run)
 	if err != nil {
 		return err

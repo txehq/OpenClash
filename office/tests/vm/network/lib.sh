@@ -63,6 +63,13 @@ wan() { # wan <label> [since]: no leak on the WAN port since then
    if echo "$o" | grep -qx 'leaks: 0'; then ok "$1: $(echo "$o" | head -1), no leak"; else bad "$1: $(echo "$o" | grep -E 'LEAK|router:' | head -4 | tr '\n' ';')"; fi
 }
 
+at_rest() { # instance 1's watchdog adds the WAN's address to its own list about a minute after the boot
+   # and it makes its rules again after the fw4 reload that wan6 causes when it comes up
+   for _ in $(seq 1 45); do r 'grep -q "Firewall Reload Successful" /tmp/openclash.log' && break; sleep 2; done
+   for _ in $(seq 1 45); do r 'nft list set inet fw4 localnetwork' | grep -q 203.0.113 && break; sleep 2; done
+   for _ in $(seq 1 10); do snap /tmp/s0; sleep 4; snap /tmp/s0b; cmp -s /tmp/s0 /tmp/s0b && break; done
+   cmp -s /tmp/s0 /tmp/s0b && ok "the router is at rest" || bad "not at rest: $(diff /tmp/s0 /tmp/s0b | head -5)"
+}
 inst1() { # instance 1 never saw an engineer
    local n; n=$(r 'grep -c "10\.40\.[12]\." /tmp/openclash.log')
    [ "$n" = 0 ] && ok "$1: instance 1 never saw an engineer" || bad "$1: instance 1 served an engineer $n times: $(r 'grep "10\.40\.[12]\." /tmp/openclash.log | tail -2')"

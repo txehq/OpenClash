@@ -15,13 +15,14 @@ import time
 
 
 def resolve(name, server="198.51.100.53", timeout=2.0, tries=3):
+    server, _, port = os.environ.get("DNS", server).partition(":")
     q = struct.pack(">HHHHHH", random.randrange(65536), 0x100, 1, 0, 0, 0)
     q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0\0\1\0\1"
     for _ in range(tries):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(timeout)
         try:
-            s.sendto(q, (server, 53))
+            s.sendto(q, (server, int(port or 53)))
             a = s.recv(2048)
             if struct.unpack(">H", a[6:8])[0]:
                 return socket.inet_ntoa(a[-4:])
@@ -155,12 +156,13 @@ def attempt(proto, ip, port):
         return type(e).__name__ + str(e.errno)
 
 
-m = sys.argv[1]
-if m == "get":
-    print(get(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 8099))
-elif m == "stream":
-    stream(sys.argv[2])
-elif m == "hammer":
-    hammer(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
-elif m == "try":
-    print(attempt(sys.argv[2], sys.argv[3], int(sys.argv[4])))
+if __name__ == "__main__":
+    m = sys.argv[1]
+    if m == "get":
+        print(get(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 8099))
+    elif m == "stream":
+        stream(sys.argv[2])
+    elif m == "hammer":
+        hammer(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
+    elif m == "try":
+        print(attempt(sys.argv[2], sys.argv[3], int(sys.argv[4])))
