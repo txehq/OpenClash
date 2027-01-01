@@ -18,6 +18,7 @@ import (
 	"github.com/txehq/OpenClash/office/internal/backend"
 	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/idtoken"
+	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/officelog"
 	"github.com/txehq/OpenClash/office/internal/rules"
@@ -119,6 +120,42 @@ func (e *Engine) slots(ctx context.Context) (take func(s *store.State, control b
 		}
 		return a, nil
 	}, nil
+}
+
+// claim is called before the first thing is made with an allocation. Its numbers were free when they
+// were given out, which may be long ago, so the router is looked at again. What was not made is not
+// ours: numbers that are only reserved are checked like new ones, and so are those of an instance that
+// was to be made and is not there.
+func (e *Engine) claim(ctx context.Context, a numbering.Alloc) error {
+	snap, err := e.snapshot(ctx)
+	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		e.Logger.Error("the router's state cannot be read", "error", e.scrub(err.Error()))
+		return refuse(http.StatusServiceUnavailable, "live_read_failed", "the router's state cannot be read, so clashes cannot be ruled out")
+	}
+	if !a.Reserved && slices.ContainsFunc(snap.Instances, func(i live.Instance) bool { return i.Number == a.Instance }) {
+		return nil
+	}
+	if p := numbering.Recheck(e.Config, snap, a, e.Store.Get().Allocs()); len(p) > 0 {
+		return &Error{http.StatusConflict, p[0].Code, p[0].Message, p[0].Field}
+	}
+	if !a.Reserved {
+		return nil
+	}
+	// written first: after a crash in the next step, what is there is ours
+	return e.Store.Update(func(s *store.State) error {
+		if s.Control != nil && s.Control.Slot == a.Slot {
+			s.Control.Reserved = false
+		}
+		for _, p := range s.Engineers {
+			if p.Alloc.Slot == a.Slot {
+				p.Alloc.Reserved = false
+			}
+		}
+		return nil
+	})
 }
 
 // goodLink never quotes the link, not even a broken one.

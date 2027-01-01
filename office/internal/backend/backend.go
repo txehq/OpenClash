@@ -82,7 +82,10 @@ var ErrRestart = errors.New("the core has to restart for this")
 // A core that is started again without the daemon, by procd or by hand, must come up with the
 // working profile and the rules last applied, or not at all. No instance starts by itself at boot.
 type Instances interface {
-	// Ensure creates the instance, stopped, or corrects its settings.
+	// Ensure creates the instance, stopped, or corrects its settings. Its configuration file is the
+	// first thing it makes, with a sign that it is this feature's. It fails on an instance without
+	// that sign, and Stop and Remove leave such a one alone: when Ensure has failed before, the
+	// number may be somebody else's by now.
 	Ensure(ctx context.Context, a numbering.Alloc) error
 	// Start returns once the core answers on the working profile. A healthy core that has loaded
 	// it keeps its process; one that has loaded another is restarted. The gate is closed.

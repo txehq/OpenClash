@@ -15,6 +15,7 @@ import (
 	"github.com/txehq/OpenClash/office/internal/backend"
 	"github.com/txehq/OpenClash/office/internal/backend/fake"
 	"github.com/txehq/OpenClash/office/internal/engine"
+	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/secret"
 	"github.com/txehq/OpenClash/office/internal/store"
@@ -609,6 +610,119 @@ func TestUncheckedControlInstanceIsStopped(t *testing.T) {
 	r.want(op.ID, store.Failed)
 	if r.control().Running {
 		t.Error("it runs on a profile that nobody has checked")
+	}
+}
+
+// The numbers of the control instance are given out with the first engineer, and something else may
+// take them before it is made.
+func TestReservedControlNumbersAreCheckedAgain(t *testing.T) {
+	dir := t.TempDir()
+	r := bare(t, dir)
+	r.create("Alex", false)
+	taken := live.Snapshot{Ports: []live.Port{{Number: 20000, Where: "a running program"}}}
+	r.live.Snap = taken
+	_, err := r.e.SetControlProfile(context.Background(), "admin", link)
+	wantCode(t, err, "clash")
+	if r.control().Made > 0 {
+		t.Error("it was made")
+	}
+	r.close()
+	// nothing was made with these numbers, so a change of the settings helps
+	r = bare(t, dir, func(r *rig) { r.live.Snap = taken; r.e.Config.PortBase = 21000 })
+	r.setControl(link, store.Done)
+	if p := r.control().Alloc.Ports.HTTP; p != 21000 {
+		t.Errorf("port %d", p)
+	}
+}
+
+// Something takes an engineer's numbers after they were given out and before anything was made.
+func TestNumbersTakenBeforeTheFirstStep(t *testing.T) {
+	r := bare(t, t.TempDir(), func(r *rig) {
+		r.e.Hook = func(point string) {
+			if point == "before step create_instance" {
+				r.live.Snap = live.Snapshot{Instances: []live.Instance{{Number: 11}}}
+				r.router.Edit(func(w *fake.World) { w.Instances[11] = &fake.Instance{Running: true, Starts: 7} })
+			}
+		}
+	})
+	id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := r.want(op, store.Failed); !strings.Contains(o.Steps[0].Message, "instance 11 already exists") {
+		t.Errorf("%+v", o.Steps)
+	}
+	r.idle()
+	r.do(id, "delete")
+	r.router.Edit(func(w *fake.World) {
+		if i := w.Instances[11]; i == nil || !i.Running || i.Starts != 7 || i.Made > 0 {
+			t.Errorf("another's instance was touched: %+v", i)
+		}
+	})
+}
+
+// The first step failed, so nothing was made, and something else takes the numbers before the retry.
+func TestNumbersTakenAfterAnEarlyFailure(t *testing.T) {
+	r := bare(t, t.TempDir())
+	r.fail("Instances.Ensure", "no")
+	id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Failed)
+	r.fail("Instances.Ensure", "")
+	r.live.Snap = live.Snapshot{VLANs: []live.VLAN{{ID: 401, Where: "interface eth0.401", Dev: "eth0.401"}}}
+	if _, err := r.e.Retry(id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if o := r.want(op, store.Failed); !strings.Contains(o.Steps[0].Message, "eth0.401") {
+		t.Errorf("%+v", o.Steps)
+	}
+	r.live.Snap = live.Snapshot{}
+	if _, err := r.e.Retry(id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+}
+
+// The first set-up fails and its core cannot be stopped. The next daemon stops it, however often that
+// takes.
+func TestUncheckedCoreIsStoppedAfterARestart(t *testing.T) {
+	for _, control := range []bool{true, false} {
+		t.Run(fmt.Sprint("control ", control), func(t *testing.T) {
+			dir := t.TempDir()
+			r := bare(t, dir)
+			r.fail("Profiles.ExitIP", "no answer")
+			r.fail("Instances.Stop", "no")
+			n := numbering.ControlInstance
+			if control {
+				r.setControl(link, store.Failed)
+			} else {
+				_, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.want(op, store.Failed)
+				n++
+			}
+			runs := func() (up bool) {
+				r.router.Edit(func(w *fake.World) { up = w.Instances[n].Running })
+				return up
+			}
+			r.close()
+			r = open(t, dir, false)
+			r.e.RetryEvery = 20 * time.Millisecond
+			r.fail("Instances.Stop", "no")
+			if err := r.e.Start(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			if !runs() {
+				t.Fatal("this tests nothing: it does not run")
+			}
+			r.fail("Instances.Stop", "")
+			eventually(t, "stopped", func() bool { return !runs() })
+		})
 	}
 }
 

@@ -181,8 +181,17 @@ func TestPortalSockets(t *testing.T) {
 		if err := readPorts(&s, filepath.Join(dir, "udp"), "udp", user); err != nil {
 			t.Fatal(err)
 		}
-		if len(s.Ports) != 2 || s.Ports[0].Number != 19053 || s.Ports[0].Portal != want || s.Ports[1].Portal {
+		if len(s.Ports) != 2 || s.Ports[0].Addr.String() != "10.40.1.1" || !s.Ports[0].UDP || s.Ports[0].Number != 19053 || s.Ports[0].Portal != want || s.Ports[1].Portal {
 			t.Errorf("user %q: %+v", user, s.Ports)
+		}
+	}
+}
+
+func TestProcAddr(t *testing.T) { // as x86 and ARM print them
+	for in, want := range map[string]string{"00000000": "0.0.0.0", "0100007F": "127.0.0.1", "00000000000000000000000000000000": "::",
+		"B80D0120000000000000000001000000": "2001:db8::1", "0000000000000000FFFF00000100007F": "127.0.0.1", "xyz": "invalid IP"} {
+		if got := procAddr(in).String(); got != want {
+			t.Errorf("%s: %s", in, got)
 		}
 	}
 }

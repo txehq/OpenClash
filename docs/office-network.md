@@ -201,7 +201,7 @@ The section `portal` of `/etc/config/oc-office` turns it on:
 | `certificate`, `key` | empty | PEM files, in a directory with nothing else in it |
 | `port`, `http_port` | 19443, 19080 | its ports on the router's address in each engineer network |
 | `dns_port` | 19053 | the same for DNS |
-| `listen`, `listen_http` (lists) | empty | more addresses with a port, such as 192.0.2.1:8443 |
+| `listen`, `listen_http` (lists) | empty | more addresses with a port, such as 192.0.2.1:8443; the check covers them too |
 
 - **Address.** It is at `https://<portal_host>`. It listens on the router's address of every slot,
   taken or not, from its start, so a new engineer needs no restart. It never listens on all
@@ -310,7 +310,7 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
   cannot be reached either, so this is for those who are signed in already.
 - Suspend: no internet, Wi-Fi password off, portal blocked, data kept.
 - Delete: block traffic and close connections, end sessions, delete the Wi-Fi password, erase
-  files, release the slot. A failed step leaves the person blocked and the slot reserved until a
+  files, release the slot. Where nothing was made yet, nothing of the router is touched. A failed step leaves the person blocked and the slot reserved until a
   retry succeeds. The sign-in account and shared settings are never deleted.
 - When blocking the traffic fails, the core is still stopped and, for suspend and delete, the
   Wi-Fi password still turned off. The block is repeated every second until it works.

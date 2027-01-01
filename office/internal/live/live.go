@@ -21,7 +21,15 @@ type Net struct {
 type Port struct {
 	Number int
 	Where  string
-	Portal bool // the socket belongs to the user of oc-portal, which nothing else runs as
+	Portal bool       // the socket belongs to the user of oc-portal, which nothing else runs as
+	Addr   netip.Addr // where it listens; the zero value when that is not known
+	UDP    bool
+}
+
+// On says whether the port is in use at this address. "::" often takes the IPv4 ones too.
+func (p Port) On(a netip.Addr) bool {
+	a = a.Unmap()
+	return !p.Addr.IsValid() || p.Addr == a || p.Addr.IsUnspecified() && (p.Addr.Is6() || a.Is4())
 }
 
 // Mark is a firewall mark in use. A packet mark m hits it when m&Mask == Value.

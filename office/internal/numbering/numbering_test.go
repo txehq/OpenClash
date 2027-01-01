@@ -23,6 +23,7 @@ func fill(t *testing.T, c config.Config, snap live.Snapshot, n int) []Alloc {
 		if len(problems) > 0 {
 			t.Fatalf("slot %d: %v", i, problems)
 		}
+		a.Reserved = false // they are made
 		taken = append(taken, a)
 	}
 	return taken
@@ -187,6 +188,88 @@ func TestPortalPorts(t *testing.T) {
 	taken[0].Ports.DNS = 19080
 	if p := Check(c, live.Snapshot{}, taken); len(p) != 1 || p[0].Field != "portal.http_port" {
 		t.Errorf("%v", p)
+	}
+}
+
+// What was given out and not used yet is not ours when it shows up on the router.
+func TestReservedNumbersAreNotOurs(t *testing.T) {
+	c := config.Default()
+	var taken []Alloc
+	for _, control := range []bool{true, false} {
+		a, p := Next(c, live.Snapshot{}, taken, control)
+		if len(p) > 0 {
+			t.Fatal(p)
+		}
+		taken = append(taken, a)
+	}
+	snap := live.Snapshot{Instances: []live.Instance{{Number: 10, FakeIP: taken[0].FakeIP}},
+		VLANs: []live.VLAN{{ID: 401, Where: "interface oceng1", Dev: "oceng1"}}, Ports: []live.Port{{Number: 20010, Where: "a running program"}}}
+	got := fmt.Sprint(Check(c, snap, taken))
+	for _, want := range []string{"instance 10 already exists", "VLAN 401 is used", "port 20010 is used", "fake-IP pool"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in %s", want, got)
+		}
+	}
+	if p := Check(c, live.Snapshot{}, taken); len(p) > 0 {
+		t.Errorf("they clash with themselves: %v", p)
+	}
+}
+
+func TestPortalListeners(t *testing.T) {
+	load := func(text string) (config.Config, []config.Problem) {
+		t.Helper()
+		f := filepath.Join(t.TempDir(), "oc-office")
+		if err := os.WriteFile(f, []byte("config portal 'portal'\n"+text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, p, err := config.Load(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, p
+	}
+	const on, lists = "\toption enabled '1'\n", "\tlist listen '192.0.2.1:8443'\n\tlist listen_http '192.0.2.1:8080'\n"
+	c, p := load(on + lists)
+	if len(p) > 0 {
+		t.Fatal(p)
+	}
+	for port, field := range map[int]string{8443: "portal.listen", 8080: "portal.listen_http"} {
+		snap := live.Snapshot{Ports: []live.Port{{Number: port, Where: "a running program (tcp)"}}}
+		if p := Check(c, snap, nil); len(p) != 1 || p[0].Field != field || p[0].Slot != 0 {
+			t.Errorf("%d: %v", port, p)
+		}
+		snap.Ports[0].Portal = true
+		if p := Check(c, snap, nil); len(p) > 0 {
+			t.Errorf("its own: %v", p)
+		}
+		a := plan(c, 1) // from before port_base was changed
+		a.FakeIP, a.Ports.API = pfx("198.19.0.0/21"), port
+		if p := Check(c, live.Snapshot{}, []Alloc{a}); len(p) != 1 || p[0].Field != field {
+			t.Errorf("instance with %d: %v", port, p)
+		}
+		off, p := load(lists)
+		if p = append(p, Check(off, live.Snapshot{Ports: []live.Port{{Number: port}}}, nil)...); len(p) > 0 {
+			t.Errorf("the portal is off: %v", p)
+		}
+	}
+	// another address, or UDP, is no clash
+	addr := netip.MustParseAddr
+	for _, k := range []struct {
+		p    live.Port
+		want int
+	}{
+		{live.Port{Addr: addr("192.0.2.1")}, 1}, {live.Port{Addr: addr("0.0.0.0")}, 1}, {live.Port{Addr: addr("::")}, 1},
+		{live.Port{Addr: addr("192.0.2.2")}, 0}, {live.Port{Addr: addr("::1")}, 0}, {live.Port{UDP: true}, 0},
+	} {
+		k.p.Number = 8443
+		if p := Check(c, live.Snapshot{Ports: []live.Port{k.p}}, nil); len(p) != k.want {
+			t.Errorf("%+v: %v", k.p, p)
+		}
+	}
+	for _, bad := range []string{"192.0.2.1:20001", "192.0.2.1", "192.0.2.1:0", "0.0.0.0:8443"} {
+		if _, p := load(on + "\tlist listen '" + bad + "'\n"); len(p) != 1 || p[0].Field != "portal.listen" {
+			t.Errorf("%s: %v", bad, p)
+		}
 	}
 }
 

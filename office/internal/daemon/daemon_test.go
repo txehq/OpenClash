@@ -226,6 +226,7 @@ func TestTeardown(t *testing.T) {
 	if err := tearDown(context.Background(), p.state, backend.Set{}); err == nil {
 		t.Error("a version without parts said it removed an engineer")
 	}
+	router.Edit(func(w *fake.World) { w.Instances[numbering.ControlInstance] = &fake.Instance{Running: true} })
 	router.Edit(func(w *fake.World) { w.Fail["Network.Remove"] = "no https://sub.example.net/tok3n-Alpha" })
 	if err := tearDown(context.Background(), p.state, router.Backends()); err == nil || strings.Contains(err.Error(), "tok3n") {
 		t.Errorf("a failure: %v", err)
@@ -235,6 +236,11 @@ func TestTeardown(t *testing.T) {
 		t.Error(err)
 	}
 	router.Edit(func(w *fake.World) {
+		// the control instance was never made, so an instance 10 is somebody else's
+		if w.Instances[numbering.ControlInstance] == nil {
+			t.Error("another's instance was removed")
+		}
+		delete(w.Instances, numbering.ControlInstance)
 		if len(w.Instances)+len(w.Nets)+len(w.WiFi) != 0 {
 			t.Errorf("left: %+v", w)
 		}

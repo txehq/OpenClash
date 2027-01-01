@@ -17,9 +17,8 @@ import (
 // no rules. One goroutine changes its profile, starts it after a boot and brings it back when it
 // dies. While it is down everyone who follows keeps their last choices.
 type control struct {
-	wake  chan struct{}
-	loose bool // it runs unchecked, and could not be stopped
-	good  bool // it was found on the working profile; only its goroutine uses this
+	wake chan struct{}
+	good bool // it was found on the working profile; only its goroutine uses this
 }
 
 func (c *control) again() {
@@ -50,14 +49,16 @@ func (e *Engine) SetControlProfile(ctx context.Context, by string, link secret.T
 		return "", err
 	}
 	var take func(*store.State, bool) (numbering.Alloc, error)
-	if e.Store.Get().Control == nil {
+	// while nothing was made with the numbers, they are given out anew, by the settings of now
+	open := func(s *store.State) bool { return s.Control == nil || s.Control.Reserved }
+	if open(e.Store.Get()) {
 		var err error
 		if take, err = e.slots(ctx); err != nil {
 			return "", err
 		}
 	}
 	return e.BeginShared(controlProfile, by, func(s *store.State, op *store.Op) error {
-		if s.Control == nil {
+		if open(s) {
 			if take == nil {
 				return refuse(http.StatusConflict, "busy", "another change is running; try again when it has finished")
 			}
@@ -125,13 +126,15 @@ func (e *Engine) keepControl() time.Duration {
 		return -1
 	}
 	if s.Profile.Subscription == "" {
-		if e.control.loose {
-			e.stopControl(*s.Control)
+		// no profile was ever accepted, so no core may run, whoever has started it
+		if s.Control.Reserved {
+			return -1
 		}
-		if e.control.loose {
-			return e.RetryEvery
+		run, err := look(e, e.ctx, readLimit, "Inspect", s.Control.Instance, e.Backends.Instances.Inspect, *s.Control)
+		if err == nil && run.Process == "" || e.stopControl() {
+			return -1
 		}
-		return -1
+		return e.RetryEvery
 	}
 	a, fault := *s.Control, ""
 	if !e.control.good || e.controlAnswers(e.ctx, a) != nil {
@@ -181,11 +184,17 @@ func (e *Engine) settleControl() error {
 	})
 }
 
-func (e *Engine) stopControl(a numbering.Alloc) {
+// stopControl stops the control instance, unless it was never made.
+func (e *Engine) stopControl() (ok bool) {
+	a := *e.Store.Get().Control
+	if a.Reserved {
+		return true
+	}
 	err := do(e, e.ctx, e.Backends.Instances.Stop, a)
-	if e.control.loose = err != nil; err != nil {
+	if err != nil {
 		e.Logger.Warn("the control instance could not be stopped", "error", e.scrub(err.Error()))
 	}
+	return err == nil
 }
 
 // changeControl tries a new link. Each step can be repeated, so after a restart of the daemon it
@@ -194,6 +203,7 @@ func (e *Engine) changeControl(op *store.Op) {
 	e.Hook("run " + op.Kind)
 	s := e.Store.Get()
 	a, b, first := *s.Control, e.Backends.Instances, s.Profile.Subscription == ""
+	a.Reserved = false // for the parts it is theirs from now on
 	core, exit, touched := "", "", false
 	inspect := func() (backend.Running, error) {
 		return look(e, e.ctx, readLimit, "Inspect", a.Instance, b.Inspect, a)
@@ -242,7 +252,14 @@ func (e *Engine) changeControl(op *store.Op) {
 		return err
 	}
 	step := map[string]func() error{
-		"create_instance": func() error { return do(e, e.ctx, b.Ensure, a) },
+		"create_instance": func() error {
+			if first {
+				if err := e.claim(e.ctx, *s.Control); err != nil {
+					return err
+				}
+			}
+			return do(e, e.ctx, b.Ensure, a)
+		},
 		"prepare_profile": func() error {
 			return e.heavy(e.ctx, func(ctx context.Context) error {
 				return do(e, ctx, func(ctx context.Context, link secret.Text) error { return e.Backends.Profiles.Prepare(ctx, a, link) }, op.Link)
@@ -310,7 +327,7 @@ func (e *Engine) changeControl(op *store.Op) {
 	case text == "":
 	case first:
 		text += "; the control instance is not set up"
-		e.stopControl(a) // also what was started before a crash
+		e.stopControl() // also what was started before a crash; keepControl repeats it
 	case touched:
 		// in place, if possible, so that the choices stay. If not, keepControl starts it again.
 		if err := load(backend.Working); err == nil && e.patient(e.ctx, func() error { return e.controlAnswers(e.ctx, a) }) == nil {

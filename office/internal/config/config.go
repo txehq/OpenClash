@@ -37,10 +37,17 @@ type Config struct {
 }
 
 // Portal is the section of oc-portal, as far as its ports can clash with something. It listens on
-// them at the gateway address of each engineer network.
+// them at the gateway address of each engineer network, and at the addresses in Listen.
 type Portal struct {
 	Enabled                 bool
 	Port, HTTPPort, DNSPort int
+	Listen                  []Listener
+}
+
+// Listener is an entry of the list portal.listen or portal.listen_http, which Field names.
+type Listener struct {
+	Field string
+	Addr  netip.AddrPort
 }
 
 // Ports are the portal's ports by the name of their option.
@@ -109,6 +116,18 @@ func Load(path string) (Config, []Problem, error) {
 				number("port", 1, 65535, func(n int) { c.Portal.Port = n })
 				number("http_port", 1, 65535, func(n int) { c.Portal.HTTPPort = n })
 				number("dns_port", 1, 65535, func(n int) { c.Portal.DNSPort = n })
+				c.Portal.Listen = nil
+				for _, list := range []string{"listen", "listen_http"} {
+					for _, v := range s.Values(list) {
+						// the portal refuses to start with these
+						a, err := netip.ParseAddrPort(v)
+						if err != nil || a.Port() == 0 || a.Addr().Unmap().IsUnspecified() {
+							bad("portal."+list, "portal.%s must be an address of the router and a port, such as 192.0.2.1:8443", list)
+							continue
+						}
+						c.Portal.Listen = append(c.Portal.Listen, Listener{"portal." + list, a})
+					}
+				}
 			}
 			continue
 		}
@@ -180,11 +199,17 @@ func (c Config) check() []Problem {
 		bad("mark_base", "the marks %#x to %#x must not have the bits %#x and %#x, which the firewall adds to them", c.MarkBase, top, ConnMark, PassedMark)
 	}
 	if c.Portal.Enabled {
+		among := func(field string, port int) {
+			if first, last := c.PortBase, c.PortBase+10*(c.MaxEngineers+1)-1; port >= first && port <= last {
+				bad(field, "%s %d is among the ports of the instances, %d to %d", field, port, first, last)
+			}
+		}
+		for _, l := range c.Portal.Listen {
+			among(l.Field, int(l.Addr.Port()))
+		}
 		ports := c.Portal.Ports()
 		for i, p := range ports {
-			if first, last := c.PortBase, c.PortBase+10*(c.MaxEngineers+1)-1; p.Port >= first && p.Port <= last {
-				bad(p.Field, "%s %d is among the ports of the instances, %d to %d", p.Field, p.Port, first, last)
-			}
+			among(p.Field, p.Port)
 			for _, q := range ports[:i] {
 				if p.Port == q.Port {
 					bad(p.Field, "%s and %s are both %d", q.Field, p.Field, p.Port)

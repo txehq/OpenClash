@@ -249,13 +249,27 @@ func readPorts(snap *Snapshot, path, proto, portal string) error {
 		if len(w) < 4 || !(strings.HasPrefix(proto, "tcp") && w[3] == "0A" || strings.HasPrefix(proto, "udp") && w[3] == "07") {
 			continue
 		}
-		_, hex, _ := strings.Cut(w[1], ":")
+		addr, hex, _ := strings.Cut(w[1], ":")
 		if p, err := strconv.ParseUint(hex, 16, 16); err == nil {
-			snap.Ports = append(snap.Ports, Port{int(p), "a running program (" + strings.TrimSuffix(proto, "6") + ")",
-				portal != "" && len(w) > 7 && w[7] == portal})
+			snap.Ports = append(snap.Ports, Port{Number: int(p), Where: "a running program (" + strings.TrimSuffix(proto, "6") + ")",
+				Portal: portal != "" && len(w) > 7 && w[7] == portal, Addr: procAddr(addr), UDP: strings.HasPrefix(proto, "udp")})
 		}
 	}
 	return sc.Err()
+}
+
+// procAddr reads an address of /proc/net: words of 4 bytes, each printed as a number of this machine.
+func procAddr(s string) netip.Addr {
+	var b []byte
+	for ; len(s) >= 8; s = s[8:] {
+		n, err := strconv.ParseUint(s[:8], 16, 32)
+		if err != nil {
+			return netip.Addr{}
+		}
+		b = binary.NativeEndian.AppendUint32(b, uint32(n))
+	}
+	a, _ := netip.AddrFromSlice(b)
+	return a.Unmap()
 }
 
 // The terse listing leaves out what named sets and maps hold; when one holds marks, or a rule

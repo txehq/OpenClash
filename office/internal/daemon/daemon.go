@@ -303,8 +303,18 @@ func tearDown(ctx context.Context, dir string, parts backend.Set) error {
 			func() error {
 				return parts.WiFi.Delete(ctx, backend.WiFiUser{ID: id, Name: eng.Name, VLAN: a.VLAN, Password: eng.WiFiPassword})
 			},
-			func() error { return parts.Instances.Remove(ctx, a) },
-			func() error { return parts.Network.Remove(ctx, a) },
+			func() error {
+				if a.Reserved { // nothing was made
+					return nil
+				}
+				return parts.Instances.Remove(ctx, a)
+			},
+			func() error {
+				if a.Reserved {
+					return nil
+				}
+				return parts.Network.Remove(ctx, a)
+			},
 			func() error { return st.DeleteRules(id) },
 			func() error {
 				return st.Update(func(s *store.State) error { delete(s.Engineers, id); return nil })
@@ -317,8 +327,10 @@ func tearDown(ctx context.Context, dir string, parts backend.Set) error {
 		}
 	}
 	if s.Control != nil {
-		if err := parts.Instances.Remove(ctx, *s.Control); err != nil {
-			return fmt.Errorf("the control instance could not be removed: %s", secret.Scrub(err.Error(), s.Profile.Subscription))
+		if !s.Control.Reserved {
+			if err := parts.Instances.Remove(ctx, *s.Control); err != nil {
+				return fmt.Errorf("the control instance could not be removed: %s", secret.Scrub(err.Error(), s.Profile.Subscription))
+			}
 		}
 		return st.Update(func(s *store.State) error { s.Control, s.Profile = nil, store.ControlProfile{}; return nil })
 	}

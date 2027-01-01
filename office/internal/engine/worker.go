@@ -348,8 +348,8 @@ func (w *worker) upkeep(ctx context.Context, p *store.Engineer) error {
 	switch p.State {
 	case store.Online:
 		return w.serve(ctx, p)
-	case store.SetupIncomplete:
-		_, err := w.shut(ctx)
+	case store.SetupIncomplete: // no profile has passed its checks, so the core may not run either
+		_, err := w.cutOff(ctx, p)
 		return err
 	}
 	_, err := w.cutOff(ctx, p)
@@ -610,20 +610,29 @@ func (w *worker) shut(ctx context.Context) (string, error) {
 // stopped core has no way to the internet.
 func (w *worker) shutOff(ctx context.Context) {
 	if _, err := w.shut(ctx); err != nil && !errors.Is(err, errNewer) && context.Cause(ctx) == nil {
-		if err := do(w.e, ctx, w.e.Backends.Instances.Stop, w.gate.a); err != nil {
+		if err := w.stop(ctx); err != nil {
 			w.e.Logger.Error("nor could the instance be stopped", "engineer", w.id, "error", w.e.scrub(err.Error()))
 		}
 	}
 }
 
-// cutOff takes a person who is stopped, suspended or being deleted offline by every means, each
+// stop stops the core. What was never made is not ours to stop.
+func (w *worker) stop(ctx context.Context) error {
+	p := eng(w.e, w.id)
+	if p == nil || p.Alloc.Reserved {
+		return nil
+	}
+	return do(w.e, ctx, w.e.Backends.Instances.Stop, p.Alloc)
+}
+
+// cutOff takes a person who is stopped, suspended, being deleted or not set up yet offline by every means, each
 // tried whatever became of the others. The text says what may still work.
 func (w *worker) cutOff(ctx context.Context, p *store.Engineer) (note string, err error) {
 	note, err = w.shut(ctx)
 	if errors.Is(err, errNewer) {
 		return "", err
 	}
-	stopped := do(w.e, ctx, w.e.Backends.Instances.Stop, p.Alloc)
+	stopped := w.stop(ctx)
 	var wifi error
 	switch p.State {
 	case store.Suspended:
@@ -851,6 +860,10 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	fetch := func(ctx context.Context, link secret.Text) error { return b.Profiles.Prepare(ctx, a, link) }
 	switch name {
 	case "create_instance":
+		if err := e.claim(ctx, a); err != nil {
+			return "", err
+		}
+		a.Reserved = false
 		return "", do(e, ctx, b.Instances.Ensure, a)
 	case "import_profile": // the first one: there is no other to go back to
 		if err := do(e, ctx, fetch, p.Subscription); err != nil {
@@ -890,7 +903,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	case "start_instance":
 		return w.startOn(ctx, p, b.Instances.Start)
 	case "stop_instance":
-		return "", do(e, ctx, b.Instances.Stop, a)
+		return "", w.stop(ctx)
 	case "apply_rules":
 		personal, err := e.Store.LoadRules(w.id)
 		if err != nil {
@@ -913,11 +926,13 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		e.Sessions.EndAll(w.id)
 		return "", nil
 	case "erase":
-		if err := do(e, ctx, b.Instances.Remove, a); err != nil {
-			return "", err
-		}
-		if err := do(e, ctx, b.Network.Remove, a); err != nil {
-			return "", err
+		if !a.Reserved { // what was never made is somebody else's
+			if err := do(e, ctx, b.Instances.Remove, a); err != nil {
+				return "", err
+			}
+			if err := do(e, ctx, b.Network.Remove, a); err != nil {
+				return "", err
+			}
 		}
 		if err := e.Store.DeleteRules(w.id); err != nil {
 			return "", err

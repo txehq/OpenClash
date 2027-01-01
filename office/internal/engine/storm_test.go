@@ -949,6 +949,9 @@ func (s *storm) settled() (left []string) {
 				if n := w.Nets[eng.Alloc.CIDR.String()]; n != nil && (n.Open || n.Portal) {
 					no("%s is %s, but open=%v portal=%v", eng.Name, eng.State, n.Open, n.Portal)
 				}
+				if i := w.Instances[eng.Alloc.Instance]; i != nil && i.Running {
+					no("%s is %s, but the core runs", eng.Name, eng.State)
+				}
 				continue
 			}
 			net, inst, wifi := w.Nets[eng.Alloc.CIDR.String()], w.Instances[eng.Alloc.Instance], w.WiFi[id]
@@ -985,6 +988,9 @@ func (s *storm) settled() (left []string) {
 		}
 		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription != "" && (!c.Running || c.Loaded != c.Working || c.Torn || state.Profile.Fault != "") {
 			no("the control instance: fault %q, %+v", state.Profile.Fault, *c)
+		}
+		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription == "" && state.Control != nil && !state.Control.Reserved && c != nil && c.Running {
+			no("the control instance runs, and no profile of it was accepted")
 		}
 		if c := w.Instances[numbering.ControlInstance]; state.Profile.Subscription != "" && c.Links[c.Working] != state.Profile.Subscription.Reveal() {
 			no("the control instance has the profile of %q", c.Links[c.Working])
