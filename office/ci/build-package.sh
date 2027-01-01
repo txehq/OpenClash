@@ -43,9 +43,17 @@ diff - "$T/files" <<'EOT' || { echo "the package holds other files than it shoul
 600 etc/config/oc-office
 755 etc/init.d/oc-office
 644 lib/upgrade/keep.d/openclash-office
+644 usr/lib/lua/luci/openclash_office.lua
 755 usr/sbin/oc-office
 755 usr/sbin/oc-officed
 755 usr/sbin/oc-portal
+644 usr/share/luci/menu.d/openclash-office.json
+644 usr/share/rpcd/acl.d/openclash-office.json
+644 www/luci-static/resources/openclash-office/common.js
+644 www/luci-static/resources/view/openclash-office/company-rules.js
+644 www/luci-static/resources/view/openclash-office/control.js
+644 www/luci-static/resources/view/openclash-office/engineers.js
+644 www/luci-static/resources/view/openclash-office/reload.js
 EOT
 grep -q '^Require-User: ocportal:ocportal$' "$T/control/control" || { echo "no user ocportal"; exit 1; }
 # the pretend router is for tests only and must not be in the daemon

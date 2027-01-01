@@ -4,6 +4,7 @@
 #
 #   install  nothing on the router changes: firewall, routes, rules, interfaces, UCI, process
 #            ids, and a TCP and a UDP flow through instance 1 that runs the whole time
+#   luci     the administrator's pages (luci.sh): who may use them, and what stays nowhere
 #   on       the shipped daemon answers, refuses to set anyone up, and the sockets are closed
 #            to everyone but root and ocportal
 #   portal   off until its own switch; then a client reaches it, as a user that has nothing
@@ -45,7 +46,7 @@ snapshot() {
 same() { diff "$1" "$2"; }
 # after the install: only the package's own files, user, service and configuration are new
 only_ours() {
-   diff "$1" "$2" | grep '^[<>]' | grep -vE '^> (ocportal:|oc-office(\.(office|portal).*)?$|S95oc-office$|K10oc-office$|[0-9a-f]{32}  /(usr/sbin/oc-(office|officed|portal)|etc/init.d/oc-office|etc/config/oc-office|lib/upgrade/keep.d/openclash-office)$)' |
+   diff "$1" "$2" | grep '^[<>]' | grep -vE '^> (ocportal:|oc-office(\.(office|portal).*)?$|S95oc-office$|K10oc-office$|[0-9a-f]{32}  /(usr/sbin/oc-(office|officed|portal)|etc/init.d/oc-office|etc/config/oc-office|lib/upgrade/keep.d/openclash-office|usr/lib/lua/luci/openclash_office.lua|usr/share/(luci/menu.d|rpcd/acl.d)/openclash-office.json|www/luci-static/resources/(view/)?openclash-office/[a-z-]+\.js)$)' |
       grep -vE '^[<>] [0-9a-f]{32}  /etc/(passwd|group|shadow)-?$' > /work/unexpected
    [ ! -s /work/unexpected ] || { cat /work/unexpected; return 1; }
 }
@@ -59,6 +60,7 @@ EOP
 }
 # post <path> [body]: curl on the admin socket, as the daemon's clients do
 office() { vm "oc-office $*"; }
+. /office/luci.sh
 
 echo "== boot"
 net_up
@@ -67,6 +69,7 @@ boot "$IMG" || { echo "FAIL boot"; exit 1; }
 for _ in $(seq 1 60); do vm "grep -q 'OpenClash Start Successful' /tmp/openclash.log" 2>/dev/null && break; sleep 1; done
 for _ in $(seq 1 30); do client-test.sh ocA 7874 up 2>/dev/null | grep -q 'exit=127.0.0.2' && break; sleep 1; done
 check "instance 1 serves before the test" bash -c 'client-test.sh ocA 7874 up | grep exit=127.0.0.2'
+luci_accounts
 # Instance 1 rebuilds its firewall rules for a while after its start, and the WAN gets an IPv6
 # address late. Wait until the router has been the same for 15 seconds.
 settled=0
@@ -95,8 +98,11 @@ check "the check works while it is turned off" has '"problems":[' "oc-office pre
 check "nothing of it runs" refused "pidof oc-officed || pidof oc-portal || ls /var/run/oc-office || ls /etc/oc-office"
 check "the flows through instance 1 never broke" flows
 
-echo "== on: the shipped daemon"
-vm "uci set oc-office.office.enabled=1; uci commit oc-office; /etc/init.d/oc-office restart"
+echo "== luci: installed, and still off"
+luci_off
+
+echo "== on: the shipped daemon, turned on in LuCI"
+check "an administrator turns it on" luci_says '"on":true' admin turn_on
 check "the daemon starts" until_ok 15 "pidof oc-officed && oc-office engineers"
 check "the portal does not: it has a switch of its own" refused "pidof oc-portal"
 check "it says that its parts are not built yet" has not_ready "oc-office preflight"
@@ -219,6 +225,8 @@ check "a later instance 2 takes its fake-IP range" has 'OpenClash instance 2 use
 vm "rm /etc/config/openclash_2"
 check "then nothing but the missing sign-in is left" vm "oc-office preflight | grep -c '\"message\"' | grep -qx 1 && oc-office preflight | grep -q 'nobody can sign in'"
 
+luci_on
+
 # kill -9 while nothing runs: nobody is cut off, and no core is started again
 vm "rm -f /tmp/closed /tmp/stop; (while [ ! -e /tmp/stop ]; do grep -q '\"open\": false' /tmp/fake-world.json && touch /tmp/closed; usleep 20000; done) >/dev/null 2>&1 &
    grep '\"starts\"' /tmp/fake-world.json > /tmp/starts; pidof oc-officed-fake > /tmp/pid0; kill -9 \$(pidof oc-officed-fake)"
@@ -257,6 +265,7 @@ check "and has taken down every network, instance and password first" vm "! grep
 sleep 3
 snapshot /work/removed
 check "the router is as before the install" same /work/before /work/removed
+luci_gone
 check "the flows through instance 1 never broke, start to end" flows
 touch /tmp/office-cont.json.stop
 python3 -c 'import json; d=json.load(open("/tmp/office-cont.json")); print("flows: ticks=%s tcp_resets=%s udp_sent=%s udp_lost=%s" % (d["ticks"], d["tcp_resets"], d["udp_sent"], d["udp_lost"]))'

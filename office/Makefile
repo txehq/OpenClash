@@ -22,7 +22,7 @@ define Package/$(PKG_NAME)
 	SECTION:=net
 	CATEGORY:=Network
 	TITLE:=One network and OpenClash instance per engineer
-	DEPENDS:=@(x86_64||aarch64) +luci-app-openclash +ca-bundle \
+	DEPENDS:=@(x86_64||aarch64) +luci-app-openclash +luci-lua-runtime +ca-bundle \
 		+ip-full +kmod-nft-tproxy +kmod-nf-conntrack-netlink +kmod-nft-nat \
 		+kmod-nft-connlimit
 	USERID:=ocportal:ocportal
@@ -39,7 +39,7 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(CURDIR)/go.mod $(CURDIR)/go.sum $(CURDIR)/cmd $(CURDIR)/internal $(CURDIR)/files $(PKG_BUILD_DIR)/
+	$(CP) $(CURDIR)/go.mod $(CURDIR)/go.sum $(CURDIR)/cmd $(CURDIR)/internal $(CURDIR)/files $(CURDIR)/luci $(PKG_BUILD_DIR)/
 endef
 
 define Build/Configure
@@ -57,6 +57,13 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/oc-office.init $(1)/etc/init.d/oc-office
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/files/oc-office.config $(1)/etc/config/oc-office
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/files/keep.d $(1)/lib/upgrade/keep.d/openclash-office
+	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d $(1)/usr/lib/lua/luci
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/openclash-office $(1)/www/luci-static/resources/view/openclash-office
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/luci/menu.json $(1)/usr/share/luci/menu.d/openclash-office.json
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/luci/acl.json $(1)/usr/share/rpcd/acl.d/openclash-office.json
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/luci/api.lua $(1)/usr/lib/lua/luci/openclash_office.lua
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/luci/common.js $(1)/www/luci-static/resources/openclash-office/
+	$(INSTALL_DATA) $(foreach v,engineers control company-rules reload,$(PKG_BUILD_DIR)/luci/$(v).js) $(1)/www/luci-static/resources/view/openclash-office/
 endef
 
 Package/$(PKG_NAME)/prerm = $(file <$(CURDIR)/files/prerm)

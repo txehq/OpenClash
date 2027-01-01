@@ -6,9 +6,9 @@ people; and a portal where they edit their personal rules.
 
 This document is the agreed design. The source is in [`office/`](../office/README.md). Built so
 far: the daemon, its state and journal, the numbering checks, both sockets, the command line, the
-engineers' networks and the portal.
+engineers' networks, the portal and the LuCI pages.
 The other parts that change a router (instances, Wi-Fi passwords, profile import, rules, selection
-follow) and the LuCI pages come later. Until they are there the daemon
+follow) come later. Until they are there the daemon
 refuses to set anyone up.
 
 ## Hard rules
@@ -366,6 +366,37 @@ The section `portal` of `/etc/config/oc-office` turns it on:
 - **Two windows.** A change made elsewhere is shown next to the person's own, and nothing is
   replaced until they apply one of the two. The same happens with a page from an earlier
   sign-in, which may have been another person's.
+
+## Pages in LuCI
+
+Services > Office Network: Engineers, Control, Company rules, Reload.
+
+- **The entry appears without a restart.** LuCI rebuilds its menu when a file in
+  `/usr/share/luci/menu.d` comes or goes. The rights of an account are read at its login, so whoever is
+  signed in during the install stays signed in and sees the entry after the next login. `uhttpd`
+  and `rpcd` keep running. Removing the package removes the entry the same way.
+- **Who may use them.** The package has an access right of its own, `openclash-office`. `root` and every
+  account with all rights have it. In `/etc/config/rpcd` an account can get it as `read`, which shows
+  everything but the secrets, or as `write`. Someone with `write` has what the admin socket gives.
+  LuCI itself needs `unauthenticated` and `luci-base` as `read` too, or it says "Session expired" on every
+  page.
+- **How they reach the daemon.** Every request is a POST to one address with LuCI's request token, so
+  another site can neither read nor change anything. `/usr/lib/lua/luci/openclash_office.lua` checks
+  the right, looks the call up in a fixed list, checks the form of the id, and passes the JSON between
+  the browser and `admin.sock`. It puts no value from a request into a command. The daemon's
+  90-day log gets the name of the LuCI account.
+- **Secrets.** A Wi-Fi password is fetched by a click, once, and is in the page until Hide or until the
+  page is left. A subscription link goes in and never comes out; leaving the page empties its field. Neither is in an address, a log
+  or the browser's storage. LuCI has plain HTTP by default, which anyone on the same network can
+  read: use it over HTTPS.
+- **While `enabled` is 0** the pages say what turning it on does, show the check of the router, and
+  have a button for it. Nothing else can be done there.
+- **Operations** belong to the daemon. They go on when the page is closed, and the page shows them
+  again later.
+- **Off only when it is done.** An engineer's state says what is wanted. Until the operation behind it is `done`, the
+  pages call a stop, suspension or deletion unfinished and show the daemon's message, which says what
+  may still work. An operation the daemon no longer has is "Unknown", and a part of somebody who is gone
+  is "Deleted", never "Done".
 
 ## Socket API
 
