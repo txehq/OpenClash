@@ -311,6 +311,9 @@ func (w *worker) handOver(p *store.Engineer) (changed bool) {
 		w.e.Logger.Error("the state could not be written", "error", w.e.scrub(err.Error()))
 		return false
 	}
+	if did && !byHand { // the controller has nothing of theirs
+		w.setOff(wifiIsOff)
+	}
 	return did
 }
 
@@ -331,9 +334,74 @@ func (w *worker) callWiFi(ctx context.Context, p *store.Engineer, call func(back
 	return do(w.e, ctx, func(ctx context.Context, u backend.WiFiUser) error { return call(w.e.Backends.WiFi, ctx, u) }, wifiUser(p))
 }
 
+// wifiOff is what the worker knows of a password that the router gave to the controller.
+type wifiOff int
+
+const (
+	wifiOn      wifiOff = iota // it works, or may work
+	wifiUnknown                // the daemon has started and not tried yet
+	wifiIsOff                  // the controller has said so, and was not given it again
+)
+
+func (w *worker) setOff(now wifiOff) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.off = now
+}
+
+// endWiFi turns a password off or deletes it.
+func (w *worker) endWiFi(ctx context.Context, p *store.Engineer, call func(backend.WiFi, context.Context, backend.WiFiUser) error) error {
+	err := w.callWiFi(ctx, p, call)
+	if err == nil {
+		w.setOff(wifiIsOff)
+	} else {
+		w.setOff(wifiOn)
+	}
+	return err
+}
+
+// What may still work of someone who is meant to have no internet.
+const (
+	stillNetwork = "network"
+	stillWiFi    = "wifi_password"
+)
+
+// MayStillWork lists what an engineer should not be able to use any more and perhaps can: it is not
+// closed yet, or nobody has confirmed that it is. An empty list says that nothing works. It is false
+// when that is not known yet, and for who is online without a fault. What is meant to work, such as
+// the Wi-Fi password of someone who is stopped, is not in it.
+func (e *Engine) MayStillWork(p *store.Engineer) ([]string, bool) {
+	w := e.worker(p.ID)
+	if w == nil || p.State == store.Online && p.Fault == "" {
+		return nil, false
+	}
+	out := []string{}
+	if !w.gate.closed(shutTo(p)) { // Start returns only after a try, so this is never unknown
+		out = append(out, stillNetwork)
+	}
+	if p.NoWiFi || p.State != store.Suspended && p.State != store.Deleting {
+		return out, true
+	}
+	w.mu.Lock()
+	off := w.off
+	w.mu.Unlock()
+	switch {
+	case p.WiFiByHand:
+		if wifiTask(p) != removeWiFi {
+			return out, true
+		}
+	case off == wifiIsOff:
+		return out, true
+	case off == wifiUnknown && len(out) == 0:
+		return nil, false
+	}
+	return append(out, stillWiFi), true
+}
+
 // ensureWiFi gives the controller the stored password. Only then can it be shown. By hand it does
 // nothing: the step waits for a person.
 func (w *worker) ensureWiFi(ctx context.Context, p *store.Engineer) error {
+	w.setOff(wifiOn) // whatever becomes of the call
 	if err := w.callWiFi(ctx, p, backend.WiFi.Ensure); err != nil || p.WiFiByHand || !p.WiFiPending {
 		return err
 	}

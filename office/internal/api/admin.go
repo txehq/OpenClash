@@ -49,7 +49,8 @@ type engineerView struct {
 	LastOp        string    `json:"last_op"`
 	Created       time.Time `json:"created"`
 
-	WiFiStep *engine.WiFiStep `json:"wifi_step,omitempty"` // what a person has to do in the Wi-Fi controller
+	WiFiStep     *engine.WiFiStep `json:"wifi_step,omitempty"`      // what a person has to do in the Wi-Fi controller
+	MayStillWork *[]string        `json:"may_still_work,omitempty"` // absent when that is not known, or all is meant to work
 }
 
 func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerView {
@@ -65,9 +66,13 @@ func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerVi
 	} else if eng.WiFiShown {
 		password = "shown"
 	}
+	var still *[]string
+	if list, known := e.MayStillWork(eng); known {
+		still = &list
+	}
 	return engineerView{eng.ID, eng.Name, eng.Email, e.Health(ctx, eng), eng.Alloc.Slot, eng.Alloc.Instance,
 		eng.Alloc.VLAN, eng.Alloc.CIDR.String(), eng.ExitIP, e.SameExit(eng), eng.Follow, missing, eng.Subject != "",
-		eng.Fault, eng.Warning, password, e.Devices(ctx, eng), eng.LastOp, eng.Created, e.ByHand(eng)}
+		eng.Fault, eng.Warning, password, e.Devices(ctx, eng), eng.LastOp, eng.Created, e.ByHand(eng), still}
 }
 
 // Preflight is the answer of the check, which the daemon also prints on its own.

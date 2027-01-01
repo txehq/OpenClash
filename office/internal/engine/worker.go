@@ -37,6 +37,7 @@ type worker struct {
 	cancel context.CancelCauseFunc // of what is being done; nil while it waits
 	jobs   []*job
 	gone   bool
+	off    wifiOff
 
 	// only its own goroutine uses these
 	at    int          // the gate's epoch when the turn began, or that of its own last decision
@@ -639,9 +640,9 @@ func (w *worker) cutOff(ctx context.Context, p *store.Engineer) (note string, er
 	var wifi error
 	switch p.State {
 	case store.Suspended:
-		wifi = w.callWiFi(ctx, p, backend.WiFi.Disable)
+		wifi = w.endWiFi(ctx, p, backend.WiFi.Disable)
 	case store.Deleting:
-		wifi = w.callWiFi(ctx, p, backend.WiFi.Delete)
+		wifi = w.endWiFi(ctx, p, backend.WiFi.Delete)
 	}
 	switch {
 	case wifi != nil:
@@ -912,9 +913,9 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		return "", w.ensureWiFi(ctx, p)
 	case "disable_wifi":
-		return "", w.callWiFi(ctx, p, backend.WiFi.Disable)
+		return "", w.endWiFi(ctx, p, backend.WiFi.Disable)
 	case "delete_wifi":
-		return "", w.callWiFi(ctx, p, backend.WiFi.Delete)
+		return "", w.endWiFi(ctx, p, backend.WiFi.Delete)
 	case "start_instance":
 		return w.startOn(ctx, p, b.Instances.Start)
 	case "stop_instance":

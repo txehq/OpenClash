@@ -278,6 +278,13 @@ what is so as long as it is not confirmed, `todo` is the list of steps and `conf
 button. The state of an operation, and of a step in it, can be `waiting`: the router's part is done and
 a person has to do theirs.
 
+`may_still_work` of an engineer lists what they should not be able to use any more and perhaps can:
+`network`, `wifi_password`, both or nothing. An empty list says that the router, or for a password by
+hand a person, has confirmed that nothing works. It is there for everyone stopped, suspended, being
+deleted or not set up yet, and for who is online with a fault; it changes when a later try succeeds. It is absent
+while it is not known, which is right after the daemon has started. When stopped, the Wi-Fi password
+is meant to work and is not listed.
+
 `devices` of an engineer is the number of connected devices. It is absent when that is not known.
 
 `retry` after a failed change of the link tries the new link again. Only a change of follow or of the

@@ -534,8 +534,14 @@ func TestByHandOverHTTP(t *testing.T) {
 	if got = r.want(a("GET", p, ""), 200, ""); got.body["wifi_password"] != "shown" || got.body["wifi_step"] != nil {
 		t.Errorf("after the confirmation: %s", got.raw)
 	}
+	if _, there := got.body["may_still_work"]; there {
+		t.Errorf("online: %s", got.raw)
+	}
 	got = r.want(a("DELETE", p, `{"confirm_name":"Alex"}`), 202, "")
 	settled("/v1/ops/"+got.body["op"].(string), "waiting")
+	if still := r.want(a("GET", p, ""), 200, ""); !strings.Contains(still.raw, `"may_still_work":["wifi_password"]`) {
+		t.Errorf("deleted and not confirmed: %s", still.raw)
+	}
 	r.want(a("POST", p+"/wifi-step/confirm", `{"step":"1-remove"}`), 202, "")
 	settled("/v1/ops/"+got.body["op"].(string), "done")
 	r.want(a("GET", p, ""), 404, "not_found")

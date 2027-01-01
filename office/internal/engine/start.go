@@ -26,6 +26,9 @@ func (e *Engine) Start() error {
 	var ready sync.WaitGroup
 	for id, p := range s.Engineers {
 		w := e.addWorker(p)
+		if p.State == store.Suspended || p.State == store.Deleting {
+			w.off = wifiUnknown
+		}
 		for _, op := range running(s, id) {
 			w.found = op.ID
 		}

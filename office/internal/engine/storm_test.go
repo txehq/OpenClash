@@ -958,6 +958,9 @@ func (s *storm) check() {
 			}
 		}
 	})
+	for id := range state.Engineers {
+		s.honest(d, id)
+	}
 	for _, w := range ops {
 		o := state.Ops[w.op]
 		if w.over || o == nil || s.shared {
@@ -983,6 +986,40 @@ func (s *storm) check() {
 			!strings.Contains(text, "instance 10 is not running") { // the control instance, after a boot or while it is changed
 			s.wrong("failed because of others", "%s", text)
 		}
+	}
+}
+
+// honest compares what the daemon says may still work with what the router and the controller allow.
+// It must never leave out what works. Every call takes time on this clock, so when it says the same
+// before and after the look, it said so during it.
+func (s *storm) honest(d *life, id string) {
+	say := func() (p *store.Engineer, still []string, known bool) {
+		if p = d.st.Get().Engineers[id]; p != nil {
+			still, known = d.e.MayStillWork(p)
+		}
+		return p, still, known
+	}
+	p, still, known := say()
+	if p == nil || !known {
+		return
+	}
+	network, wifi := false, false
+	s.router.Edit(func(w *fake.World) {
+		if n := w.Nets[p.Alloc.CIDR.String()]; n != nil {
+			network = n.Open || n.Portal && p.State != store.Stopped && p.State != store.Online
+		}
+		u := w.WiFi[id]
+		wifi = u != nil && u.Enabled && (p.State == store.Suspended || p.State == store.Deleting)
+	})
+	again, after, sure := say()
+	if again == nil || !sure || again.State != p.State || again.LastOp != p.LastOp || fmt.Sprint(after) != fmt.Sprint(still) {
+		return
+	}
+	s.mu.Lock()
+	s.count["honest "+fmt.Sprint(still)]++
+	s.mu.Unlock()
+	if network && !slices.Contains(still, "network") || wifi && !slices.Contains(still, "wifi_password") {
+		s.wrong("said too early", "%s is %s: network %v, Wi-Fi password %v, and only %v may still work", p.Name, p.State, network, wifi, still)
 	}
 }
 
@@ -1022,6 +1059,9 @@ func (s *storm) settled() (left []string) {
 			}
 			if wrong := wifiWrong(w, eng); wrong != "" {
 				no("%s: %s", eng.Name, wrong)
+			}
+			if still, known := d.e.MayStillWork(eng); eng.State != store.Online && (!known || len(still) > 0) {
+				no("%s is %s, and %v may still work, known %v", eng.Name, eng.State, still, known)
 			}
 			up := eng.State == store.Online
 			if net.VLAN != eng.Alloc.VLAN {
@@ -1087,6 +1127,11 @@ func (s *storm) run() {
 	defer func() {
 		if os.Getenv("OC_STORM_TRACE") != "" {
 			s.t.Logf("the slowest operation of an engineer without faults took %v", s.slowest)
+			for k, n := range s.count {
+				if strings.HasPrefix(k, "honest") {
+					s.t.Logf("%s: %d", k, n)
+				}
+			}
 			s.t.Logf("every event:\n%s", strings.Join(s.trace, "\n"))
 		}
 	}()
