@@ -9,7 +9,9 @@ USE_PROCD=1
 # instance, /etc/init.d/openclash is instance 1 and the generated /etc/init.d/openclash_N
 # wrappers source this file as instance N; an inherited OC_INSTANCE never overrides it.
 case "$(basename "${initscript:-$0}")" in
-   openclash_[2-9]) OC_INSTANCE="${initscript##*_}" ;;
+   openclash_[2-9]|openclash_[1-9][0-9]|openclash_[12][0-9][0-9]) OC_INSTANCE="${initscript##*_}" ;;
+   # at boot rc.d runs it by its link, S99openclash_N
+   [SK][0-9][0-9]openclash_[2-9]|[SK][0-9][0-9]openclash_[1-9][0-9]|[SK][0-9][0-9]openclash_[12][0-9][0-9]) OC_INSTANCE="${initscript##*_}" ;;
    *) OC_INSTANCE=1 ;;
 esac
 export OC_INSTANCE
@@ -30,6 +32,8 @@ else
    DNSMASQ_CONF_DIR="/tmp/dnsmasq.d"
 fi
 DNSMASQ_CONF_DIR=${DNSMASQ_CONF_DIR%*/}
+# an instance from 10 up never touches dnsmasq (TXE-13739): what it writes for it stays here
+[ "$OC_INSTANCE" -lt 10 ] || DNSMASQ_CONF_DIR="/tmp/openclash${OC_SFX}_dnsmasq.d"
 }
 CLASH="${OC_ETC}/clash"
 CLASH_CONFIG="${OC_ETC}"
@@ -37,8 +41,8 @@ CRON_FILE="/etc/crontabs/root"
 CACHE_PATH="${OC_ETC}/cache.db"
 LOG_FILE="/tmp/openclash${OC_SFX}.log"
 START_LOG="/tmp/openclash${OC_SFX}_start.log"
-PROXY_FWMARK=$(printf '0x%x' $((0x162 + OC_INSTANCE - 1)))
-PROXY_ROUTE_TABLE="$PROXY_FWMARK"
+PROXY_FWMARK="$OC_FWMARK"
+PROXY_ROUTE_TABLE="$OC_ROUTE_TABLE"
 # cron lines of instance N carry its number, instance 1 keeps the upstream lines
 OC_CRON_ENV="${OC_SFX:+OC_INSTANCE=$OC_INSTANCE }"
 PROXY_THROW_NETS="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16"
@@ -70,10 +74,16 @@ oc_src_set_add()
 {
    local cidr
    OC_SRC_GUARD=0
-   [ -n "$instance_src_cidr" ] || return 0
+   # an instance from 10 up never serves every source (TXE-13739): with an empty list, or one
+   # wider than a /8, in UCI at a firewall reload its set stays empty and it serves nobody
+   [ -n "$instance_src_cidr" ] || [ "$OC_INSTANCE" -ge 10 ] || return 0
    nft 'add set inet fw4 openclash_src { type ipv4_addr; flags interval; auto-merge; }'
    nft 'add set inet fw4 openclash_src6 { type ipv6_addr; flags interval; auto-merge; }'
    for cidr in $instance_src_cidr; do
+      case "$OC_INSTANCE:$cidr" in
+         [1-9]:*) ;;
+         */[0-7]|*/0*) continue ;;
+      esac
       case "$cidr" in
          *:*) nft add element inet fw4 openclash_src6 { "$cidr" } ;;
          *) nft add element inet fw4 openclash_src { "$cidr" } ;;
@@ -265,10 +275,36 @@ load_ip_route_pass() {
    fi
 }
 
+# what dnsmasq reads that an instance can change: its UCI config and this instance's files
+dnsmasq_state() {
+   { uci -q show dhcp; cat ${DNSMASQ_CONF_DIR}/dnsmasq_openclash${OC_SFX}_*.conf; } 2>/dev/null | md5sum
+}
+
+# sets masq_state to what dnsmasq has loaded; unknown after a change that was cut short before its
+# restart. The mark goes once dnsmasq matches its files again
+dnsmasq_begin() {
+   [ -n "$OC_SFX" ] || return 0
+   mkdir -p /tmp/lock
+   if [ -e "/tmp/lock/openclash${OC_SFX}.dnsmasq" ]; then masq_state="unknown"; else masq_state="$(dnsmasq_state)"; fi
+   : > "/tmp/lock/openclash${OC_SFX}.dnsmasq"
+}
+dnsmasq_done() {
+   [ -z "$OC_SFX" ] || rm -f "/tmp/lock/openclash${OC_SFX}.dnsmasq"
+}
+
 change_dnsmasq() {
+   if [ "$OC_INSTANCE" -ge 10 ]; then
+      # only its own nft sets; enable_redirect_dns=1 is refused at its start
+      load_ip_route_pass
+      return
+   fi
+
    if ! /etc/init.d/dnsmasq enabled; then
       return
    fi
+
+   local masq_state
+   dnsmasq_begin
 
    # 区域绕过黑名单
    load_ip_route_pass
@@ -311,14 +347,26 @@ change_dnsmasq() {
 
    uci -q commit ${OC_UCI}
    uci -q commit dhcp
-   /etc/init.d/dnsmasq restart
+   # instances 2..9 restart dnsmasq only when they changed something in it (TXE-13739)
+   if [ -z "$OC_SFX" ] || [ "$1" = "1" ] || [ "$(dnsmasq_state)" != "$masq_state" ]; then
+      /etc/init.d/dnsmasq restart || return
+   fi
+   dnsmasq_done
 } >/dev/null 2>&1
 
 revert_dnsmasq()
 {
+   if [ "$OC_INSTANCE" -ge 10 ]; then
+      rm -rf "$DNSMASQ_CONF_DIR"
+      return
+   fi
+
    if ! /etc/init.d/dnsmasq enabled; then
       return
    fi
+
+   local masq_state
+   dnsmasq_begin
 
    redirect_dns=$(uci_get_config "redirect_dns")
    dnsmasq_server=$(uci_get_config "dnsmasq_server")
@@ -382,6 +430,11 @@ revert_dnsmasq()
    uci -q commit ${OC_UCI}
 
    masq_port=$(uci -q get dhcp.@dnsmasq[0].port)
+   # nothing changed and it resolves (else its resolv file is repaired below): no restart
+   if [ -n "$OC_SFX" ] && [ "$redirect_dns" != "1" ] && [ "$(dnsmasq_state)" = "$masq_state" ] && nslookup www.apple.com "127.0.0.1:${masq_port:-53}" >/dev/null 2>&1; then
+      dnsmasq_done
+      return
+   fi
    if [ "$(nslookup www.apple.com 127.0.0.1:${masq_port} >/dev/null 2>&1 || echo $?)" = "1" ]; then
       resolv_file=$(uci -q get dhcp.@dnsmasq[0].resolvfile)
       [ -z "$resolv_file" ] && resolv_file="/tmp/resolv.conf.d/resolv.conf.auto"
@@ -411,7 +464,7 @@ EOF
       fi
    fi
 
-   /etc/init.d/dnsmasq restart
+   /etc/init.d/dnsmasq restart && dnsmasq_done
 
 } >/dev/null 2>&1
 
@@ -899,10 +952,10 @@ check_core_status()
    # redirect dns setting after core started, prevent core dns lookup failure
    if [ "$1" == "start" ]; then
       change_dnsmasq "$enable_redirect_dns"
-      set_firewall
+      set_firewall_locked || return 1
       LOG_TIP "OpenClash Start Successful!"
    else
-      set_firewall
+      set_firewall_locked || return 1
       LOG_TIP "Firewall Reload Successful!"
    fi
 
@@ -1325,18 +1378,48 @@ firewall_lan_ac_traffic()
    fi
 }
 
+# An instance from 10 up reloads in the background after a fw4 reload, so its rules are set,
+# reloaded and removed by one process at a time (TXE-13739): the lock is held by its include
+# (which sets OC_RULES_LOCKED), here, by its stop and by "openclash_instance.sh remove".
+# Returns 1, and sets nothing, when the instance was stopped or removed during the wait.
+set_firewall_locked()
+{
+   if [ "$OC_INSTANCE" -lt 10 ] || [ "$OC_RULES_LOCKED" = "1" ]; then
+      set_firewall
+      return 0
+   fi
+   mkdir -p /tmp/lock
+   {
+      flock -x 9
+      if [ -e "/tmp/lock/openclash${OC_SFX}.stopped" ] || [ ! -f "/etc/config/$OC_UCI" ] || ! oc_core_running; then
+         return 1
+      fi
+      # a reload may have set them while this start waited
+      revert_firewall
+      set_firewall
+   } 9>"/tmp/lock/openclash${OC_SFX}.rules"
+   return 0
+}
+
 set_firewall()
 {
 
 # one firewall include per instance, firewall.openclash for instance 1, firewall.openclash_N for N;
 # the legacy ucitrack entry stays instance 1 only, instance N has /usr/share/ucitrack/luci-app-openclash_N.json
-if [ -z "$(uci -q get firewall.$OC_SERVICE)" ] || { [ -z "$OC_SFX" ] && [ -z "$(uci -q get ucitrack.@openclash[-1].init)" ]; }; then
-   if [ -z "$OC_SFX" ]; then
-      uci -q delete ucitrack.@openclash[-1]
-      uci -q add ucitrack openclash
-      uci -q set ucitrack.@openclash[-1].init=openclash
-      uci -q commit ucitrack
-   fi
+# One instance at a time: instances starting together lost each other's options, and with an
+# include that has no path fw4 fails as a whole, so the router boots without a firewall (TXE-13739).
+# The section is written only when it is not right: OpenWrt 24.10 has no /etc/config/ucitrack, and
+# its missing entry made every start of instance 1 delete and write the section anew
+mkdir -p /tmp/lock
+exec 885>/tmp/lock/openclash_firewall_uci.lock
+flock -x 885
+if [ -z "$OC_SFX" ] && [ -f /etc/config/ucitrack ] && [ -z "$(uci -q get ucitrack.@openclash[-1].init)" ]; then
+   uci -q delete ucitrack.@openclash[-1]
+   uci -q add ucitrack openclash
+   uci -q set ucitrack.@openclash[-1].init=openclash
+   uci -q commit ucitrack
+fi
+if [ "$(uci -q get firewall.$OC_SERVICE.type)" != "script" ] || [ "$(uci -q get firewall.$OC_SERVICE.path)" != "/var/etc/openclash${OC_SFX}.include" ]; then
    uci -q delete firewall.$OC_SERVICE
    uci -q set firewall.$OC_SERVICE=include
    uci -q set firewall.$OC_SERVICE.type=script
@@ -1344,10 +1427,17 @@ if [ -z "$(uci -q get firewall.$OC_SERVICE)" ] || { [ -z "$OC_SFX" ] && [ -z "$(
    [ -n "$FW4" ] || uci -q set firewall.$OC_SERVICE.reload=1
    uci -q commit firewall
 fi
+exec 885>&-
 
 mkdir -p /var/etc
 cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
 ${OC_INIT} reload "firewall"
+EOF
+# fw4 runs the includes one after another, about 6 s each, and only then the next instance has its
+# rules again: those from 10 up reload in the background (TXE-13739). The ":" keeps the shell that
+# holds the lock: ash would replace it with the last command
+[ "$OC_INSTANCE" -lt 10 ] || cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
+(flock -x 9; OC_RULES_LOCKED=1 ${OC_INIT} reload "firewall" 9>&-; :) 9>/tmp/lock/openclash${OC_SFX}.rules </dev/null >/dev/null 2>&1 &
 EOF
 
 #common ports
@@ -1390,6 +1480,7 @@ fi
 if [ -n "$FW4" ]; then
    LOG_TIP "Firewall4 was Detected, Use NFTABLE Rules..."
 
+   oc_nft_queue
    #source CIDRs of this instance (TXE-12019), every prerouting rule below is guarded by them
    oc_src_set_add
    if [ "$OC_SRC_GUARD" = "1" ]; then
@@ -1398,7 +1489,7 @@ if [ -n "$FW4" ]; then
    #instance 1 serving every source next to other instances: its exclusion sets first, then
    #every rule below that a source guard applies to skips the other instances' sources
    OC_EXCL_GUARD=0
-   if [ "$OC_INSTANCE" = "1" ] && [ "$OC_SRC_GUARD" != "1" ] && ls /etc/config/openclash_[2-9] >/dev/null 2>&1; then
+   if [ "$OC_INSTANCE" = "1" ] && [ "$OC_SRC_GUARD" != "1" ] && [ "$(oc_instance_list | wc -l)" -gt 1 ]; then
       oc_ranges_out=$(OC_RANGES_INST1_START=1 sh /usr/share/openclash/openclash_instance.sh apply-ranges 2>&1) || \
          LOG_WARN "Source CIDRs of the other instances:【$(echo "$oc_ranges_out" | tr '\n' ' ')】"
       nft list set inet fw4 openclash_excl >/dev/null 2>&1 && OC_EXCL_GUARD=1
@@ -3081,13 +3172,14 @@ fi
 config_load "$OC_UCI"
 config_foreach firewall_lan_ac_traffic "lan_ac_traffic"
 
+oc_nft_end
 #Custom
 
 if [ -f "${OC_ETC}/custom/openclash_custom_firewall_rules.sh" ]; then
    chmod +x ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
    # a separate process: nft-bin/nft gives its nft calls the names, tags and source guard
-   # of this instance (TXE-12019)
-   PATH="/usr/share/openclash/nft-bin:$PATH" OC_SRC_GUARD="$OC_SRC_GUARD" OC_EXCL_GUARD="$OC_EXCL_GUARD" ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
+   # of this instance (TXE-12019). Without the rules locks: what it leaves running would keep them
+   PATH="/usr/share/openclash/nft-bin:$PATH" OC_SRC_GUARD="$OC_SRC_GUARD" OC_EXCL_GUARD="$OC_EXCL_GUARD" ${OC_ETC}/custom/openclash_custom_firewall_rules.sh 9>&- 883>&- 884>&-
 fi
 
 #source ranges of every instance (TXE-12019): the sets of this instance, the exclusions of a
@@ -3121,14 +3213,15 @@ revert_firewall()
       # only this instance's objects (TXE-12019): instance 1 owns the untagged openclash ones,
       # instance N the "ocN_" names and "[ocN]" comments
       if [ -z "$OC_SFX" ]; then
-         own_rule() { grep -E "openclash|OpenClash" | grep -vE "oc[2-9]_|\[oc[2-9]\]"; }
-         own_chain() { grep -E "chain openclash|OpenClash" | grep -vE "oc[2-9]_|\[oc[2-9]\]"; }
+         own_rule() { grep -E "openclash|OpenClash" | grep -vE "oc[0-9]+_|\[oc[0-9]+\]"; }
+         own_chain() { grep -E "chain openclash|OpenClash" | grep -vE "oc[0-9]+_|\[oc[0-9]+\]"; }
          own_set() { grep -E "set (localnetwork|china_ip|lan_ac_|wan_ac_black_|common_ports|openclash_src|openclash_excl)"; }
       else
          own_rule() { grep -E "${OC_NFT_PFX}|\[oc${OC_INSTANCE}\]"; }
          own_chain() { grep -E "chain ${OC_NFT_PFX}"; }
          own_set() { grep -E "set ${OC_NFT_PFX}"; }
       fi
+      oc_nft_queue
       for nft in "input" "forward" "output" "dstnat" "srcnat" "nat_output" "mangle_prerouting" "mangle_output"; do
          local handles=$(nft -a list chain inet fw4 ${nft} |own_rule |awk -F '# handle ' '{print$2}')
          for handle in $handles; do
@@ -3143,6 +3236,7 @@ revert_firewall()
       for handle in $(nft -a list sets |own_set |awk -F '# handle ' '{print$2}'); do
          nft delete set inet fw4 handle ${handle}
       done
+      oc_nft_end
       # instance 1 serves the sources of this instance again once it stops for good (TXE-12019);
       # a firewall reload or a restart keeps them excluded, its core still serves them
       [ -n "$OC_SFX" ] && [ "$OC_STOPPING" = "1" ] && sh /usr/share/openclash/openclash_instance.sh apply-ranges
@@ -4027,6 +4121,12 @@ stop_service()
 {
    get_config
 
+   if [ "$OC_INSTANCE" -ge 10 ] && [ "$OC_RULES_LOCKED" != "1" ]; then
+      mkdir -p /tmp/lock
+      exec 883>"/tmp/lock/openclash${OC_SFX}.rules"
+      flock -x 883
+   fi
+
    LOG_TIP "OpenClash Stoping..."
    LOG_OUT "Step 1: Backup The Current Groups State..."
 
@@ -4039,7 +4139,7 @@ stop_service()
       # instance 1 although its core still runs a moment (TXE-13008); its next start clears it
       if [ "$OC_RESTARTING" != "1" ]; then
          OC_STOPPING=1
-         [ -n "$OC_SFX" ] && mkdir -p /tmp/lock && : > "/tmp/lock/openclash${OC_SFX}.stopped"
+         mkdir -p /tmp/lock && : > "/tmp/lock/openclash${OC_SFX}.stopped"
       fi
       revert_firewall
       OC_STOPPING=
@@ -4084,6 +4184,8 @@ stop_service()
       rm -rf /tmp/openclash${OC_SFX}_jobs
       rm -rf /tmp/yaml${OC_SFX}_[!0-9]*
    } >/dev/null 2>&1
+
+   [ "$OC_INSTANCE" -lt 10 ] || exec 883>&-
 
    echo "OpenClash Already Stop!"
 
@@ -4145,6 +4247,8 @@ reload_service()
    if oc_core_running && [ "$enable" == "1" ] && [ "$1" == "firewall" ]; then
       #sleep for avoiding system unready
       sleep 5
+      #stopped or removed meanwhile (an instance from 10 up reloads in the background)
+      [ "$OC_INSTANCE" -lt 10 ] || oc_core_running || return 0
       NOW_TS=$(date +%s)
       LAST_LINE=$(grep "Reload OpenClash Firewall Rules...$" "$LOG_FILE" | tail -n 1)
       LAST_TIME=$(echo "$LAST_LINE" | awk '{print $1" "$2}')
@@ -4167,7 +4271,8 @@ reload_service()
       LOG_OUT "【${CUR_RELOAD_NUM}/$MAX_RELOAD】Reload OpenClash Firewall Rules..."
       revert_firewall
       do_run_mode
-      check_core_status &
+      #in the background already, and its lock covers it to the end
+      if [ "$OC_RULES_LOCKED" = "1" ]; then check_core_status; else check_core_status & fi
    fi
    if oc_core_running && [ "$enable" == "1" ] && [ "$1" == "manual" ]; then
       LOG_OUT "Manually Reload Firewall Rules..."

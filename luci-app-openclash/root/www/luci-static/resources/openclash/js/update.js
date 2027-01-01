@@ -1236,7 +1236,7 @@
 
     function remove_all_core(btn) {
         // the core is shared by every instance (TXE-12019): only instance 1 removes it
-        if (/(?:^|;\s*)oc_instance=[2-9](?:;|$)/.test(document.cookie)) {
+        if (/(?:^|;\s*)oc_instance=(?:[2-9]|[1-9]\d+)(?:;|$)/.test(document.cookie)) {
             showHint('<%:The core is shared by every instance, select instance 1 to remove it%>');
             return false;
         }

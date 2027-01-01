@@ -7,6 +7,7 @@ credentials. The VM reaches them through qemu's user network at 10.0.2.2.
 - UDP echo on 127.0.0.1:8097: answers "exit=<peer ip> <data>" (SOCKS5 UDP ASSOCIATE, continuity test)
 - SOCKS5 "exit-A" on 127.0.0.1:10801, connects out from 127.0.0.2
 - SOCKS5 "exit-B" on 127.0.0.1:10802, connects out from 127.0.0.3
+- SOCKS5 exits 127.0.0.1:(10900+N), N = 10..41, connect out from 127.0.1.N (an exit per instance)
 The names whoami.test and 192.0.2.97 (TEST-NET, for UDP: mihomo resolves a name itself before it
 sends UDP through SOCKS5) map to 127.0.0.1 inside the SOCKS servers; anything else is refused,
 so nothing leaves the container.
@@ -187,6 +188,8 @@ def socks(port, src):
 if __name__ == "__main__":
     threading.Thread(target=socks, args=(10801, "127.0.0.2"), daemon=True).start()
     threading.Thread(target=socks, args=(10802, "127.0.0.3"), daemon=True).start()
+    for n in range(10, 42):
+        threading.Thread(target=socks, args=(10900 + n, "127.0.1.%d" % n), daemon=True).start()
     threading.Thread(target=slow, args=(8098,), daemon=True).start()
     threading.Thread(target=udp_echo, args=(8097,), daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", 8099), Echo).serve_forever()

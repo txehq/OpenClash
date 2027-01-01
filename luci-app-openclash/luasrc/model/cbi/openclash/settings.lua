@@ -101,7 +101,7 @@ o.validate = function(self, value, section)
 	if e then return nil, e end
 	return value
 end
--- emptying the list: an empty list may be refused too (instance 2..9 next to another one)
+-- emptying the list: an empty list may be refused too (an extra instance next to another one)
 o.remove = function(self, section)
 	local cur = self:cfgvalue(section)
 	if cur and (type(cur) ~= "table" or #cur > 0) then
@@ -194,6 +194,8 @@ o.description = translate("If DNS is abnormal after stopping the OpenClash, plea
 o.inputtitle = translate("Fix")
 o.inputstyle = "reload"
 o.write = function()
+	-- an instance from 10 up never touches dnsmasq (TXE-13739)
+	if oc_n > OCI.MAX then return end
 	uci:set("dhcp", "@dnsmasq[0]", "noresolv", "0")
 	uci:set("dhcp", "@dnsmasq[0]", "localuse", "1")
 	local resolv_file = uci:get("dhcp", "@dnsmasq[0]", "resolvfile")

@@ -1,6 +1,6 @@
 // Home of the OpenClash instance this page edits: the oc_instance cookie (TXE-12019).
 var OC_ETC = (function () {
-    var m = document.cookie.match(/(?:^|;\s*)oc_instance=([2-9])(?:;|$)/);
+    var m = document.cookie.match(/(?:^|;\s*)oc_instance=([2-9]|[1-9]\d+)(?:;|$)/);
     return m ? '/etc/openclash_' + m[1] : '/etc/openclash';
 })();
 // Extracted from luasrc/view/openclash/config_upload.htm - edit this file, not the template.
