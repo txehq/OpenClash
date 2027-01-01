@@ -473,10 +473,21 @@ func (e *Engine) setAccess(list []backend.AccessRule, limit time.Duration) error
 		<-e.access.busy
 		done <- err
 	})
+	return resultOr(ctx, done)
+}
+
+// resultOr waits for a result or the end of ctx. A result that is there counts, even if ctx has ended
+// too: it also ends when the call has returned.
+func resultOr(ctx context.Context, done <-chan error) error {
 	select {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+	}
+	select {
+	case err := <-done:
+		return err
+	default:
 		return context.Cause(ctx)
 	}
 }

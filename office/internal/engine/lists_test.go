@@ -374,3 +374,16 @@ func TestUnreadableWhileCutOff(t *testing.T) {
 		})
 	}
 }
+
+// A call that has succeeded is a success, also when its context has ended by the time somebody looks.
+func TestAResultCounts(t *testing.T) {
+	for range 100 {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		done <- nil
+		cancel()
+		if err := engine.ResultOr(ctx, done); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
