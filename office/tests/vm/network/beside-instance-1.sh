@@ -15,7 +15,7 @@ r 'uci set openclash.config.router_self_proxy=1; uci set openclash.config.enable
 want "e1 DNS is dropped, not stolen" no-dns "$(ns e1 $E get whoami.test)"
 r 'nft list table inet oc_office | grep "marked by"'
 want "e1 UDP" open "$(ns e1 $E try udp 192.0.2.97 8097)"
-want "e1 direct rule" 'exit=127.0.0.1' "$(ns e1 curl -s -m 5 http://203.0.113.2:8099/d)"
+want "e1 direct rule" 'exit=192.0.2.250' "$(ns e1 curl -s -m 5 http://192.0.2.250:8099/d)"
 r 'for n in "" _11 _12; do echo "openclash$n CPU ticks $(for p in $(pidof clash); do tr "\0" " " < /proc/$p/cmdline | grep -q "openclash$n -f" && cut -d" " -f14,15 /proc/$p/stat; done)"; done'
 r 'nft add element inet fw4 openclash_excl "{ 10.40.1.0/24, 10.40.2.0/24 }"'
 echo "-- instance 1's exclusion back"

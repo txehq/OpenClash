@@ -7,6 +7,9 @@ set -uo pipefail
 . /lab/lib.sh
 IMG=/work/vm.img
 net_up
+# the cores' exits are beyond the gateway, as real ones are: a core may not reach the gateway's own network
+ip addr add 192.0.2.250/32 dev lo; sed 's/"127\.0\.0\.1"/"192.0.2.250"/g' /src/vm/inside/exits.py > /tmp/exits-far.py
+setsid python3 /tmp/exits-far.py > /tmp/exits-far.log 2>&1 < /dev/null &
 cp --sparse=always "/state/$1" "$IMG"
 rm -f /work/wan.pcap
 qemu-system-x86_64 -enable-kvm -cpu host -smp "${OC_VM_CPUS:-2}" -m "${OC_VM_MEM:-1024}" \

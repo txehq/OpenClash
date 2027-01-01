@@ -59,6 +59,8 @@ type Snapshot struct {
 	Names []string
 	// Foreign says what else of another owner is where the office network puts something.
 	Foreign []string
+	// Notes are things of another owner that look like the office network's and disturb nothing.
+	Notes []string
 	// Connections is the size of the kernel's table of connections, or 0.
 	Connections int
 }

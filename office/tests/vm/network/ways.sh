@@ -3,7 +3,7 @@
 . /lab/lib.sh
 cores_up 60; sleep 12
 # as package instances does: the core's own mark; here straight in the running configuration
-r 'for n in 11 12; do sed -i "1a routing-mark: $((0x14000 + n - 10))" /etc/openclash_$n/e.yaml; sed -i "s/^- IP-CIDR,203.0.113.2\/32,DIRECT/&\n- IP-CIDR,0.0.0.0\/1,DIRECT\n- IP-CIDR,192.0.2.0\/24,DIRECT/" /etc/openclash_$n/e.yaml; done; kill -9 $(for p in $(pidof clash); do tr "\0" " " < /proc/$p/cmdline | grep -q "openclash_1[12] " && echo $p; done)'
+r 'for n in 11 12; do sed -i "1a routing-mark: $((0x14000 + n - 10))" /etc/openclash_$n/e.yaml; sed -i "s/^- IP-CIDR,192.0.2.250\/32,DIRECT/&\n- IP-CIDR,0.0.0.0\/1,DIRECT\n- IP-CIDR,192.0.2.0\/24,DIRECT/" /etc/openclash_$n/e.yaml; done; kill -9 $(for p in $(pidof clash); do tr "\0" " " < /proc/$p/cmdline | grep -q "openclash_1[12] " && echo $p; done)'
 sleep 3; cores_up 60; install; r "$P open 1; $P open 2"; clients
 echo "== the ports of the cores from elsewhere"
 r 'ip link add link br-lan name wg0 type vlan id 902; ip addr add 10.77.0.1/24 dev wg0; ip link set wg0 up; ip -6 addr add 2001:db8:7::1/64 dev br-lan nodad
@@ -42,6 +42,29 @@ r 'ip link add link br-lan name wan2 type vlan id 903; ip addr add 198.51.100.1/
    ip tuntap add vpn9 mode tun; ip addr add 203.0.113.200/32 dev vpn9; ip link set vpn9 up; ip route add 0.0.0.0/1 dev vpn9 metric 50; ip route add 128.0.0.0/1 dev vpn9 metric 50'; sleep 2
 want "three ways out" '"vpn9".*"eth1" . 203.0.113.2.*"wan2" . 198.51.100.254|"vpn9".*"wan2" . 198.51.100.254.*"eth1" . 203.0.113.2' "$(gates)"
 r 'ip link del vpn9; ip link del wan2'; sleep 2; want "and one again" '= . "eth1" . 203.0.113.2 . *.. *elem' "$(gates | sed 's/$/elem/;s/elements = { "eth1" . fe80::2 }.*/elem/')"
+echo "== a network behind the same gateway as the internet"
+led() { r 'nft list chain inet oc_office core | grep "a route leads" | sed "s/.*packets \([0-9]*\).*/\1/" | tr "\n" " "'; } # refused, IPv4 and IPv6
+far() { core 192.0.2.250:8099; }
+r 'ip addr del 192.0.2.129/25 dev br-lan'; sleep 1.5; want "control: a core to the internet" 'rc=0' "$(far)"
+for t in "" "table 77"; do
+   r "ip route add 192.0.2.248/29 via 203.0.113.2 dev eth1 $t"; sleep 1.5; want "a route to it ${t:-in the main table}" 'rc=[^0]' "$(far)"
+   r "ip route del 192.0.2.248/29 via 203.0.113.2 dev eth1 $t"; sleep 1.5; want "without that route" 'rc=0' "$(far)"
+done
+r 'ip -6 route add 2001:db8:8::/64 via fe80::2 dev eth1'; sleep 1.5; A=$(led); v6 2001:db8:8::1 >/dev/null; B=$(led); [ "${A#* }" != "${B#* }" ] && ok "IPv6 as well: refused $B" || bad "IPv6: not refused, $A then $B"
+r 'ip tuntap add vpn8 mode tun; ip link set vpn8 up; ip route add 0.0.0.0/1 dev vpn8 metric 50; ip route add 128.0.0.0/1 dev vpn8 metric 50; ip route add 198.51.100.128/25 dev vpn8'; sleep 1.5
+A=$(led); r 'start-stop-daemon -S -c nobody -x /usr/bin/curl -- -s -m 2 -o /dev/null http://198.51.100.129/' >/dev/null; B=$(led); [ "${A%% *}" != "${B%% *}" ] && ok "behind an interface without a gateway: refused $B" || bad "behind an interface without a gateway: not refused, $A then $B"
+r 'ip link del vpn8'; sleep 1.5; want "the internet again" 'rc=0' "$(far)"
+echo "== the routes cannot be read"
+r 'killall netctl; mkdir -p /tmp/no; printf "#!/bin/sh\nexit 1\n" > /tmp/no/ip; chmod 755 /tmp/no/ip; (PATH=/tmp/no:$PATH /tmp/netctl watch > /tmp/no.log 2>&1 &)'; sleep 2
+want "no core gets out" 'rc=[^0]' "$(far)"; want "the log says so" "find the router's ways out" "$(r 'tail -1 /tmp/no.log')"
+r 'rm /tmp/no/ip'; sleep 2.5; want "and out again once they can" 'rc=0' "$(far)"; want "the log stops" '^0$' "$(r 'a=$(grep -c . /tmp/no.log); sleep 3; echo $(($(grep -c . /tmp/no.log) - a))')"
+echo "== 10,000 routes"
+python3 -c 'for i in range(10000): print("route add %d.%d.%d.0/24 via 203.0.113.2 dev eth1 table 100" % (20 + i // 5000 * 2, i % 5000 // 25, i % 25 * 2))' | r 'cat > /tmp/many; ip -batch /tmp/many'
+for i in $(seq 1 60); do [ "$(r 'nft list set inet oc_office inside | grep -o "/24" | wc -l')" -gt 9000 ] && break; sleep 0.5; done; echo "note: in the set after about $i half seconds"
+want "a core where one of them leads" 'rc=[^0]' "$(core 20.0.0.1:80)"; want "and to the internet" 'rc=0' "$(far)"
+T=$(r "$P inspect-all 2" 2>&1 | tail -1); want "the check with so many" '^inspect-all [0-9]{1,3} ms' "$T"
+r 'cat /proc/loadavg; ip route flush table 100'; for i in $(seq 1 20); do [ "$(r 'nft list set inet oc_office inside | grep -o "/24" | wc -l')" -lt 20 ] && break; sleep 0.5; done; echo "note: gone after about $i half seconds"
+r 'ip addr add 192.0.2.129/25 dev br-lan'
 # a router whose only way out is a gateway in the office LAN
 ip netns add og; ip link add vog type veth peer name eth0 netns og; ip link set vog master ocbrA up
 ip -n og link set lo up; ip -n og link set eth0 up; ip -n og addr add 10.0.0.254/24 dev eth0; ip -n og addr add 100.63.0.9/32 dev lo; ip -n og route add default via 10.0.0.1

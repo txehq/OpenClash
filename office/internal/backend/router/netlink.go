@@ -3,6 +3,8 @@
 package router
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -20,6 +22,7 @@ const (
 	subsysNFT        = 10 << 8
 	batchBegin       = 0x10
 	batchEnd         = 0x11
+	nftGetTable      = subsysNFT | 1
 	nftNewElem       = subsysNFT | 12
 	nftGetElem       = subsysNFT | 13
 	nftDelElem       = subsysNFT | 14
@@ -229,13 +232,16 @@ func transact(all []func(seq uint32) []byte) error {
 }
 
 // readElements lists the interfaces in a set of the table, also in one whose elements only begin
-// with an interface.
+// with an interface. A table of someone else with our name is no table: ENOENT.
 func readElements(set string) (map[string]bool, error) {
 	c, err := dial()
 	if err != nil {
 		return nil, err
 	}
 	defer c.close()
+	if err := c.ownTable(); err != nil {
+		return nil, err
+	}
 	var out map[string]bool
 	err = c.dump(func(seq uint32) []byte {
 		out = map[string]bool{}
@@ -247,6 +253,25 @@ func readElements(set string) (map[string]bool, error) {
 		})
 	})
 	return out, err
+}
+
+// ownTable is ENOENT when there is no table with our name and comment.
+func (c *conn) ownTable() error {
+	const seq = 1 << 20
+	if err := c.send(message(nftGetTable, 0, seq, familyINET, 0, attr(1, str(table)))); err != nil { // NFTA_TABLE_NAME
+		return err
+	}
+	return c.receive(func(m syscall.NetlinkMessage) (bool, error) {
+		switch {
+		case m.Header.Seq != seq:
+			return false, nil
+		case m.Header.Type == syscall.NLMSG_ERROR:
+			return true, cmp.Or(answer(m), error(syscall.ENOENT))
+		case len(m.Data) > 4 && bytes.Contains(attrsOf(m.Data[4:])[6], []byte(madeBy)): // NFTA_TABLE_USERDATA has the comment
+			return true, nil
+		}
+		return true, syscall.ENOENT
+	})
 }
 
 func attrs(b []byte, each func(kind int, v []byte)) {

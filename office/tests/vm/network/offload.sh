@@ -25,4 +25,15 @@ r 'uci set firewall.@defaults[0].forward=ACCEPT; fw4 -q reload; uci revert firew
    D=$(ls /sys/class/net/br-lan/brif | tr "\n" "," | sed "s/,$//")
    nft "add table inet other; add flowtable inet other ft { hook ingress priority 0; devices = { $D }; }; add chain inet other forward { type filter hook forward priority -200; }; add rule inet other forward meta l4proto { tcp, udp } flow add @ft"; nft list table inet other'
 round "a rule of someone else, before ours"
-r "$P inspect 1"; echo "DONE fails=$FAILS"
+echo "== UDP through the core, whose destination becomes an office service"
+ip -n ocA addr add 192.0.2.60/32 dev lo; r 'ip route add 192.0.2.60/32 via 10.0.0.100'; ns ocA python3 /lab/reach.py echo 192.0.2.60 8091 & sleep 1
+S="10.0.0.100 tcp 8088 10.0.0.100 tcp 8090 10.0.0.100 udp 8090"
+ns e1 python3 /lab/reach.py keep 192.0.2.60 8091 14 > /tmp/k.e1 & K=$!; ns e2 python3 /lab/ticker.py client 10.0.0.100 8090 14 > /tmp/t.e2 & K2=$!; sleep 3
+want "it goes to the core" '^[1-9]' "$(r "grep -c 'src=10.40.1.50 dst=192.0.2.60.*dport=8091' /proc/net/nf_conntrack")"
+r "$P office $S 192.0.2.60 udp 8091"; sleep 4
+want "now it is an office connection" '^[1-9]' "$(r "grep 'src=10.40.1.50 dst=192.0.2.60.*dport=8091' /proc/net/nf_conntrack | grep -vc UNREPLIED")"
+want "and does not take the fast path" '^0$' "$(fast 10.40.1.)"
+r 'nft delete element inet oc_office open { oceng1 }'; C=$(date +%s); wait $K $K2
+L=$(sed 's/.*last=\([0-9]*\).*/\1/' /tmp/k.e1); [ "$L" -gt 0 ] && [ "$L" -le $((C + 1)) ] && ok "closing alone stops it: $(cat /tmp/k.e1)" || bad "it went on for $((L - C)) s after closing: $(cat /tmp/k.e1)"
+want "an office connection of engineer 2 stayed" 'end=open' "$(cat /tmp/t.e2)"
+r "$P open 1"; r "$P inspect 1"; echo "DONE fails=$FAILS"

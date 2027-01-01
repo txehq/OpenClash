@@ -4,6 +4,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
@@ -240,6 +241,8 @@ func TestOvertaken(t *testing.T) {
 		`{"priority":100,"src":"all","dst":"198.51.100.0","dstlen":24,"table":"7"}`:                      false,
 		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385"}`:                  true,
 		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385","protocol":"204"}`: false,
+		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"7","protocol":"204"}`:     true,
+		`{"priority":399,"src":"all","table":"7","protocol":"204"}`:                                      true,
 		`{"priority":401,"src":"all","table":"7"}`:                                                       true,
 		`{"priority":402,"src":"all","table":"7"}`:                                                       true,
 		`{"priority":403,"src":"all","table":"7"}`:                                                       true,
@@ -247,9 +250,12 @@ func TestOvertaken(t *testing.T) {
 		`{"priority":404,"src":"all","dst":"10.40.1.0","dstlen":24,"iif":"lo","protocol":"204"}`:         false,
 		`{"priority":32766,"src":"all","table":"main"}`:                                                  false,
 	} {
-		n := &Network{run: func(context.Context, string, string, ...string) ([]byte, error) { return []byte("[" + rule + "]"), nil }}
-		if why, err := n.overtaken(context.Background(), one); err != nil || (why != "") != want {
-			t.Errorf("%s: %q %v", rule, why, err)
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(rule), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if why := overtakes([]map[string]any{raw}, one, oneNumbers); (why != "") != want {
+			t.Errorf("%s: %q", rule, why)
 		}
 	}
 }
@@ -520,20 +526,42 @@ func TestFW4Busy(t *testing.T) {
 	}
 }
 
+// fakeSets is the nft command for a table of ours with these sets.
+type fakeSets struct {
+	sets    map[string][]string
+	scripts []string
+	comment string
+}
+
+func (k *fakeSets) run(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+	if name != "nft" {
+		return []byte(map[string]string{"ip": "[]", "ubus": "{}"}[name]), nil
+	}
+	if stdin == "" {
+		doc := []any{map[string]any{"table": map[string]string{"name": table, "comment": k.comment}}}
+		for name, elem := range k.sets {
+			doc = append(doc, map[string]any{"set": map[string]any{"name": name, "elem": elem}})
+		}
+		return json.Marshal(map[string]any{"nftables": doc})
+	}
+	k.scripts = append(k.scripts, stdin)
+	for _, l := range strings.Split(strings.TrimSpace(stdin), "\n") {
+		w := strings.Fields(l)
+		if set := w[4]; w[0] == "flush" {
+			k.sets[set] = nil
+		} else {
+			_, e, _ := strings.Cut(l, "{ ")
+			k.sets[set] = append(k.sets[set], strings.Split(strings.ReplaceAll(strings.TrimSuffix(e, " }"), `"`, ""), ", ")...)
+		}
+	}
+	return nil, nil
+}
+
 func TestOfficeAccess(t *testing.T) {
 	n := onDisk(t, nil)
-	now := `{"set":{"name":"cidrs","elem":[{"prefix":{"addr":"10.40.1.0","len":24}}]}},{"set":{"name":"office","elem":[{"concat":["192.168.7.5","tcp",443]}]}}`
-	var ran []string
-	n.run = func(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
-		if name != "nft" {
-			return []byte(map[string]string{"ip": "[]", "ubus": "{}"}[name]), nil
-		}
-		if stdin != "" {
-			ran = append(ran, stdin)
-			now = strings.Replace(now, "443", "80", 1)
-		}
-		return []byte(`{"nftables":[` + now + `]}`), nil
-	}
+	const web, old, quicS = "192.168.7.5 . tcp . 80", "192.168.7.5 . tcp . 443", "192.0.2.9 . udp . 443"
+	k := &fakeSets{comment: madeBy, sets: map[string][]string{"cidrs": {"10.40.1.0/24"}, "office": {old, web}}}
+	n.run = k.run
 	src, host := netip.MustParseAddr("10.40.1.50"), netip.MustParseAddr("192.168.7.5")
 	gone := flow{src: src, dst: host, to: host, proto: 6, dstPort: 443, port: 443}
 	stays := flow{src: src, dst: host, to: host, proto: 6, dstPort: 80, port: 80}
@@ -541,48 +569,77 @@ func TestOfficeAccess(t *testing.T) {
 	// a service with a public address, that an earlier daemon took off the list
 	public := flow{src: src, dst: netip.MustParseAddr("203.0.113.9"), to: netip.MustParseAddr("203.0.113.9"), proto: 6, dstPort: 22, port: 22}
 	quic := flow{src: src, dst: netip.MustParseAddr("192.0.2.9"), to: netip.MustParseAddr("192.0.2.9"), proto: 17, dstPort: 443, port: 443}
+	others := quic
+	others.src = netip.MustParseAddr("192.168.7.99")
 	flows := []flow{gone, stays, core, public}
 	cut := errors.New("cut off")
-	n.end = func(context.Context, func(flow) bool) error { return cut }
-	list := []backend.AccessRule{{Address: "192.168.7.5", Protocol: "tcp", Port: 80}}
-	if err := n.SetOfficeAccess(context.Background(), list); !errors.Is(err, cut) {
-		t.Fatal(err)
-	}
-	n.end = func(_ context.Context, which func(flow) bool) error {
+	hangs := func(context.Context, func(flow) bool) error { return cut }
+	works := func(_ context.Context, which func(flow) bool) error {
 		flows = slices.DeleteFunc(flows, which)
 		return nil
 	}
+	n.end = hangs
+	rule := backend.AccessRule{Address: "192.168.7.5", Protocol: "tcp", Port: 80}
+	list := []backend.AccessRule{rule}
+	if err := n.SetOfficeAccess(context.Background(), list); !errors.Is(err, cut) {
+		t.Fatal(err)
+	}
+	n.end = works
 	if err := n.SetOfficeAccess(context.Background(), list); err != nil { // the list is right, its work is not done
 		t.Fatal(err)
 	}
-	if want := "flush set inet oc_office office\nadd element inet oc_office office { 192.168.7.5 . tcp . 80 }\n"; len(ran) != 1 || ran[0] != want {
-		t.Errorf("%q", ran)
+	if len(k.scripts) != 1 || !slices.Equal(k.sets["office"], []string{web}) || len(k.sets["joining"]) != 0 {
+		t.Errorf("%q", k.scripts)
 	}
 	if !reflect.DeepEqual(flows, []flow{stays, core}) {
 		t.Errorf("connections left: %v", flows)
 	}
-	flows = append(flows, quic)
-	if err := n.SetOfficeAccess(context.Background(), list); err != nil || len(flows) != 3 {
+	flows = append(flows, quic, others)
+	if err := n.SetOfficeAccess(context.Background(), list); err != nil || len(flows) != 4 {
 		t.Errorf("UDP of the core was ended: %v, %v", flows, err)
 	}
-	// a UDP service that goes is known by the list it was on
-	now = strings.Replace(now, `"192.168.7.5","tcp",80`, `"192.0.2.9","udp",443`, 1)
-	n.changes.Add(1) // or it would trust what it read a moment ago
-	n.run = func(_ context.Context, stdin, name string, _ ...string) ([]byte, error) {
-		if name != "nft" {
-			return []byte(map[string]string{"ip": "[]", "ubus": "{}"}[name]), nil
-		}
-		if stdin != "" {
-			now = strings.Replace(now, `"192.0.2.9","udp",443`, `"192.168.7.5","tcp",80`, 1)
-		}
-		return []byte(`{"nftables":[` + now + `]}`), nil
+	// its destination joins the list: until the old connection has ended, the service is shut
+	n.end = hangs
+	more := append(list, backend.AccessRule{Address: "192.0.2.9", Protocol: "udp", Port: 443})
+	if err := n.SetOfficeAccess(context.Background(), more); !errors.Is(err, cut) || !slices.Equal(k.sets["joining"], []string{quicS}) {
+		t.Errorf("%v, joining %q", err, k.sets["joining"])
 	}
+	n.settled.Store(nil) // as after a new start of the daemon
+	n.end = works
+	if err := n.SetOfficeAccess(context.Background(), more); err != nil || len(k.sets["joining"]) != 0 || !slices.Equal(k.sets["office"], []string{quicS, web}) {
+		t.Errorf("%v %v", err, k.sets)
+	}
+	if !reflect.DeepEqual(flows, []flow{stays, core, others}) {
+		t.Errorf("connections left: %v", flows)
+	}
+	// a UDP service that goes is known by the list it was on
+	flows = []flow{stays, core, quic}
 	if err := n.SetOfficeAccess(context.Background(), list); err != nil || !reflect.DeepEqual(flows, []flow{stays, core}) {
 		t.Errorf("connections left: %v, %v", flows, err)
 	}
 	for _, r := range []backend.AccessRule{{Address: "fd00::1", Protocol: "tcp", Port: 80}, {Address: "192.168.7.5", Protocol: "icmp", Port: 1}, {Address: "192.168.7.5 }", Protocol: "tcp", Port: 1}, {Address: "192.168.7.5", Protocol: "tcp"}} {
 		if err := n.SetOfficeAccess(context.Background(), []backend.AccessRule{r}); err == nil {
 			t.Errorf("%v was accepted", r)
+		}
+	}
+}
+
+// A table of someone else with our name: nothing in it is changed, and no connection is ended for it.
+func TestTableOfSomeoneElse(t *testing.T) {
+	for what, do := range map[string]func(*Network) error{
+		"off":    func(n *Network) error { return n.Off(context.Background()) },
+		"remove": func(n *Network) error { return n.Remove(context.Background(), one) },
+		"routes": func(n *Network) error { return n.ensureUplinks(context.Background()) },
+		"office": func(n *Network) error {
+			return n.SetOfficeAccess(context.Background(), []backend.AccessRule{{Address: "192.168.7.5", Protocol: "tcp", Port: 80}})
+		},
+	} {
+		n := onDisk(t, map[string]string{"sys/oceng1/netdev_group": "0x0\n"})
+		k := &fakeSets{comment: "mine", sets: map[string][]string{"cidrs": {"192.168.7.0/24"}, "office": {"x"}, "src": {"oceng1 . 192.168.7.0/24"}, "gates": {"eth1 . 192.0.2.1"}}}
+		n.run = k.run
+		n.end = func(context.Context, func(flow) bool) error { t.Errorf("%s ended connections", what); return nil }
+		if err := do(n); err != nil || len(k.scripts) != 0 {
+			t.Errorf("%s: %v %q", what, err, k.scripts)
 		}
 	}
 }

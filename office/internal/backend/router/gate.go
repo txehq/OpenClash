@@ -26,6 +26,8 @@ type Gate struct {
 	read  func(set string) (map[string]bool, error)
 	end   func(ctx context.Context, which func(flow) bool) error
 	ports func() Portal
+	// the interface is there and someone else made it
+	theirs func(iface string) bool
 }
 
 // NewGate is the gate of this router. portal says how the portal is set up now.
@@ -46,6 +48,9 @@ func (g *Gate) Set(ctx context.Context, a numbering.Alloc, to backend.Access, cu
 	}
 	if to == backend.Open {
 		return nil
+	}
+	if g.theirs != nil && g.theirs(a.Iface) {
+		return nil // this network was never made, and its addresses are someone else's
 	}
 	// From here on nothing new gets through. What was open is known to the kernel by its
 	// connection entry; without it, neither side's packets belong to anything.

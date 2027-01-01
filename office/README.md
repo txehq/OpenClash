@@ -143,8 +143,8 @@ port outside the router, not from what the client sees.
 | gate | closing ends open connections of that engineer only, offloaded ones too; a command that hangs; no table |
 | router | existing clients and services, refusals, DHCP, portal, removal |
 | limits | one device and then ten with as many connections as they can, TCP and UDP; the LAN and other engineers meanwhile |
-| offload | fw4's software offloading and a flow rule of someone else |
-| ways | the cores' ports from the LAN, a VPN and over IPv6; where a core can go, with several WANs, a VPN and a gateway in the LAN |
+| offload | fw4's software offloading, a flow rule of someone else, a connection that becomes an office connection |
+| ways | the cores' ports from the LAN, a VPN and over IPv6; where a core can go, with several WANs, a VPN, a gateway in the LAN, internal networks behind the same gateway, and 10,000 routes |
 | owners | things of someone else with our names; every missing part is noticed; questions while a command hangs |
 
 The office check of `luci-app-openclash/tests/vm/office` has the operations `engineer-network` and

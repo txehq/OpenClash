@@ -2,7 +2,7 @@
 """load.py: many connections, run inside a network namespace.
   load.py serve <port>                        TCP that holds every connection and UDP echo, on every address
   load.py hold <n> <ip> <port> <stop>         open n TCP connections at once and keep what opens, until the
-                                              file exists; then say how many are still open
+                                              file exists; then say how many are still open. <stop>.tick: one byte through each
   load.py udp <n> <ip> <port>                 n datagrams from n ports; how many were answered
   load.py short <rate> <seconds> <ip> <port>  open and close at this rate
   load.py probe <stop> <name|ip:port>         a new connection 4 times a second: how many failed, the slowest
@@ -60,8 +60,13 @@ async def hold(n, ip, port, stop):
     for i in range(0, n, 200):
         got += [c for c in await asyncio.gather(*(connect(ip, port) for _ in range(min(200, n - i)))) if c]
     print("opened=%d of %d" % (len(got), n), flush=True)
+    tick = stop + ".tick"
     while not os.path.exists(stop):
         await asyncio.sleep(0.2)
+        if tick and os.path.exists(tick):
+            tick = ""
+            for _, w in got:
+                w.write(b".")
     dead = sum(1 for r, w in got if r.at_eof() or w.is_closing())
     print("still-open=%d" % (len(got) - dead))
 

@@ -12,11 +12,11 @@ for n in 11 12; do
    mkdir -p /etc/openclash_$n/config
    cat > /etc/openclash_$n/config/e.yaml <<EOF
 proxies:
-  - {name: exit, type: socks5, server: 203.0.113.2, port: $((10900 + n)), udp: true}
+  - {name: exit, type: socks5, server: 192.0.2.250, port: $((10900 + n)), udp: true}
 proxy-groups:
   - {name: PROXY, type: select, proxies: [exit]}
 rules:
-  - IP-CIDR,203.0.113.2/32,DIRECT
+  - IP-CIDR,192.0.2.250/32,DIRECT
   - MATCH,PROXY
 EOF
    uci set openclash_$n.config.config_path=/etc/openclash_$n/config/e.yaml

@@ -160,6 +160,9 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
   Instead each such connection gets, before any forward chain, a connection helper that does nothing (the
   object `never-offload`); the kernel does not offload a connection with a helper. Other clients'
   connections are offloaded as before.
+- A service that joins the allow-list can have connections that went to the core until then, without that helper.
+  So it stays shut until the engineers' connections to it are ended, a few milliseconds. If that is
+  cut off, it stays shut until the daemon has done it. Nobody else's connections are touched.
 - `mark_base` cannot change while there are engineers: the table knows one base.
 - DHCP is one small dnsmasq for each network, run by procd, next to the router's own. Both hold port 67;
   each answers on its own interfaces only. While an engineer has no instance to ask, it also answers the
@@ -170,22 +173,37 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
 
 ### Where a core can go
 
-A rule with the target Direct makes the core itself connect, and an office host can have a public address. So
-the table does not go by lists of addresses alone. A core's packet may leave only
+A rule with the target Direct makes the core itself connect, and an office host can have a public address,
+perhaps behind the same gateway as the internet. So a core may go only where nothing but a default route leads:
 
-- to the gateway of a default route, on that route's interface, or
-- through the interface of a default route that has no gateway, such as PPPoE or a VPN.
+1. Every destination that another route names is refused, in every route table, IPv4 and IPv6: the router's own
+   networks, and those behind another router, whichever gateway or interface they use. A `throw` route leads
+   nowhere and does not count.
+2. What is left may leave only by a default route: to its gateway on its interface, or through its
+   interface when it has no gateway, such as PPPoE or a VPN.
 
-Everything else is refused, whatever its address: a host on the LAN's own segment, or a network behind
-another router. Default routes are read from every route table, so several WANs with a table each (mwan3)
-all count; two halves (0.0.0.0/1 and 128.0.0.0/1, as VPNs set them) count as one, and so do IPv6 routes of /3
-or wider. When the default route is a VPN, that is a way out too. Where the gateway is itself a host in
-the LAN, packets through it may leave, and packets to it or its neighbours may not. That gateway must not
-lead back into the office: what it does with a packet is its own affair.
+With several WANs, each default route counts, also those in tables of their own (mwan3). Two halves (0.0.0.0/1 and
+128.0.0.0/1, as VPNs set them) count as a default route, and so do IPv6 routes of /3 or wider. Where the
+gateway is itself a host in the LAN, packets through it may leave, and packets to it or its neighbours may
+not. An internal network that this router has no route for, behind its default gateway, looks like the
+internet: give the router a route to it.
 
-The daemon follows changes of the routes at once, and looks every minute besides. While it is not running, a
-new gateway is not known: then Direct and the cores' own connections fail until it is back. They never go
-somewhere else.
+What this refuses that somebody could miss, for engineers only, and for proxy servers as well as Direct:
+
+- The provider's own segment: its gateway, and a DNS or proxy server there.
+- A server that a VPN client made a host route for, such as the VPN's own endpoint.
+- Everything in a list of networks that is kept as routes, such as the Chinese networks sent to a second WAN.
+  Such lists as firewall sets or policy rules do no harm.
+- Nearly everything, when a VPN takes all traffic by many routes smaller than halves. Then the cores cannot
+  connect and nobody is let out some other way.
+
+The daemon follows changes of the routes within about 0.2 seconds, and looks every minute besides. A connection that is open
+is refused as well from then on. Routes within others are left out and neighbours put together. 10,000 routes took
+about a second. With more than 65,536 left, or when the routes cannot be read, no core gets out, and
+the log says why; the daemon tries again every second.
+
+While the daemon is not running, a new gateway is not known: then the cores cannot connect until it is back. A new
+route to an internal network behind a gateway that is known is not refused until then.
 
 ### Limits of connections
 
@@ -213,8 +231,12 @@ minute, and then nobody gets a new one. So engineers have limits, in a table of 
 - The daemon never changes `nf_conntrack_max`. The check has a note when the table is small for
   `max_engineers` (1,000 entries each).
 - Open connections are counted by the kernel, so a count is right after a reload, a closed gate or a restart of the
-  daemon. When the limits themselves change, the count starts anew from the connections that come then.
-  A deleted engineer's counters go with them.
+  daemon. When the limits themselves change, or the table was deleted, the counters are made anew: the kernel
+  keeps the old number in each. An open connection is then counted with its next packet and never
+  refused. One that is open and silent is not counted until it sends something, and TCP connections that were closed in the last
+  two minutes are not counted any more. A deleted engineer's counters go with them.
+- After an engineer was at the limit, the kernel forgets ended connections eight at a time, so a few attempts can still be refused.
+- Both tables are loaded in one step: there is no moment with the rules and without the limits.
 - Cost, measured on four virtual CPUs: 0.1% while three devices at their limit try 2,100 new connections
   a second.
 
@@ -222,10 +244,16 @@ minute, and then nobody gets a new one. So engineers have limits, in a table of 
 
 Nothing that the feature did not make is changed or deleted, whatever it is called. What it makes carries a
 mark from the first moment: interfaces the link group 28515, routes and policy rules the protocol
-204, firewall tables a comment (`made by openclash-office`), its files their first line, a directory it
+204 and the exact form of one of ours (priority, mark and route table from `mark_base`, interface or engineer
+network), firewall tables a comment (`made by openclash-office`), its files their first line, a directory it
 made a file `.made-by-openclash-office`. DHCP servers are its own procd service. If something without the mark has
 a name or number it needs, the network is refused with a message that says what it is, it stays as it
-is, and the check reports it. Turning off and removing leave it alone too.
+is, and the check reports it. Turning off and removing leave it alone too, and no set in a table of someone else
+is read to end connections. A policy rule that only has the number 204 gets a note.
+
+No network is made while an interface of someone else has a name that begins with `oceng`, on whatever slot. If
+one comes later it keeps working: the firewall knows engineer interfaces by their group, which the kernel
+sets in the step that makes them.
 
 ### Asking often
 

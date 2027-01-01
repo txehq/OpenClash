@@ -385,3 +385,22 @@ func TestPortBaseStaysWhileThereIsAControlInstance(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 }
+
+// A name that the firewall's neighbours could take for an engineer's, on a slot nobody can have.
+func TestInterfaceBeyondTheSlots(t *testing.T) {
+	c := config.Default()
+	control := plan(c, 0)
+	for _, name := range []string{"oceng99", "oceng-x", "oceng300"} {
+		_, got := Next(c, live.Snapshot{Names: []string{name}}, []Alloc{control}, false)
+		if len(got) != 1 || got[0].Slot != 0 || !strings.Contains(got[0].Message, name) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	snap := live.Snapshot{Notes: []string{"a policy rule"}}
+	if got := Check(c, snap, []Alloc{control}); len(got) != 1 || !got[0].Note {
+		t.Errorf("%+v", got)
+	}
+	if _, got := Next(c, snap, []Alloc{control}, false); len(got) != 0 {
+		t.Errorf("a note refuses an engineer: %+v", got)
+	}
+}

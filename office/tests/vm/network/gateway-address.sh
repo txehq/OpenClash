@@ -3,7 +3,7 @@
 . /lab/lib.sh
 cores_up 60; sleep 12
 # as the office's Instances part will: the core's own mark; here straight in the running configuration
-r 'for n in 11 12; do sed -i "1a routing-mark: $((0x14000 + n - 10))" /etc/openclash_$n/e.yaml; sed -i "s/^- IP-CIDR,203.0.113.2\/32,DIRECT/&\n- IP-CIDR,10.0.0.0\/8,DIRECT\n- IP-CIDR,127.0.0.0\/8,DIRECT/" /etc/openclash_$n/e.yaml; grep -n "routing-mark\|,DIRECT" /etc/openclash_$n/e.yaml; done; kill -9 $(for p in $(pidof clash); do tr "\0" " " < /proc/$p/cmdline | grep -q "openclash_1[12] " && echo $p; done)'
+r 'for n in 11 12; do sed -i "1a routing-mark: $((0x14000 + n - 10))" /etc/openclash_$n/e.yaml; sed -i "s/^- IP-CIDR,192.0.2.250\/32,DIRECT/&\n- IP-CIDR,10.0.0.0\/8,DIRECT\n- IP-CIDR,127.0.0.0\/8,DIRECT/" /etc/openclash_$n/e.yaml; grep -n "routing-mark\|,DIRECT" /etc/openclash_$n/e.yaml; done; kill -9 $(for p in $(pidof clash); do tr "\0" " " < /proc/$p/cmdline | grep -q "openclash_1[12] " && echo $p; done)'
 sleep 3; cores_up 60
 install; r "$P open 1; $P open 2"; clients
 echo "== other networks of the router, all of them allowed everything by fw4"
@@ -26,9 +26,9 @@ r 'uci set openclash.config.router_self_proxy=1; uci commit openclash; /etc/init
    ip rule add pref 1000 fwmark 0x100/0x3f00 unreachable; ip rule add pref 1001 fwmark 0x40000/0xff0000 unreachable; ip rule add pref 1002 fwmark 0x80000/0xff0000 unreachable'
 want "e1 exit" 'exit=127.0.1.11' "$(ns e1 $E get whoami.test)"
 want "e2 exit" 'exit=127.0.1.12' "$(ns e2 $E get whoami.test)"
-want "e1 direct rule" 'exit=127.0.0.1' "$(ns e1 curl -s -m 5 http://203.0.113.2:8099/d)"
+want "e1 direct rule" 'exit=192.0.2.250' "$(ns e1 curl -s -m 5 http://192.0.2.250:8099/d)"
 want "e1 UDP" open "$(ns e1 $E try udp 192.0.2.97 8097)"
-want "exits of 11 and 12 in instance 1's log" '^0$' "$(r 'grep -c "203.0.113.2:109" /tmp/openclash.log')"
+want "exits of 11 and 12 in instance 1's log" '^0$' "$(r 'grep -c "192.0.2.250:109" /tmp/openclash.log')"
 r 'nft list table inet oc_office | grep -A6 "chain core"'
 echo "== a core told to go to private places"
 # 127.0.0.1 is not in the list: loopback packets carry no mark, so the rules in the core must refuse it

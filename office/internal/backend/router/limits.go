@@ -31,6 +31,11 @@ const limitsTable = "oc_office_limits"
 //   - The set "short" has every TCP connection that is new or closing, for two minutes from its
 //     last packet; it is full at its size. An entry goes by itself.
 //
+// The set "counted" says which connections are in the counts. One that is not, because the table was
+// made anew while it was open, is counted with its next packet, and is never refused. An entry
+// lasts for two minutes without a packet; after that the connection is looked up once more, and the
+// kernel does not count the same one twice.
+//
 // The sets keep their elements when the rules are loaded again. "together" is cut into 64 parts by the
 // number of the connection, because a count is as slow as it is long.
 const limitRules = `table inet oc_office_limits {
@@ -43,10 +48,11 @@ const limitRules = `table inet oc_office_limits {
 	set together { typeof ct id; size 64; flags dynamic; }
 	set short { typeof ct id; size SHORT; flags dynamic,timeout; }
 	set spare { typeof ct id; size SPARE; flags dynamic,timeout; }
+	set counted { typeof ct id; size COUNTED; flags dynamic,timeout; }
 
 	chain engineers {
 		type filter hook prerouting priority mangle - 14; policy accept;
-		iifname != "oceng*" accept
+		iifgroup != GROUP accept
 		ct status confirmed goto known
 		meta l4proto tcp add @each_new { iifname limit rate over EACH_RATE/minute burst EACH_BURST packets } goto full
 		add @each { iifname ct count over EACH_OPEN } goto full
@@ -56,31 +62,46 @@ const limitRules = `table inet oc_office_limits {
 		type filter hook output priority filter - 9; policy accept;
 		meta mark != CORES accept
 		ct direction reply accept
-		ct status confirmed goto known
+		ct status confirmed goto known_core
 		meta l4proto tcp add @each_core_new { meta mark limit rate over CORE_RATE/minute burst CORE_BURST packets } goto full
 		add @each_core { meta mark ct count over CORE_OPEN } goto full
 		goto room
 	}
 	chain known {
 		meta l4proto tcp ct expiration <= 2m update @short { ct id timeout 125s }
+		ct id @counted update @counted { ct id timeout 125s } accept
+		add @each { iifname ct count over EACH_OPEN }
+		goto again
+	}
+	chain known_core {
+		meta l4proto tcp ct expiration <= 2m update @short { ct id timeout 125s }
+		ct id @counted update @counted { ct id timeout 125s } accept
+		add @each_core { meta mark ct count over CORE_OPEN }
+		goto again
+	}
+	chain again {
+		add @together { ct id & 0x3f ct count over PART }
+		update @counted { ct id timeout 125s }
 		accept
 	}
 	chain room {
 		add @together { ct id & 0x3f ct count over PART } goto full
+		add @counted { ct id timeout 125s }
 		meta l4proto != tcp accept
 		add @short { ct id timeout 125s } accept
 		goto full
 	}
 	chain full {
-		iifname "oceng*" th dport { 53, 67 } jump last
-		iifname "oceng*" tcp dport { 80, 443 } fib daddr type local jump last
-		iifname "oceng*" meta l4proto tcp counter reject with tcp reset comment "over the limit"
-		iifname "oceng*" counter drop comment "over the limit"
+		iifgroup GROUP th dport { 53, 67 } jump last
+		iifgroup GROUP tcp dport { 80, 443 } fib daddr type local jump last
+		iifgroup GROUP meta l4proto tcp counter reject with tcp reset comment "over the limit"
+		iifgroup GROUP counter drop comment "over the limit"
 		counter reject comment "a core over the limit"
 	}
 	chain last {
 		add @each_spare_new { iifname limit rate over 240/minute burst 120 packets } return
 		add @each_spare { iifname ct count over 120 } return
+		add @counted { ct id timeout 125s }
 		add @spare { ct id timeout 185s } counter accept comment "DNS and the portal over the limit"
 	}
 }
@@ -90,6 +111,7 @@ const limitRules = `table inet oc_office_limits {
 func limitsScript(mark uint32, l config.Limits, fresh bool) string {
 	r := strings.NewReplacer(
 		"CORES", fmt.Sprintf("%#x-%#x", mark|coreBit|1, mark|coreBit+maxSlot),
+		"GROUP", fmt.Sprint(linkGroup), "COUNTED", fmt.Sprint(l.All),
 		"SHORT", fmt.Sprint(l.Short()), "SPARE", fmt.Sprint(l.Spare()), "PART", fmt.Sprint(l.Open()/64),
 		"EACH_OPEN", fmt.Sprint(l.Each), "EACH_BURST", fmt.Sprint(l.Each/2), "EACH_RATE", fmt.Sprint(l.Each/4),
 		"CORE_OPEN", fmt.Sprint(l.Core()), "CORE_BURST", fmt.Sprint(l.Core()/2), "CORE_RATE", fmt.Sprint(l.Core()/4),
@@ -123,44 +145,80 @@ func (n *Network) limits() (config.Limits, error) {
 	return c.Limits(size), nil
 }
 
-func (n *Network) ensureLimits(ctx context.Context, a alloc) error {
+// ensureTables makes both tables, or gives those that exist their rules, in one step: there is no
+// moment with one and without the other. What is right already is not touched.
+func (n *Network) ensureTables(ctx context.Context, a alloc, p Portal) error {
 	l, err := n.limits()
 	if err != nil {
 		return err
 	}
-	keep := limitsScript(base(a), l, false)
-	listed, err := n.listed(ctx, limitsTable)
-	if err != nil || n.tableRight(limitsTable, keep, listed) {
+	rules, caps := script(base(a), p), limitsScript(base(a), l, false)
+	before, err := n.listed(ctx, table)
+	if err != nil {
 		return err
 	}
-	if strings.Contains(listed, `"`+limitsComment(l)+`"`) { // only the rules: everybody stays counted
-		err := n.makeTable(ctx, limitsTable, keep, keep)
+	beforeCaps, err := n.listed(ctx, limitsTable)
+	if err != nil {
+		return err
+	}
+	asked, all := map[string]string{}, ""
+	if !n.tableRight(table, rules, before) {
+		asked[table], all = rules, rules
+		// the rules name an object that the nft command cannot make
+		if before == "" {
+			if _, err := n.run(ctx, strings.SplitAfter(rules, "\n")[0], "nft", "-f", "-"); err != nil {
+				return err
+			}
+		}
+		if err := n.noOffload(); err != nil {
+			return fmt.Errorf("prepare the firewall table: %w", err)
+		}
+		if before == "" && len(n.office) > 0 {
+			all += "add element inet " + table + " office { " + strings.Join(n.office, ", ") + " }\n"
+		}
+	}
+	try := []string{all}
+	if !n.tableRight(limitsTable, caps, beforeCaps) {
+		asked[limitsTable] = caps
+		// with the same numbers only the rules are loaded: everybody stays counted
+		try = []string{all + caps, all + limitsScript(base(a), l, true)}
+		if beforeCaps != "" && !strings.Contains(beforeCaps, `"`+limitsComment(l)+`"`) {
+			try = try[1:]
+		}
+	}
+	if len(asked) == 0 {
+		return nil
+	}
+	for _, s := range try {
 		var c *commandError
-		if err == nil || ctx.Err() != nil || !errors.As(err, &c) {
+		if _, err = n.run(ctx, s, "nft", "-f", "-"); err == nil || ctx.Err() != nil || !errors.As(err, &c) {
+			break
+		}
+	}
+	if err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(asked) { // what was asked for, and how nft lists the result
+		l, err := n.listed(ctx, name)
+		if err != nil {
+			return err
+		}
+		b, err := json.Marshal(fingerprint{sum(asked[name]), sum(l)})
+		if err != nil {
+			return err
+		}
+		if err := writeFile(filepath.Join(n.RunDir, name+".json"), string(b)); err != nil {
 			return err
 		}
 	}
-	return n.makeTable(ctx, limitsTable, limitsScript(base(a), l, true), keep)
-}
-
-// makeTable runs the script and writes down what was asked for and how nft lists the result.
-func (n *Network) makeTable(ctx context.Context, name, script, asked string) error {
-	if _, err := n.run(ctx, script, "nft", "-f", "-"); err != nil {
-		return err
-	}
-	l, err := n.listed(ctx, name)
-	if err != nil {
-		return err
-	}
-	b, err := json.Marshal(fingerprint{sum(asked), sum(l)})
-	if err != nil {
-		return err
-	}
-	return writeFile(filepath.Join(n.RunDir, name+".json"), string(b))
+	return nil
 }
 
 // forgetCounts removes the counters of an engineer who is removed.
 func (n *Network) forgetCounts(ctx context.Context, a alloc) error {
+	if l, err := n.listed(ctx, limitsTable); err != nil || !ourTable(l) {
+		return err
+	}
 	for set, key := range map[string]string{"each": a.Iface, "each_new": a.Iface, "each_spare": a.Iface, "each_spare_new": a.Iface,
 		"each_core": fmt.Sprintf("%#x", a.Mark|coreBit), "each_core_new": fmt.Sprintf("%#x", a.Mark|coreBit)} {
 		if _, err := n.run(ctx, "", "nft", "delete", "element", "inet", limitsTable, set, "{ "+key+" }"); err != nil && !isAbsent(err) {

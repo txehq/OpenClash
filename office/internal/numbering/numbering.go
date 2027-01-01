@@ -148,6 +148,14 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 	for _, f := range snap.Foreign {
 		out = append(out, clash(0, "", "%s exists and was not made by the office network, which needs the name: remove or rename it", f))
 	}
+	for _, f := range snap.Notes {
+		out = append(out, config.Problem{Code: "foreign", Message: f, Note: true})
+	}
+	for _, name := range snap.Names { // those of the slots come below, with their slot
+		if s := int(live.OfficeSlot(name)); s == 0 || s > c.MaxEngineers && bySlot[s].Iface != name {
+			out = append(out, clash(0, "", "the interface %s exists and was not made by the office network, which uses names that begin with oceng: rename it", name))
+		}
+	}
 	out = append(out, checkMoved(c, taken)...)
 	out = append(out, checkPortal(c, snap, taken)...)
 	for slot := 0; slot <= c.MaxEngineers; slot++ {
@@ -389,7 +397,7 @@ func Next(c config.Config, snap live.Snapshot, taken []Alloc, control bool) (All
 	}
 	var stop []config.Problem
 	for _, p := range Check(c, snap, taken) {
-		if p.Slot == 0 || p.Slot == slot {
+		if !p.Note && (p.Slot == 0 || p.Slot == slot) {
 			stop = append(stop, p)
 		}
 	}
