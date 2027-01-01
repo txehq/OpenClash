@@ -263,6 +263,18 @@ elif [ -f "/tmp/openclash.bak" ]; then
 	rm -rf "/etc/openclash/backup" >/dev/null 2>&1
 fi
 
+#the files of the other instances, each by rename (TXE-13744). "openclash_instance.sh restore" below
+#does the rest, and copies only homes that are still in /tmp
+for d in /tmp/openclash_instances.bak/*/; do
+	[ -f "${d}uci" ] && [ "$OC_HOT_INSTALL" != "1" ] || continue
+	n=$(basename "$d")
+	[ -f "/etc/config/openclash_$n" ] || oc_put "${d}uci" "/etc/config/openclash_$n" || exit 1
+	[ -d "${d}home" ] || continue
+	oc_put_all "${d}home" "/etc/openclash_$n" || exit 1
+	sync
+	rm -rf "${d}home"
+done
+
 #long-running requests (streaming log)
 #uhttpd backend (older LuCI)
 #a restart closes every open connection to the web server (TXE-13744): only when a setting changed, and
@@ -295,16 +307,7 @@ if [ -d /etc/nginx/conf.d ]; then
 fi
 
 #instances 2..9 copied aside by preinst/prerm (TXE-12019, docs/multi-instance.md)
-if [ -d /tmp/openclash_instances.bak ]; then
-	#the files first, each by rename (TXE-13744); "restore" then adds the init scripts and links
-	for d in /tmp/openclash_instances.bak/*/; do
-		[ -f "${d}uci" ] || continue
-		n=$(basename "$d")
-		[ -d "${d}home" ] && [ "$OC_HOT_INSTALL" != "1" ] && { oc_put_all "${d}home" "/etc/openclash_$n" || exit 1; }
-		[ -f "/etc/config/openclash_$n" ] || oc_put "${d}uci" "/etc/config/openclash_$n" || exit 1
-	done
-	OC_HOT_INSTALL=1 sh /usr/share/openclash/openclash_instance.sh restore >/dev/null 2>&1
-fi
+[ -d /tmp/openclash_instances.bak ] && sh /usr/share/openclash/openclash_instance.sh restore >/dev/null 2>&1
 #a hot install (openclash_hot_install.sh) leaves the running instances alone: they keep their
 #core and rules, the new code applies at their next start
 if [ "$OC_HOT_INSTALL" != "1" ]; then

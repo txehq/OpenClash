@@ -346,9 +346,10 @@ v0.48.002_p1 still uses plain opkg; later ones use the helper.
 The in-app updater installs this fork's own releases, never upstream's package: see
 [releases.md](releases.md).
 
-A plain opkg upgrade from a version with this section keeps the settings in
-`/etc/openclash.keep` and its `postrm` deletes nothing. From an earlier version, and in a
-reinstall, `postrm` deletes every
+Since TXE-13744 a plain opkg upgrade keeps the settings in `/etc/openclash.keep`, and `postrm`
+deletes nothing. What follows is for a reinstall, and for an upgrade from an earlier version.
+
+An opkg upgrade or reinstall runs the package's `postrm`, which deletes every
 file of the app, extra instances included. As upstream does for instance 1,
 `preinst` and `prerm` first copy instances 2..9 (UCI file, home, enabled flag)
 to `/tmp/openclash_instances.bak`, and `uci-defaults` puts them back with
