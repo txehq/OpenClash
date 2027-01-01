@@ -131,7 +131,7 @@ The portal's own section is [below](#portal).
   - When something is missing, or there is less access, only this engineer's network is made again.
     Their core goes on running when it is still the one that was checked. A repair that fails is tried
     again every minute, and the network stays closed until then.
-  - A look that gets no answer is repeated after ten seconds. After three in a row without one, an
+  - A look that gets no answer is repeated after five seconds. After three in a row without one, an
     open network is closed: nobody knows then what it allows.
   - The page shows it while it lasts, and the 90-day log has what was done.
 - The allow-list is set again every minute, in case something outside has changed it.

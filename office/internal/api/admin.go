@@ -64,7 +64,7 @@ func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerVi
 	}
 	return engineerView{eng.ID, eng.Name, eng.Email, e.Health(ctx, eng), eng.Alloc.Slot, eng.Alloc.Instance,
 		eng.Alloc.VLAN, eng.Alloc.CIDR.String(), eng.ExitIP, e.SameExit(eng), eng.Follow, missing, eng.Subject != "",
-		eng.Fault, cmp.Or(eng.Outside, eng.Warning), password, e.Devices(ctx, eng), eng.LastOp, eng.Created}
+		eng.Fault, cmp.Or(e.Outside(eng.ID), eng.Warning), password, e.Devices(ctx, eng), eng.LastOp, eng.Created}
 }
 
 // Preflight is the answer of the check, which the daemon also prints on its own.

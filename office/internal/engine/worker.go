@@ -31,12 +31,14 @@ type worker struct {
 	id     string
 	gate   *gate
 	wake   chan struct{}
-	looked func() // tells Start that it is known whether the engineer may stay open
+	ended  chan struct{} // closed when the engineer is gone
+	looked func()        // tells Start that it is known whether the engineer may stay open
 
-	mu     sync.Mutex
-	cancel context.CancelCauseFunc // of what is being done; nil while it waits
-	jobs   []*job
-	gone   bool
+	mu      sync.Mutex
+	cancel  context.CancelCauseFunc // of what is being done; nil while it waits
+	jobs    []*job
+	gone    bool
+	outside [2]string // see setOutside
 
 	// only its own goroutine uses these
 	at     int          // the gate's epoch when the turn began, or that of its own last decision
@@ -75,7 +77,7 @@ type result struct {
 const skipped = "skipped: stopped, suspended, deleted or changed meanwhile"
 
 func (e *Engine) addWorker(p *store.Engineer) *worker {
-	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc, want: backend.Open}, wake: make(chan struct{}, 1), looked: func() {}, calm: -1, tried: -1, look: time.Now().Add(e.CheckEvery)}
+	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc, want: backend.Open}, wake: make(chan struct{}, 1), ended: make(chan struct{}), looked: func() {}, calm: -1, tried: -1, look: time.Now().Add(e.CheckEvery)}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.workers[p.ID] = w
@@ -89,6 +91,7 @@ func (e *Engine) worker(id string) *worker {
 }
 
 func (w *worker) start() {
+	w.e.wg.Go(w.guard)
 	w.e.wg.Add(1)
 	go func() {
 		defer w.e.wg.Done()
@@ -288,6 +291,7 @@ func (w *worker) watch(ctx context.Context, p *store.Engineer) {
 // leave ends the worker of an engineer who was deleted.
 func (w *worker) leave() {
 	w.gate.end()
+	close(w.ended)
 	w.e.mu.Lock()
 	delete(w.e.workers, w.id)
 	w.e.mu.Unlock()
@@ -676,6 +680,7 @@ func (w *worker) cutOff(ctx context.Context, p *store.Engineer) (note string, er
 // fault is for an online engineer for whom something failed: the gate closes, the page says why,
 // and the worker tries again later. Something newer is no fault.
 func (w *worker) fault(ctx context.Context, text string, err error) error {
+	w.torn = false // whoever knows that only the network is to be repaired says so afterwards
 	if cause := context.Cause(ctx); cause != nil || errors.Is(err, errNewer) {
 		return errors.Join(cause, err)
 	}

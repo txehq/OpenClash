@@ -109,11 +109,11 @@ func TestOutsideOpensANetwork(t *testing.T) {
 			// it cannot be closed: the page says so as long as it lasts
 			r.fail("Gate.Close", "nft does not answer")
 			r.net(id, func(w *fake.World, c string) { w.Nets[c].Open, w.Nets[c].Portal = true, true })
-			eventually(t, "the page says so", func() bool { return strings.Contains(r.st.Get().Engineers[id].Outside, "something outside") })
+			eventually(t, "the page says so", func() bool { return strings.Contains(r.e.Outside(id), "something outside") })
 			r.fail("Gate.Close", "")
 			eventually(t, "closed, and the page says no more", func() bool {
 				a, _ := r.netNow(id)
-				return a == want && r.st.Get().Engineers[id].Outside == ""
+				return a == want && r.e.Outside(id) == ""
 			})
 
 			// taken away: it is there again, with the access they should have
@@ -281,4 +281,62 @@ func TestOutsideJustBeforeAStart(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Something outside opens the network of someone who is being suspended while a call of the worker
+// hangs. That waits for nothing.
+func TestOutsideOpensWhileTheWorkerHangs(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	r.e.CheckEvery = 20 * time.Millisecond
+	var armed atomic.Bool
+	in, hold := make(chan struct{}), make(chan struct{})
+	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+		if call == "Instances.Stop" && armed.Swap(false) {
+			close(in)
+			<-hold
+		}
+		return land(ctx)
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	armed.Store(true)
+	op := r.do(id, "suspend")
+	<-in
+	r.net(id, func(w *fake.World, c string) { w.Nets[c].Open, w.Nets[c].Portal = true, true })
+	eventually(t, "closed", func() bool { a, _ := r.netNow(id); return a == backend.Blocked })
+	close(hold)
+	r.want(op, store.Done)
+	r.consistent()
+}
+
+// The network is gone and the core has lost its rules: it isn't opened on that core as it is.
+func TestOutsideRepairNeedsTheCheckedCore(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	r.e.CheckEvery, r.e.RetryEvery = 20*time.Millisecond, 20*time.Millisecond
+	var bad atomic.Bool
+	r.router.Around = func(ctx context.Context, call string, n int, land func(context.Context) error) error {
+		if call == "Gate.Open" {
+			r.router.Edit(func(w *fake.World) { bad.Store(bad.Load() || len(w.Instances[n].Rules.Personal) == 0) })
+		}
+		return land(ctx)
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	if _, err := r.e.SetPersonal(id, 0, rule("a.example.com"), false); err != nil {
+		t.Fatal(err)
+	}
+	r.idle()
+	bad.Store(false)
+	n := r.st.Get().Engineers[id].Alloc.Instance
+	r.net(id, func(w *fake.World, c string) { w.Instances[n].Rules.Personal = nil; delete(w.Nets, c) })
+	eventually(t, "it is back", func() bool { a, _ := r.netNow(id); return a == backend.Open })
+	if bad.Load() {
+		t.Error("opened on a core without the person's rules")
+	}
+	eventually(t, "no fault", func() bool { return r.st.Get().Engineers[id].Fault == "" })
+	r.consistent()
 }

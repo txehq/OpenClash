@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -14,8 +15,8 @@ import (
 
 // Something outside can change an engineer's gate or network after the daemon has set them: a restart
 // of the network, or somebody who flushes a firewall table. So every worker looks at them from time to
-// time, whatever the state of its engineer is. Each looks at its own only, and a read that hangs holds
-// up nobody else.
+// time, whatever the state of its engineer is, and a guard beside it at the gate alone. Each looks at
+// its own engineer only, and a read that hangs holds up nobody else.
 //
 //   - More access than was decided: it is closed at once.
 //   - Less, or a part is missing: it is made again, for this engineer only. The core's process is not
@@ -35,58 +36,97 @@ const (
 	netUnread  = "the network cannot be read"
 )
 
-// settled is the last decision, when it is the one of epoch and the router has it.
-func (g *gate) settled(epoch int) (want backend.Access, ok bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.want, g.epoch == epoch && (g.want == backend.Open || g.done)
+// guard closes again what something outside has opened. It runs beside the worker, which can be busy
+// for long with something that hangs.
+func (w *worker) guard() {
+	e := w.e
+	said, unread, pause := "", 0, e.CheckEvery
+	for {
+		select {
+		case <-time.After(pause):
+		case <-w.ended:
+			return
+		case <-e.ctx.Done():
+			return
+		}
+		pause = e.CheckEvery
+		p := eng(e, w.id)
+		epoch, want, done := w.gate.last()
+		if p == nil || p.Alloc.Reserved || want == backend.Open || !done { // or it is being closed anyway
+			continue
+		}
+		access, err := e.accessOf(e.ctx, p)
+		if now, _ := w.gate.now(); now != epoch || e.ctx.Err() != nil {
+			continue
+		}
+		why := netChanged
+		if err != nil {
+			if unread++; unread < unreadAfter {
+				pause = min(sureAfter, e.CheckEvery)
+				continue
+			}
+			why = netUnread
+		}
+		unread = 0
+		if err == nil && access <= want {
+			said = ""
+			w.setOutside(0, "")
+			continue
+		}
+		if err = w.gate.again(e.ctx, epoch); errors.Is(err, errNewer) || e.ctx.Err() != nil {
+			continue
+		}
+		w.told(0, &said, p, outsideClosed, why, err)
+	}
 }
 
+// lookOutside is the worker's part: less than was decided, and an open network nobody can read.
 func (w *worker) lookOutside(ctx context.Context, p *store.Engineer) {
 	e := w.e
 	w.look = time.Now().Add(e.CheckEvery)
-	want, ok := w.gate.settled(w.at)
+	epoch, want, done := w.gate.last()
+	open := want == backend.Open
 	// under numbers that are only reserved there is nothing of ours, and until an open network was
 	// compared with what is stored, serve does that
-	if !ok || p.Alloc.Reserved || want == backend.Open && w.calm != w.at {
+	if epoch != w.at || p.Alloc.Reserved || !open && !done || open && w.calm != w.at {
 		return
 	}
 	access, complete, accessErr, netErr := w.readNet(ctx, p)
-	if _, ok := w.gate.settled(w.at); !ok || context.Cause(ctx) != nil {
+	if now, _ := w.gate.now(); now != w.at || context.Cause(ctx) != nil {
 		return // something newer was decided meanwhile
 	}
-	keeps := p.State == store.Online || p.State == store.Stopped || p.State == store.Suspended
 	less := accessErr == nil && access < want || netErr == nil && !complete
+	err := errors.Join(accessErr, netErr)
 	switch {
-	case accessErr == nil && access > want:
+	case less && open:
 		w.unread = 0
-		w.closeAgain(ctx, p, netChanged)
-	case less && want == backend.Open:
-		w.unread = 0
-		w.setFault(netChanged)
-		_ = w.repair(ctx, p)
-	case less && keeps && p.State != store.Online: // for who is online and closed the next try does it
+		_ = w.fault(ctx, netChanged, errors.New("the network is not as it was made"))
+		w.torn = true
+		if w.intact(ctx, p) { // or the worker begins at the beginning
+			_ = w.repair(ctx, p)
+		} else {
+			w.torn, w.tried = false, -1 // at once
+		}
+	case less && (p.State == store.Stopped || p.State == store.Suspended):
 		w.unread = 0
 		err := w.mend(ctx, p)
 		if context.Cause(ctx) == nil && !errors.Is(err, errNewer) {
-			w.told(p, outsideRepaired, netChanged, err)
+			w.told(1, &w.said, p, outsideRepaired, netChanged, err)
 		}
 	case less: // the next try, or the operation that goes on, does it
-	case errors.Join(accessErr, netErr) != nil:
+	case err != nil:
 		if w.unread++; w.unread < unreadAfter {
 			w.look = time.Now().Add(min(sureAfter, e.CheckEvery))
 			return
 		}
-		if err := errors.Join(accessErr, netErr); want == backend.Open {
-			w.torn = true
+		if w.unread = 0; open {
 			_ = w.fault(ctx, netUnread, err)
-			w.tell(p, outsideClosed, err)
-		} else if accessErr != nil {
-			w.closeAgain(ctx, p, netUnread)
+			w.torn = true
+			w.tell(&w.said, p, outsideClosed, nil)
 		}
 	default:
 		w.unread, w.said = 0, ""
-		w.setOutside("")
+		w.setOutside(1, "")
 	}
 }
 
@@ -98,19 +138,6 @@ func (w *worker) readNet(ctx context.Context, p *store.Engineer) (access backend
 	})
 	both.Wait()
 	return access, complete, accessErr, netErr
-}
-
-// closeAgain carries out the last decision to close once more.
-func (w *worker) closeAgain(ctx context.Context, p *store.Engineer, why string) {
-	calm := w.calm == w.at
-	var err error
-	if w.at, err = w.gate.renewAt(ctx, w.at); errors.Is(err, errNewer) || context.Cause(ctx) != nil {
-		return
-	}
-	if err == nil && calm { // or the worker cuts off by every means
-		w.calm = w.at
-	}
-	w.told(p, outsideClosed, why, err)
 }
 
 // mend makes the network complete again, and gives who is cut off the access they should have.
@@ -132,10 +159,9 @@ func (w *worker) mend(ctx context.Context, p *store.Engineer) error {
 	return err
 }
 
-// repair brings back the network of someone online while their core goes on running. The gate is closed
-// meanwhile: an incomplete network may lead anywhere.
+// repair brings back the network of someone online while their core goes on running. The gate is
+// closed: an incomplete network may lead anywhere. The caller has made sure that the core is intact.
 func (w *worker) repair(ctx context.Context, p *store.Engineer) error {
-	w.torn = true
 	_, err := w.shut(ctx)
 	if err == nil {
 		err = w.mend(ctx, p)
@@ -144,59 +170,65 @@ func (w *worker) repair(ctx context.Context, p *store.Engineer) error {
 		err = w.open(ctx, p)
 	}
 	if err != nil {
-		if err = w.fault(ctx, netChanged+", and it could not be repaired", err); context.Cause(ctx) == nil && !errors.Is(err, errNewer) {
-			w.tell(p, outsideRepaired, err)
+		err = w.fault(ctx, netChanged+", and it could not be repaired", err)
+		if w.torn = true; context.Cause(ctx) == nil && !errors.Is(err, errNewer) {
+			w.tell(&w.said, p, outsideRepaired, err)
 		}
 		return err
 	}
 	w.torn = false
 	w.setFault("")
 	w.rested()
-	w.tell(p, outsideRepaired, nil)
+	w.tell(&w.said, p, outsideRepaired, nil)
 	return nil
 }
 
-// intact says that the core is the one that was checked, with what it had loaded then.
+// intact says that the core is the one that was checked, with the profile and the rules it had then.
 func (w *worker) intact(ctx context.Context, p *store.Engineer) bool {
-	if w.core == "" {
+	if w.core == "" || w.conf == "" {
 		return false
 	}
 	run, err := w.alive(ctx, p, w.core)
-	return err == nil && run.Config == w.conf
+	return err == nil && run.Config == w.conf && w.inForce(ctx, p) == nil
 }
 
 // told is tell for who is cut off: the page shows it for as long as it lasts.
-func (w *worker) told(p *store.Engineer, action, why string, err error) {
-	if w.tell(p, action, err); err != nil {
-		w.setOutside(why)
-	} else {
-		w.setOutside("")
+func (w *worker) told(part int, said *string, p *store.Engineer, action, why string, err error) {
+	if w.tell(said, p, action, err); err == nil {
+		why = ""
 	}
+	w.setOutside(part, why)
 }
 
 // tell logs what was found and done. In the 90-day log it is one entry for each result, until a look
 // finds everything in order again.
-func (w *worker) tell(p *store.Engineer, action string, err error) {
+func (w *worker) tell(said *string, p *store.Engineer, action string, err error) {
 	result, text := store.Done, ""
 	if err != nil {
 		result, text = store.Failed, w.e.scrub(err.Error())
 	}
-	w.e.Logger.Warn(netChanged, "engineer", w.id, "action", action, "result", result, "error", text)
-	if now := action + " " + result; w.said != now {
-		w.said = now
+	w.e.Logger.Warn("a network was not as it was decided", "engineer", w.id, "action", action, "result", result, "error", text)
+	if now := action + " " + result; *said != now {
+		*said = now
 		w.e.record(officelog.Entry{Who: p.Name, WhoID: p.ID, By: "system", Action: action, Result: result})
 	}
 }
 
-// setOutside is what the page says of someone who is cut off.
-func (w *worker) setOutside(text string) {
-	write := func() error {
-		if p := eng(w.e, w.id); p == nil || p.Outside == text {
-			return nil
-		}
-		return w.change(func(p *store.Engineer) { p.Outside = text })
+// setOutside keeps what guard (0) and the worker (1) could not put right for someone who is cut off.
+// It is not stored: the next look finds it again.
+func (w *worker) setOutside(part int, text string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.outside[part] = text
+}
+
+// Outside says what is wrong with the network of someone who is cut off, or "".
+func (e *Engine) Outside(id string) string {
+	w := e.worker(id)
+	if w == nil {
+		return ""
 	}
-	if err := write(); err != nil || w.owed != nil {
-		w.owe(write, err)
-	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return cmp.Or(w.outside[0], w.outside[1])
 }
