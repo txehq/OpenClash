@@ -1,0 +1,18 @@
+# instance 1 of the made-up office (TXE-13741): two test exits, no credentials
+proxies:
+  - name: exit-A
+    type: socks5
+    server: 10.0.2.2
+    port: 10801
+    udp: true
+  - name: exit-B
+    type: socks5
+    server: 10.0.2.2
+    port: 10802
+    udp: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [exit-A, exit-B]
+rules:
+  - MATCH,PROXY

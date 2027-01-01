@@ -30,7 +30,7 @@ echo "package: $NAME, $(stat -c %s "$1") bytes, sha256 $SUM"
 echo "logs: $RUN"
 PKG=/state/runs/$(basename "$RUN")/$NAME
 
-for p in a b c; do docker rm -f "$OC_VM_PREFIX-$p" >/dev/null 2>&1; done
+for p in a b c; do rmc "$OC_VM_PREFIX-$p"; done
 vmc "$OC_VM_PREFIX-a" -p 127.0.0.1::19090 && vmc "$OC_VM_PREFIX-b" && vmc "$OC_VM_PREFIX-c" || { echo "could not start the test containers"; exit 1; }
 start=$(date +%s)
 docker exec "$OC_VM_PREFIX-a" bash /src/vm/inside/suite.sh release "$PKG" > "$RUN/a-release.log" 2>&1 & pa=$!
@@ -78,6 +78,6 @@ fails=$(grep -c '^FAIL' "$RUN/summary.txt")
 if [ "$KEEP" = 1 ]; then
    echo "kept: containers $OC_VM_PREFIX-a $OC_VM_PREFIX-b $OC_VM_PREFIX-c; dashboards of a on http://$(docker port "$OC_VM_PREFIX-a" 19090)/ui/<name>/"
 else
-   for p in a b c; do docker rm -f "$OC_VM_PREFIX-$p" >/dev/null; done
+   for p in a b c; do rmc "$OC_VM_PREFIX-$p"; done
 fi
 [ "$fails" = 0 ] && echo "RUN PASS" || { echo "RUN FAIL"; exit 1; }
