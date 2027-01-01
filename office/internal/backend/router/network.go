@@ -781,8 +781,8 @@ func (n *Network) overtaken(ctx context.Context, a alloc) (string, error) {
 	for _, r := range all {
 		text := func(k string) string { s, _ := r[k].(string); return s }
 		pref, _ := r["priority"].(float64)
-		if pref >= prefCore || text("table") == "local" || text("oif") != "" {
-			continue
+		if pref > prefStop || text("table") == "local" || text("oif") != "" || pref >= prefCore && text("iif") == a.Iface {
+			continue // the last: our own, which wrong compares one by one
 		}
 		if _, not := r["not"]; !not {
 			if iif := text("iif"); iif != "" && iif != a.Iface {
@@ -808,7 +808,7 @@ func (n *Network) overtaken(ctx context.Context, a alloc) (string, error) {
 				}
 			}
 		}
-		return fmt.Sprintf("the policy rule with priority %.0f comes before those of the engineer networks (%d and up) and matches their packets: give it a priority above %d", pref, prefCore, prefShut), nil
+		return fmt.Sprintf("the policy rule with priority %.0f comes before or among those of the engineer networks (%d and up) and matches their packets: give it a priority above %d", pref, prefCore, prefShut), nil
 	}
 	return "", nil
 }

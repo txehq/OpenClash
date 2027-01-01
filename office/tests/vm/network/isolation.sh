@@ -2,7 +2,7 @@
 # isolation: isolation, forged packets, and how our table and fw4 combine when one of them is missing
 . /lab/lib.sh
 cores_up 60; install
-r 'ip rule add pref 300 from 10.0.0.0/8 lookup main'; want "a policy rule before ours" 'priority 300 comes before' "$(r "$P ensure 1" 2>&1)"; r 'ip rule del pref 300'
+r 'ip rule add pref 300 from 10.0.0.0/8 lookup main'; want "a policy rule before ours" 'priority 300 comes before or among' "$(r "$P ensure 1" 2>&1)"; r 'ip rule del pref 300'
 # one-way datagrams from the LAN to an engineer's device; answers are not needed to do harm
 oneway() { # oneway <label>
    python3 /lab/sniff.py e2 eth0 /tmp/sniff.one 4 & sleep 1

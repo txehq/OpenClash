@@ -227,19 +227,24 @@ func TestGateWhileAQuestionHangs(t *testing.T) {
 
 func TestOvertaken(t *testing.T) {
 	for rule, want := range map[string]bool{
-		`{"priority":0,"src":"all","table":"local"}`:                                    false,
-		`{"priority":400,"src":"all","fwmark":"0x162","table":"354"}`:                   false,
-		`{"priority":400,"src":"all","fwmark":"0x4001","table":"7"}`:                    true,
-		`{"priority":400,"src":"all","fwmark":"0x0","fwmask":"0xff","table":"7"}`:       true,
-		`{"priority":100,"src":"all","table":"7"}`:                                      true,
-		`{"priority":100,"not":null,"src":"all","fwmark":"0xca6c","table":"51820"}`:     true,
-		`{"priority":100,"src":"10.0.0.0","srclen":8,"table":"7"}`:                      true,
-		`{"priority":100,"src":"192.0.2.0","srclen":24,"table":"7"}`:                    false,
-		`{"priority":100,"src":"192.0.2.7","table":"7"}`:                                false,
-		`{"priority":100,"src":"all","iif":"br-lan","table":"7"}`:                       false,
-		`{"priority":100,"src":"all","dst":"198.51.100.0","dstlen":24,"table":"7"}`:     false,
-		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385"}`: false,
-		`{"priority":32766,"src":"all","table":"main"}`:                                 false,
+		`{"priority":0,"src":"all","table":"local"}`:                                             false,
+		`{"priority":400,"src":"all","fwmark":"0x162","table":"354"}`:                            false,
+		`{"priority":400,"src":"all","fwmark":"0x4001","table":"7"}`:                             true,
+		`{"priority":400,"src":"all","fwmark":"0x0","fwmask":"0xff","table":"7"}`:                true,
+		`{"priority":100,"src":"all","table":"7"}`:                                               true,
+		`{"priority":100,"not":null,"src":"all","fwmark":"0xca6c","table":"51820"}`:              true,
+		`{"priority":100,"src":"10.0.0.0","srclen":8,"table":"7"}`:                               true,
+		`{"priority":100,"src":"192.0.2.0","srclen":24,"table":"7"}`:                             false,
+		`{"priority":100,"src":"192.0.2.7","table":"7"}`:                                         false,
+		`{"priority":100,"src":"all","iif":"br-lan","table":"7"}`:                                false,
+		`{"priority":100,"src":"all","dst":"198.51.100.0","dstlen":24,"table":"7"}`:              false,
+		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385"}`:          false,
+		`{"priority":401,"src":"all","table":"7"}`:                                               true,
+		`{"priority":402,"src":"all","table":"7"}`:                                               true,
+		`{"priority":403,"src":"all","table":"7"}`:                                               true,
+		`{"priority":403,"src":"all","iif":"oceng2","action":"prohibit"}`:                        false,
+		`{"priority":404,"src":"all","dst":"10.40.1.0","dstlen":24,"iif":"lo","protocol":"204"}`: false,
+		`{"priority":32766,"src":"all","table":"main"}`:                                          false,
 	} {
 		n := &Network{run: func(context.Context, string, string, ...string) ([]byte, error) { return []byte("[" + rule + "]"), nil }}
 		if why, err := n.overtaken(context.Background(), one); err != nil || (why != "") != want {

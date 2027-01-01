@@ -112,7 +112,7 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
 - Each interface has three policy rules: the engineer's mark leads to the core, the other mark to the
   router's own routes, and everything else is `prohibit`. So without the table there is no route either.
   Three more rules (404 to 406) do the same for packets to the engineer's network from elsewhere. A policy
-  rule of someone else with a lower number that matches every destination would decide before all of them:
+  rule of someone else up to number 403 that matches every destination would decide before all of them:
   then the network is refused, or reported as broken. One for certain destinations only is left alone.
   A network that is not there yet, as after a boot, forwards nothing: its VLAN has no interface. The
   daemon makes the table first, then the policy rules, then the address.
