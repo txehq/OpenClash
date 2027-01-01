@@ -626,6 +626,7 @@ function M.check(n, opts)
 	opts = opts or {}
 	n = num(n) or 1
 	local c = opts.cursor or cursor()
+	local running = opts.running or M.core_running
 	local errs = {}
 	local function err(fmt, ...)
 		errs[#errs + 1] = string.format(fmt, ...)
@@ -700,7 +701,7 @@ function M.check(n, opts)
 			end
 		end
 		if my_fake and not range4(my_fake) then err("instance %d: fake-ip range %s is not an IPv4 range", n, my_fake) end
-		if not M.core_running(n) then
+		if not running(n) then
 			local v = { mark = my_mark, table = my_table, fakeip_range = my_fake }
 			for p, k in pairs(my_ports) do v[k] = p end
 			live_clashes(n, v, err)
@@ -708,13 +709,13 @@ function M.check(n, opts)
 	end
 
 	for _, o in ipairs(M.list()) do
-		if o ~= n and (opts.all or get(c, o, "enable") == "1" or ((n > M.MAX or o > M.MAX) and M.core_running(o))) then
+		if o ~= n and (opts.all or get(c, o, "enable") == "1" or ((n > M.MAX or o > M.MAX) and running(o))) then
 			local other_src = get_list(c, o, "instance_src_cidr")
 			-- instance 1 may serve every source next to instances with source CIDRs: it then
 			-- serves every source except theirs (exclusion set, ranges.sh)
 			-- an instance 2..9 with an empty list is refused by its own check; it stands in the
 			-- way of another instance only when its core runs (it started before the rule)
-			local o_blocks = opts.all or M.core_running(o)
+			local o_blocks = opts.all or running(o)
 			if (n > M.MAX and #my_src == 0) or (o > M.MAX and #other_src == 0) then
 				-- reported above for n; an instance from 10 up without a list serves no source,
 				-- so it is in no one's way
@@ -753,6 +754,45 @@ function M.check(n, opts)
 				err("instances %d and %d both proxy the router's own traffic (router_self_proxy); only one instance may", n, o)
 			end
 		end
+	end
+	return errs
+end
+
+-- a cursor for reading that loads each package once: every get of LuCI's is a call to rpcd
+local function snapshot(c)
+	local pkgs = {}
+	local function load(p)
+		if not pkgs[p] then pkgs[p] = c:get_all(p) or {} end
+		return pkgs[p]
+	end
+	return {
+		get = function(_, p, sec, opt)
+			local t = load(p)[sec]
+			return t and t[opt]
+		end,
+		foreach = function(_, p, typ, fn)
+			local secs = {}
+			for _, t in pairs(load(p)) do
+				if t[".type"] == typ then secs[#secs + 1] = t end
+			end
+			table.sort(secs, function(x, y) return (x[".index"] or 0) < (y[".index"] or 0) end)
+			for _, t in ipairs(secs) do
+				if fn(t) == false then return end
+			end
+		end,
+	}
+end
+
+-- check() of several instances: reads each configuration and looks for each core once. One by one,
+-- 33 instances took 6 s, which every apply-ranges repeats while the others wait (TXE-13739)
+function M.check_many(list, all)
+	local seen, errs = {}, {}
+	local opts = { all = all, cursor = snapshot(cursor()), running = function(n)
+		if seen[n] == nil then seen[n] = M.core_running(n) end
+		return seen[n]
+	end }
+	for _, n in ipairs(list) do
+		for _, e in ipairs(M.check(n, opts)) do errs[#errs + 1] = e end
 	end
 	return errs
 end

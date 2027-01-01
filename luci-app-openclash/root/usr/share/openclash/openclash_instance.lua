@@ -21,14 +21,11 @@ local function print_values(d)
 end
 
 if cmd == "check" or cmd == "check-all" then
-	local bad = false
-	for i = 2, math.max(#arg, 2) do
-		for _, e in ipairs(I.check(tonumber(arg[i]) or 1, { all = (cmd == "check-all") })) do
-			print(e)
-			bad = true
-		end
-	end
-	os.exit(bad and 1 or 0)
+	local list = {}
+	for i = 2, math.max(#arg, 2) do list[#list + 1] = tonumber(arg[i]) or 1 end
+	local errs = I.check_many(list, cmd == "check-all")
+	for _, e in ipairs(errs) do print(e) end
+	os.exit(#errs > 0 and 1 or 0)
 elseif cmd == "defaults" then
 	print_values(I.defaults(n or 2))
 elseif cmd == "plan" then

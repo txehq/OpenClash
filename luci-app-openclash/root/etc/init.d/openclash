@@ -280,6 +280,18 @@ dnsmasq_state() {
    { uci -q show dhcp; cat ${DNSMASQ_CONF_DIR}/dnsmasq_openclash${OC_SFX}_*.conf; } 2>/dev/null | md5sum
 }
 
+# sets masq_state to what dnsmasq has loaded; unknown after a change that was cut short before its
+# restart. The mark goes once dnsmasq matches its files again
+dnsmasq_begin() {
+   [ -n "$OC_SFX" ] || return 0
+   mkdir -p /tmp/lock
+   if [ -e "/tmp/lock/openclash${OC_SFX}.dnsmasq" ]; then masq_state="unknown"; else masq_state="$(dnsmasq_state)"; fi
+   : > "/tmp/lock/openclash${OC_SFX}.dnsmasq"
+}
+dnsmasq_done() {
+   [ -z "$OC_SFX" ] || rm -f "/tmp/lock/openclash${OC_SFX}.dnsmasq"
+}
+
 change_dnsmasq() {
    if [ "$OC_INSTANCE" -ge 10 ]; then
       # only its own nft sets; enable_redirect_dns=1 is refused at its start
@@ -291,7 +303,8 @@ change_dnsmasq() {
       return
    fi
 
-   local masq_state="$(dnsmasq_state)"
+   local masq_state
+   dnsmasq_begin
 
    # 区域绕过黑名单
    load_ip_route_pass
@@ -335,8 +348,10 @@ change_dnsmasq() {
    uci -q commit ${OC_UCI}
    uci -q commit dhcp
    # instances 2..9 restart dnsmasq only when they changed something in it (TXE-13739)
-   [ -n "$OC_SFX" ] && [ "$1" != "1" ] && [ "$(dnsmasq_state)" = "$masq_state" ] && return
-   /etc/init.d/dnsmasq restart
+   if [ -z "$OC_SFX" ] || [ "$1" = "1" ] || [ "$(dnsmasq_state)" != "$masq_state" ]; then
+      /etc/init.d/dnsmasq restart
+   fi
+   dnsmasq_done
 } >/dev/null 2>&1
 
 revert_dnsmasq()
@@ -350,7 +365,8 @@ revert_dnsmasq()
       return
    fi
 
-   local masq_state="$(dnsmasq_state)"
+   local masq_state
+   dnsmasq_begin
 
    redirect_dns=$(uci_get_config "redirect_dns")
    dnsmasq_server=$(uci_get_config "dnsmasq_server")
@@ -413,9 +429,12 @@ revert_dnsmasq()
    uci -q commit dhcp
    uci -q commit ${OC_UCI}
 
-   [ -n "$OC_SFX" ] && [ "$redirect_dns" != "1" ] && [ "$(dnsmasq_state)" = "$masq_state" ] && return
-
    masq_port=$(uci -q get dhcp.@dnsmasq[0].port)
+   # nothing changed and it resolves (else its resolv file is repaired below): no restart
+   if [ -n "$OC_SFX" ] && [ "$redirect_dns" != "1" ] && [ "$(dnsmasq_state)" = "$masq_state" ] && nslookup www.apple.com "127.0.0.1:${masq_port:-53}" >/dev/null 2>&1; then
+      dnsmasq_done
+      return
+   fi
    if [ "$(nslookup www.apple.com 127.0.0.1:${masq_port} >/dev/null 2>&1 || echo $?)" = "1" ]; then
       resolv_file=$(uci -q get dhcp.@dnsmasq[0].resolvfile)
       [ -z "$resolv_file" ] && resolv_file="/tmp/resolv.conf.d/resolv.conf.auto"
@@ -1413,9 +1432,10 @@ cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
 ${OC_INIT} reload "firewall"
 EOF
 # fw4 runs the includes one after another, about 6 s each, and only then the next instance has its
-# rules again: those from 10 up reload in the background (TXE-13739)
+# rules again: those from 10 up reload in the background (TXE-13739). The ":" keeps the shell that
+# holds the lock: ash would replace it with the last command
 [ "$OC_INSTANCE" -lt 10 ] || cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
-(flock -x 9; OC_RULES_LOCKED=1 ${OC_INIT} reload "firewall" 9>&-) 9>/tmp/lock/openclash${OC_SFX}.rules </dev/null >/dev/null 2>&1 &
+(flock -x 9; OC_RULES_LOCKED=1 ${OC_INIT} reload "firewall" 9>&-; :) 9>/tmp/lock/openclash${OC_SFX}.rules </dev/null >/dev/null 2>&1 &
 EOF
 
 #common ports
@@ -1458,6 +1478,7 @@ fi
 if [ -n "$FW4" ]; then
    LOG_TIP "Firewall4 was Detected, Use NFTABLE Rules..."
 
+   oc_nft_queue
    #source CIDRs of this instance (TXE-12019), every prerouting rule below is guarded by them
    oc_src_set_add
    if [ "$OC_SRC_GUARD" = "1" ]; then
@@ -3149,13 +3170,14 @@ fi
 config_load "$OC_UCI"
 config_foreach firewall_lan_ac_traffic "lan_ac_traffic"
 
+oc_nft_end
 #Custom
 
 if [ -f "${OC_ETC}/custom/openclash_custom_firewall_rules.sh" ]; then
    chmod +x ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
    # a separate process: nft-bin/nft gives its nft calls the names, tags and source guard
-   # of this instance (TXE-12019)
-   PATH="/usr/share/openclash/nft-bin:$PATH" OC_SRC_GUARD="$OC_SRC_GUARD" OC_EXCL_GUARD="$OC_EXCL_GUARD" ${OC_ETC}/custom/openclash_custom_firewall_rules.sh
+   # of this instance (TXE-12019). Without the rules locks: what it leaves running would keep them
+   PATH="/usr/share/openclash/nft-bin:$PATH" OC_SRC_GUARD="$OC_SRC_GUARD" OC_EXCL_GUARD="$OC_EXCL_GUARD" ${OC_ETC}/custom/openclash_custom_firewall_rules.sh 9>&- 883>&- 884>&-
 fi
 
 #source ranges of every instance (TXE-12019): the sets of this instance, the exclusions of a
@@ -3197,6 +3219,7 @@ revert_firewall()
          own_chain() { grep -E "chain ${OC_NFT_PFX}"; }
          own_set() { grep -E "set ${OC_NFT_PFX}"; }
       fi
+      oc_nft_queue
       for nft in "input" "forward" "output" "dstnat" "srcnat" "nat_output" "mangle_prerouting" "mangle_output"; do
          local handles=$(nft -a list chain inet fw4 ${nft} |own_rule |awk -F '# handle ' '{print$2}')
          for handle in $handles; do
@@ -3211,6 +3234,7 @@ revert_firewall()
       for handle in $(nft -a list sets |own_set |awk -F '# handle ' '{print$2}'); do
          nft delete set inet fw4 handle ${handle}
       done
+      oc_nft_end
       # instance 1 serves the sources of this instance again once it stops for good (TXE-12019);
       # a firewall reload or a restart keeps them excluded, its core still serves them
       [ -n "$OC_SFX" ] && [ "$OC_STOPPING" = "1" ] && sh /usr/share/openclash/openclash_instance.sh apply-ranges

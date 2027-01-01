@@ -135,7 +135,7 @@ add_instance() {
 }
 
 remove_instance() {
-   local n="$1"
+   local n="$1" f
    extra_instance "$n" || die "instance $n cannot be removed"
    # a firewall reload of it in the background ends first (set_firewall_locked in the init script)
    mkdir -p /tmp/lock
@@ -157,7 +157,9 @@ remove_instance() {
    (flock -x 885; uci -q delete "firewall.openclash_$n" && uci -q commit firewall) 885>/tmp/lock/openclash_firewall_uci.lock
    # the UCI file goes last: a remove that was cut short can be run again. [!0-9]: removing 2
    # leaves the files of 20 alone (TXE-13739)
-   rm -rf "/etc/openclash_$n" "/tmp/openclash_$n" "/tmp/openclash_$n"[!0-9]* "/tmp/yaml_${n}_"* "/tmp/lock/openclash_$n"[!0-9]*
+   rm -rf "/etc/openclash_$n" "/tmp/openclash_$n" "/tmp/openclash_$n"[!0-9]* "/tmp/yaml_${n}_"*
+   # the rules lock stays: who waits for it must not hold another one than a new instance n
+   for f in "/tmp/lock/openclash_$n"[!0-9]*; do [ "$f" = "/tmp/lock/openclash_$n.rules" ] || rm -rf "$f"; done
    rm -f "/etc/init.d/openclash_$n" "/usr/share/ucitrack/luci-app-openclash_$n.json" "/var/etc/openclash_$n.include" "/lib/upgrade/keep.d/luci-app-openclash_$n"
    rm -f "/etc/config/openclash_$n" "/tmp/.uci/openclash_$n"
    rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* >/dev/null 2>&1
