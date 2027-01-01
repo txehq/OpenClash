@@ -124,6 +124,26 @@ The portal's own section is [below](#portal).
   nobody, and the portal doesn't show it.
 - The core of everyone who is online is looked at every minute. One that has died, was started
   again by something else, or twice in a row does not answer is blocked and brought back.
+- Everyone's network and gate are looked at every minute too, also of those who are stopped or
+  suspended: a restart of the network, or somebody who flushes a firewall table, can change them.
+  Each engineer is looked at separately, and one answer that is slow delays nobody else. The looks are
+  spread over the minute by slot, and at most 16 are made at once; one that takes longer than a second
+  does not count for that. Waiting for a place is not a missing answer.
+  - More access than was decided is closed at once.
+  - When something is missing, or there is less access, only this engineer's network is made again.
+    Their core goes on running when it is still the one that was checked. A repair that fails is tried
+    again every minute, and the network stays closed until then.
+  - A look that gets no answer is repeated after five to ten seconds. After three in a row without one,
+    an open network is closed: nobody knows then what it allows. It opens again once it can be read. For
+    somebody who is stopped or suspended the page shows a warning.
+  - The page shows it while it lasts, and the 90-day log has what was done.
+- The allow-list is set again every minute, in case something outside has changed it. One failure
+  changes nothing. After three in a row nobody knows which list is in force: from then on no network opens,
+  and the daemon tries to empty the list. Networks that are open stay so for the ten seconds this
+  may take. If it fails or gives no answer, everyone is blocked until one of the two lists is set.
+- When something outside has changed a network, the allow-list may have changed with it. So nothing opens,
+  not that network nor any other, before the list was set again after that. Any network that was not
+  there counts as such a change, also a new engineer's.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
   to bring them back every minute until it works. A failed reload alone is not such a case.
 - The office allow-list: when the daemon starts, or after a change that failed, it sets the stored
@@ -135,7 +155,7 @@ The portal's own section is [below](#portal).
   - If not even an empty list can be set, nobody knows which one is in force, and everyone is
     blocked. No network is opened before one of the two is known to be there.
   - While a change is under way, networks that are open stay open: an administrator has set both
-    lists. Each try has two minutes.
+    lists. That change has two minutes.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.
 - Rule types are `domain`, `domain_suffix` (the name and everything below it) and `ip_cidr`

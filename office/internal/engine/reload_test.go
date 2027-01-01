@@ -429,3 +429,32 @@ func TestOtherConfigurationIsNoticed(t *testing.T) {
 		t.Errorf("it runs %+v", i)
 	}
 }
+
+// A bad profile failed its checks, and the way back to the working one is interrupted. The reload begins
+// at its first step then: a check of the old profile says nothing about the new one.
+func TestInterruptedWayBackKeepsNoBadProfile(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	var armed atomic.Bool
+	id := ""
+	loads := atomic.Int32{}
+	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+		err := land(ctx)
+		if call == "Instances.Load" && armed.Load() && loads.Add(1) == 2 { // the first was the new one
+			r.e.Redo(id)
+		}
+		return err
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id = r.create("Alex", false)
+	r.instance(id, func(i *fake.Instance) { i.Bad = i.Made + 1 })
+	armed.Store(true)
+	op := r.do(id, "reload")
+	eventually(t, "the end of the reload", func() bool { return r.st.Get().Ops[op].State != store.Running })
+	r.instance(id, func(i *fake.Instance) {
+		if i.Working == i.Bad {
+			t.Error("the bad profile was kept")
+		}
+	})
+}
