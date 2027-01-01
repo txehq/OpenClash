@@ -8,12 +8,13 @@ people who change it.
 |---|---|
 | `cmd/oc-officed` | the root daemon, only writer of `/etc/oc-office` |
 | `cmd/oc-office` | the administrator's command, over `admin.sock` |
-| `cmd/oc-portal` | a stub of the portal: it checks, as user `ocportal`, what it can reach, and listens nowhere |
+| `cmd/oc-portal` | the portal: opens its ports as root, shuts itself in, and serves as user `ocportal` |
 | `cmd/oc-officed-fake` | the daemon on a pretend router; not in the package |
 | `internal/engine` | what may happen to an engineer, and the journal that carries it out |
 | `internal/backend` | the interfaces to the router and the Wi-Fi controller; `fake` is the pretend router |
 | `internal/numbering`, `live` | the numbers of a slot, and what on the router clashes with them |
 | `internal/api` | the two sockets |
+| `internal/portal` | the portal's pages, sign-in and limits |
 | `internal/idtoken`, `rules`, `store`, `officelog`, `secret` | sign-in tokens, rule checks, state files, the 90-day log, keeping secrets out of text |
 
 ## Adding a part
@@ -34,7 +35,7 @@ engineers on one VLAN. Keep it in step with the interface.
 
 ## How the engine works
 
-- **The gate** (`gate.go`) is one switch for each engineer: may their traffic pass. Each decision
+- **The gate** (`gate.go`) is one switch for each engineer: open, portal only or blocked. Each decision
   raises its epoch. Opening needs the current epoch, which the router's part asks for inside its
   own lock, so late work cannot open what was closed after it began. A close that fails is
   repeated until it works or something newer is decided. It depends on nothing else, so keep
@@ -44,11 +45,30 @@ engineers on one VLAN. Keep it in step with the interface.
   there and takes one step at a time. A request writes what is wanted, closes the gate where it
   must, cancels the current step and wakes the worker. A restart, a failure and a check all
   mean: look again. Do not add a second path.
+- **A reload** keeps the gate open: prepare, load, check, keep, or else `back` to the working
+  profile. The core is watched during each step (`attended`), and only what `back` can't put right
+  closes the gate. A core refuses connections for a moment after a load, so the checks that follow
+  ask again for up to 10 seconds (`patient`).
 - **Work for everyone** (`shared.go`) gives each worker a job and waits for the results.
 - No lock is held during a call to the router, and every call has a time limit.
-- There is one call of a method for an instance at a time. While one hangs, the daemon starts no
+- There is one call of a method for an instance at a time. `Gate.Set` counts for each access on its own,
+  so a suspend never waits for the hung call of a stop. While one hangs, the daemon starts no
   other and the answer counts as unknown, so calls cannot pile up (`look` in `engine.go`, and the
   gate). Every part must honour cancellation (`backend.go`).
+
+## The portal
+
+`internal/portal` keeps nothing. The cookie holds the daemon's session handle, and unfinished work
+is in the form of the page, so every button answers with the whole page. It needs no JavaScript and
+its policy allows none. Rules when you change it:
+
+- The daemon decides. What the portal checks itself (`checkRule`) is only for a quicker answer.
+- "Applied" appears only for the version that the daemon says is in use.
+- An answer to a form always contains what was typed, whatever went wrong.
+- Text from people goes through `html/template`, and no part of it becomes `template.HTML`.
+
+`bash tests/portal/run.sh bin` starts it with a real Keycloak and the daemon on a pretend router;
+`TestKeycloak` signs in through them.
 
 ## Trying the API
 
@@ -71,7 +91,8 @@ bash tests/vm/run.sh out/openclash-office_*.ipk bin/oc-officed-fake
 ```
 
 `TestStorm` runs random requests for several engineers on a fake clock, while calls fail, hang,
-ignore their cancellation or finish late, cores die, the disk fills up, and the daemon is killed and started
+ignore their cancellation or finish late, cores die or refuse connections after a load, profiles turn
+out bad or need a restart, the disk fills up, and the daemon is killed and started
 again. It checks all the time that nobody passes who must not, and at the end that everyone is as
 wanted. Run it with many seeds after every change of the engine. A failure prints its seed:
 `OC_STORM_SEEDS=7-7` runs only that one, `OC_STORM_TRACE=1` shows every event, and `-count=20`

@@ -2,10 +2,11 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 
-	"github.com/txehq/OpenClash/office/internal/numbering"
+	"github.com/txehq/OpenClash/office/internal/backend"
 	"github.com/txehq/OpenClash/office/internal/rules"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
@@ -42,7 +43,7 @@ func (e *Engine) Start() error {
 		w.looked = sync.OnceFunc(func() { close(looked) })
 		if why != "" {
 			e.Logger.Info("blocked until it is checked", "engineer", id, "reason", why)
-			w.gate.close()
+			w.gate.close(shutTo(p))
 			w.looked()
 		}
 		w.start()
@@ -60,7 +61,7 @@ func (e *Engine) Start() error {
 			if epoch, shut := w.gate.now(); shut {
 				ctx, cancel := context.WithTimeout(e.ctx, gateLimit)
 				defer cancel()
-				_, _ = w.gate.closeAt(ctx, epoch) // the gate logs a failure, and repeats it
+				_, _ = w.gate.closeAt(ctx, epoch, backend.PortalOnly) // the gate logs a failure, and repeats it
 			}
 		})
 	}
@@ -73,11 +74,12 @@ func (e *Engine) Start() error {
 	return nil
 }
 
-// midOperation names the engineers something was being done to when the last process ended.
+// midOperation names the engineers something was being done to when the last process ended. A
+// reload does not count: it leaves the network open, and serve sees which profile is loaded.
 func midOperation(s *store.State) map[string]bool {
 	out := map[string]bool{}
 	for _, op := range s.Ops {
-		if op.State != store.Running {
+		if op.State != store.Running || op.Kind == "reload" || op.Kind == reloadAll {
 			continue
 		}
 		if op.Engineer != "" {
@@ -92,6 +94,24 @@ func midOperation(s *store.State) map[string]bool {
 	return out
 }
 
+// otherConfig is the one mismatch that a reload leaves when it is cut off.
+const otherConfig = "the instance runs another configuration"
+
+// reloading says that a reload of an engineer has begun and not ended.
+func reloading(s *store.State, id string) bool {
+	for _, op := range s.Ops {
+		if op.State == store.Running && (op.Kind == "reload" && op.Engineer == id ||
+			op.Kind == reloadAll && slices.ContainsFunc(op.Steps, func(st store.Step) bool { return st.Name == "reload:"+id && st.State == store.Running })) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) accessOf(ctx context.Context, p *store.Engineer) (backend.Access, error) {
+	return look(e, ctx, readLimit, "State", p.Alloc.Instance, e.Backends.Gate.State, p.Alloc)
+}
+
 // mismatch says why an online engineer's network is not open exactly as recorded, or "".
 // It only looks.
 func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
@@ -102,12 +122,15 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 		return "the office allow-list in force is not known"
 	}
 	b := e.Backends
-	for what, fn := range map[string]func(context.Context, numbering.Alloc) (bool, error){"the gate": b.Gate.IsOpen, "the network": b.Network.Inspect} {
-		if ok, err := look(e, ctx, readLimit, what, p.Alloc.Instance, fn, p.Alloc); err != nil {
-			return unread(what, err)
-		} else if !ok {
-			return what + " is not as it should be"
-		}
+	if access, err := e.accessOf(ctx, p); err != nil {
+		return unread("the gate", err)
+	} else if access != backend.Open {
+		return "the gate is " + access.String()
+	}
+	if ok, err := look(e, ctx, readLimit, "Network", p.Alloc.Instance, b.Network.Inspect, p.Alloc); err != nil {
+		return unread("the network", err)
+	} else if !ok {
+		return "the network is not as it should be"
 	}
 	run, err := look(e, ctx, readLimit, "Inspect", p.Alloc.Instance, b.Instances.Inspect, p.Alloc)
 	switch {
@@ -115,8 +138,6 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 		return unread("the instance", err)
 	case p.Opened == nil || run.Process == "" || run.Process != p.Opened.Process:
 		return "the instance is another process"
-	case run.Config != p.Opened.Config:
-		return "the instance runs another configuration"
 	}
 	if err := e.healthy(ctx, readLimit, p); err != nil {
 		return "the instance is not healthy: " + e.scrub(err.Error())
@@ -138,6 +159,9 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 		}, ruleSet(c, personal.Rules))
 		if err != nil {
 			return unread("the rules", err)
+		}
+		if same && (run.Config == "" || run.Config != p.Opened.Config) {
+			return otherConfig // and that is all
 		}
 		if same {
 			return ""

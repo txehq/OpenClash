@@ -5,9 +5,10 @@ their own OpenClash instance, subscription and exit address; a page in LuCI to a
 people; and a portal where they edit their personal rules.
 
 This document is the agreed design. The source is in [`office/`](../office/README.md). Built so
-far: the daemon, its state and journal, the numbering checks, both sockets and the command line.
+far: the daemon, its state and journal, the numbering checks, both sockets, the command line and the
+portal.
 The parts that change a router (instances, networks, Wi-Fi passwords, profile import, rules,
-selection follow), the LuCI pages and the portal come later. Until they are there the daemon
+selection follow) and the LuCI pages come later. Until they are there the daemon
 refuses to set anyone up.
 
 ## Hard rules
@@ -21,8 +22,9 @@ refuses to set anyone up.
    with anything live is refused, with the reason. Nothing is silently overwritten or renumbered.
 4. No shared service restarts. dnsmasq, other DNS services, firewall4 and the other instances
    keep their process ids, and firewall4 is never flushed or fully reloaded.
-5. Fail closed. An engineer whose instance is stopped, crashed, starting, reloading or unhealthy
-   has no internet. They never reach another profile, instance 1 or a direct route.
+5. Fail closed. An engineer whose instance is stopped, crashed, starting or unhealthy has no
+   internet. They can only open the portal, to see why. A reload alone is no reason to block: their traffic still leaves only through their
+   own core, with the company rules in force. They never reach another profile, instance 1 or a direct route.
 
 ## Parts
 
@@ -43,7 +45,7 @@ crash or reboot the daemon goes on from the step that was cut off; every step ca
 An operation that ends with an open network starts over from its first step, because a reboot may
 have undone the earlier ones.
 
-A restart of the daemon interrupts nobody. Blocked and open are states of the kernel, so they hold
+A restart of the daemon interrupts nobody. The access is a state of the kernel, so it holds
 while the daemon is down. When it starts it takes over what is there. An engineer stays online,
 untouched, when the kernel's boot id is the one their network was opened under, the network is open,
 the core is the same process with the same configuration, and the stored rules are in force. Only
@@ -69,6 +71,7 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 | `fakeip_pool` (list) | 198.19.0.0/16 | |
 | `fakeip_prefix` | 21 | the size of one instance's pool |
 | `issuer`, `client_id` | empty | the OpenID Connect sign-in of the portal |
+| `portal_host` | empty | the portal's name |
 
 - Instance 10 is the control instance; it serves nobody and is where an administrator makes
   choices that others follow. Engineer slot s uses instance 10 + s.
@@ -102,11 +105,13 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 - A profile comes from a subscription link, one for each engineer. Only proxies, proxy groups and
   rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
   scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
-- The real exit address is checked before a network is opened, after a reboot too.
+- The real exit address is checked before a network is opened, after a reboot too. Two engineers
+  online with the same exit address are reported to administrators (`same_exit`). That blocks
+  nobody, and the portal doesn't show it.
 - The core of everyone who is online is looked at every minute. One that has died, was started
   again by something else, or twice in a row does not answer is blocked and brought back.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
-  to bring them back every minute until it works. That includes a failed reload.
+  to bring them back every minute until it works. A failed reload alone is not such a case.
 - No network is opened while it is not known that the stored office allow-list is in force. When a
   change of the list fails, networks that are open stay open while the stored list is set again:
   until then one of the two lists is in force, and an administrator has set both. If it can
@@ -129,9 +134,19 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 - Follow copies the control instance's choices by group and node name. Where a name is missing
   the last choice stays and `follow_missing` names the group. Turning follow on catches up at
   once, and so does a restart or reload.
-- A reload blocks the engineer from the moment it is accepted until the instance has been checked.
-- Reload All starts two cores at a time and reports each result. Each engineer is blocked only
-  from when their own turn begins. A core that hangs gives up its place after 15 seconds.
+- A reload leaves the network open. The new profile is fetched and tested beside the running one,
+  then loaded into the running core together with the rules, in one step. Then the daemon checks the
+  core, the rules, DNS and the exit address. Only a profile that passes replaces the last working
+  one. Otherwise that one is loaded again, and the operation fails with the reason.
+  - Open connections stay. New ones can fail for a moment while the core applies a profile (0.16
+    seconds at most in a test with 3,000 rules, not on a router).
+  - While the new profile is checked, it already carries the engineer's traffic.
+  - The network closes only when the core has to restart, stops answering or is replaced, or when
+    the last working profile can't be restored. The result says so.
+  - A stop, suspend or delete during a reload blocks at once.
+  - A daemon that was killed in a reload loads the last working profile, then repeats the reload.
+- Reload All does the same for everyone online and reports each result. Two profiles at a time are
+  fetched or loaded. One that hangs gives up its place after 15 seconds.
 
 ## Identity
 
@@ -139,13 +154,56 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   the profile to the issuer and subject of the token. From then on only these count.
 - The portal passes the ID token to `oc-officed`, which checks signature, algorithm (RS256 or
   ES256), issuer, audience, expiry and nonce, and accepts each token once, also across
-  restarts. It answers with a
+  restarts and when the router starts with its clock behind. It accepts 20 sign-ins of one account
+  within about an hour and remembers 5,120 in all (about 400 KB). It answers with a
   random session handle. Each later call carries the handle, and the daemon finds the engineer
   from it. The portal never names an engineer, so a portal that was taken over cannot pick
   another person.
 - A session lasts 8 hours at most and ends at once on suspend and delete. It is kept in memory: a
   restart of the daemon signs everyone out. When the sign-in service is down, nobody new can sign
   in, and the networks keep working.
+
+## Portal
+
+The section `portal` of `/etc/config/oc-office` turns it on:
+
+| option | default | |
+|---|---|---|
+| `enabled` | 0 | the portal runs when this and `office.enabled` are 1 |
+| `certificate`, `key` | empty | PEM files, in a directory with nothing else in it |
+| `port`, `http_port` | 19443, 19080 | its ports on the router's address in each engineer network |
+| `listen`, `listen_http` (lists) | empty | more addresses with a port, such as 192.0.2.1:8443 |
+
+- **Address.** It is at `https://<portal_host>`. It listens on the router's address of every slot,
+  taken or not, from its start, so a new engineer needs no restart. It never listens on all
+  addresses. LuCI has 443 and 80 on every address, and then nobody else can have them on one; so
+  the engineer networks lead these two to the portal's own ports. Plain HTTP only redirects. An
+  engineer set up before a change of `cidr_base` keeps the old network: add its address to `listen`.
+- **Certificate.** The group `ocportal` must be able to read the key (`chgrp ocportal`, `chmod
+  640`). Put real files there, not links that lead out of the directory. A replaced pair is used
+  within seconds; while the new one cannot be used, the old one stays.
+- **Keycloak.** A public client with the standard flow only, PKCE `S256` required, and the one
+  redirect address `https://<portal_host>/callback`. There is no client secret.
+- **Sign-in.** Authorization code with PKCE, state and nonce. The portal hands the ID token to the
+  daemon and forgets it; it reads no access or refresh token. The browser gets the daemon's session
+  handle in a cookie that is `HttpOnly`, `Secure`, `SameSite=Lax` and bound to this one name.
+  Signing out ends the session in the daemon, not the one in Keycloak.
+- **A disabled Keycloak account** can go on using the portal until its session ends, at most 8 hours
+  after the sign-in, because the daemon does not ask Keycloak again. Their network is not affected
+  at all. To cut someone off at once, suspend them.
+- **What it can reach.** It starts as root, opens its ports, and becomes the user `ocportal` for
+  good, without any capability. Its view of the disk holds only the sockets' directory, the
+  directories of the certificate and the key, the list of certificate authorities, `hosts` and
+  `resolv.conf`, all read-only. So it cannot read the configuration or the API secret of any core.
+- **Limits.** 256 KB for a form, 30 sign-in steps a minute, 8 requests and 2 changes at once and 32
+  connections for each engineer network, 256 connections in all. A change keeps its place until the
+  daemon has answered, even when the browser has gone. A request has 340 seconds, and sending its
+  page 20 more.
+- **Links from other pages** lead to `https://<portal_host>/`. `/signin` opens only from the portal's
+  own pages or when typed; from elsewhere it leads to the first page and does not count as a step.
+- **Two windows.** A change made elsewhere is shown next to the person's own, and nothing is
+  replaced until they apply one of the two. The same happens with a page from an earlier
+  sign-in, which may have been another person's.
 
 ## Socket API
 
@@ -203,7 +261,11 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
 
 ## Stop, suspend, delete
 
-- Stop: no internet; the Wi-Fi password stays; the portal shows and changes nothing.
+- The firewall gives each engineer network one of three kinds of access: open, portal only, or
+  blocked. Stopped, starting and every fault are portal only. Suspended, being deleted and not set
+  up yet are blocked. Going down never waits, and only what was decided last can go up.
+- Stop: no internet; the Wi-Fi password stays; the portal shows and changes nothing. Keycloak
+  cannot be reached either, so this is for those who are signed in already.
 - Suspend: no internet, Wi-Fi password off, portal blocked, data kept.
 - Delete: block traffic and close connections, end sessions, delete the Wi-Fi password, erase
   files, release the slot. A failed step leaves the person blocked and the slot reserved until a

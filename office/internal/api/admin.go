@@ -38,6 +38,7 @@ type engineerView struct {
 	VLAN          int       `json:"vlan"`
 	CIDR          string    `json:"cidr"`
 	ExitIP        string    `json:"exit_ip"`
+	SameExit      []string  `json:"same_exit"` // who else has this exit address; a warning
 	Follow        bool      `json:"follow"`
 	FollowMissing []string  `json:"follow_missing"`
 	Bound         bool      `json:"bound"` // has signed in to the portal
@@ -53,7 +54,7 @@ func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerVi
 		missing = []string{}
 	}
 	return engineerView{eng.ID, eng.Name, eng.Email, e.Health(ctx, eng), eng.Alloc.Slot, eng.Alloc.Instance,
-		eng.Alloc.VLAN, eng.Alloc.CIDR.String(), eng.ExitIP, eng.Follow, missing, eng.Subject != "",
+		eng.Alloc.VLAN, eng.Alloc.CIDR.String(), eng.ExitIP, e.SameExit(eng), eng.Follow, missing, eng.Subject != "",
 		eng.Fault, eng.Warning, eng.LastOp, eng.Created}
 }
 

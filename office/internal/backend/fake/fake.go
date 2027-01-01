@@ -26,17 +26,24 @@ type Instance struct {
 	Running bool              `json:"running"`
 	Starts  int               `json:"starts"`  // how often the core was started
 	Checked int               `json:"checked"` // the start whose exit was last found good
-	Profile bool              `json:"profile"`
-	Import  int               `json:"import"` // how often a profile was imported
-	Loaded  int               `json:"loaded"` // the import the running core has loaded
+	Made    int               `json:"made"`    // how many profiles were prepared
+	New     int               `json:"new"`     // the one prepared last; 0 is none
+	Working int               `json:"working"` // the one that was kept; 0 is none
+	Loaded  int               `json:"loaded"`  // the one the running core has loaded
+	Bad     int               `json:"bad"`     // one with which no exit works
+	Stiff   int               `json:"stiff"`   // one that the core takes only with a restart; -1 is every one
+	Good    int               `json:"good"`    // the one whose exit was last found good
+	Same    bool              `json:"same"`    // the link gives the working profile again
+	Torn    bool              `json:"torn"`    // a Load was cut off: what is loaded is not known
 	Rules   rules.Set         `json:"rules"`
 	Now     map[string]string `json:"now"`
 	Nodes   []string          `json:"nodes"` // nodes of its one group, "Main"
 }
 
 type Net struct {
-	VLAN int  `json:"vlan"`
-	Open bool `json:"open"`
+	VLAN   int  `json:"vlan"`
+	Open   bool `json:"open"`   // everything an engineer may have
+	Portal bool `json:"portal"` // the portal; open includes it
 }
 
 type WiFiUser struct {
@@ -220,27 +227,61 @@ func (f instances) Start(ctx context.Context, a numbering.Alloc) error {
 		if err != nil {
 			return err
 		}
-		if !i.Profile {
-			return bad("instance %d has no profile", a.Instance)
+		if i.Running && i.Loaded == i.Working && !i.Torn {
+			return nil
 		}
-		if !i.Running {
-			i.Running = true
-			i.Starts++
-			i.Loaded = i.Import
-		}
-		return nil
+		return w.restart(a, backend.Working)
 	})
 }
 
-func (f instances) Reload(ctx context.Context, a numbering.Alloc) error {
-	return f.call(ctx, "Instances.Reload", a.Instance, func(w *World) error {
-		i, err := w.instance(a)
+// profile is the number of a version.
+func (w *World) profile(a numbering.Alloc, v backend.Version) (int, error) {
+	i, err := w.instance(a)
+	if err != nil {
+		return 0, err
+	}
+	n := i.Working
+	if v == backend.New {
+		n = i.New
+	}
+	if n == 0 {
+		return 0, bad("instance %d has no %s profile", a.Instance, v)
+	}
+	return n, nil
+}
+
+func (w *World) restart(a numbering.Alloc, v backend.Version) error {
+	n, err := w.profile(a, v)
+	if err != nil {
+		return err
+	}
+	if net := w.Nets[a.CIDR.String()]; net != nil && net.Open {
+		return bad("instance %d is restarted while its network is open", a.Instance)
+	}
+	i := w.Instances[a.Instance]
+	i.Running, i.Loaded, i.Torn = true, n, false
+	i.Starts++
+	return nil
+}
+
+func (f instances) Restart(ctx context.Context, a numbering.Alloc, v backend.Version) error {
+	return f.call(ctx, "Instances.Restart", a.Instance, func(w *World) error { return w.restart(a, v) })
+}
+
+func (f instances) Load(ctx context.Context, a numbering.Alloc, v backend.Version, s rules.Set) error {
+	return f.call(ctx, "Instances.Load", a.Instance, func(w *World) error {
+		i, err := w.running(a)
 		if err != nil {
 			return err
 		}
-		i.Running = true
-		i.Starts++
-		i.Loaded = i.Import
+		n, err := w.profile(a, v)
+		if err != nil {
+			return err
+		}
+		if i.Stiff == -1 || n == i.Stiff || i.Loaded == i.Stiff {
+			return backend.ErrRestart
+		}
+		i.Loaded, i.Rules, i.Torn = n, s, false
 		return nil
 	})
 }
@@ -264,7 +305,10 @@ func (f instances) Healthy(ctx context.Context, a numbering.Alloc) error {
 func (f instances) Inspect(ctx context.Context, a numbering.Alloc) (out backend.Running, err error) {
 	err = f.call(ctx, "Instances.Inspect", a.Instance, func(w *World) error {
 		if i, ok := w.Instances[a.Instance]; ok && i.Running {
-			out = backend.Running{Process: fmt.Sprintf("start %d", i.Starts), Config: fmt.Sprintf("import %d, %v", i.Loaded, i.Alloc)}
+			out = backend.Running{Process: fmt.Sprintf("start %d", i.Starts), Config: fmt.Sprintf("profile %d, %v", i.Loaded, i.Alloc)}
+			if i.Torn {
+				out.Config = ""
+			}
 		}
 		return nil
 	})
@@ -280,11 +324,20 @@ func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
 
 type gate struct{ *Router }
 
-func (f gate) Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error {
-	name := "Gate.Close"
+type accessKey struct{}
+
+// AccessOf says what a call of Gate.Set is for; ctx is the one that Around or Before got.
+func AccessOf(ctx context.Context) backend.Access {
+	access, _ := ctx.Value(accessKey{}).(backend.Access)
+	return access
+}
+
+func (f gate) Set(ctx context.Context, a numbering.Alloc, access backend.Access, current func() bool) error {
+	name, open := "Gate.Close", access == backend.Open
 	if open {
 		name = "Gate.Open"
 	}
+	ctx = context.WithValue(ctx, accessKey{}, access)
 	return f.call(ctx, name, a.Instance, func(w *World) error {
 		if !current() {
 			return backend.ErrStale
@@ -299,19 +352,23 @@ func (f gate) Set(ctx context.Context, a numbering.Alloc, open bool, current fun
 			}
 		}
 		if ok {
-			n.Open = open
+			n.Open, n.Portal = open, access >= backend.PortalOnly
 		}
 		return nil
 	})
 }
 
-func (f gate) IsOpen(ctx context.Context, a numbering.Alloc) (open bool, err error) {
-	err = f.call(ctx, "Gate.IsOpen", a.Instance, func(w *World) error {
-		n, ok := w.Nets[a.CIDR.String()]
-		open = ok && n.Open
+func (f gate) State(ctx context.Context, a numbering.Alloc) (access backend.Access, err error) {
+	err = f.call(ctx, "Gate.State", a.Instance, func(w *World) error {
+		switch n := w.Nets[a.CIDR.String()]; {
+		case n != nil && n.Open:
+			access = backend.Open
+		case n != nil && n.Portal:
+			access = backend.PortalOnly
+		}
 		return nil
 	})
-	return open, err
+	return access, err
 }
 
 type network struct{ *Router }
@@ -389,8 +446,8 @@ func (f wifi) Delete(ctx context.Context, u backend.WiFiUser) error {
 
 type profiles struct{ *Router }
 
-func (f profiles) Import(ctx context.Context, a numbering.Alloc, link secret.Text) error {
-	return f.call(ctx, "Profiles.Import", a.Instance, func(w *World) error {
+func (f profiles) Prepare(ctx context.Context, a numbering.Alloc, link secret.Text) error {
+	return f.call(ctx, "Profiles.Prepare", a.Instance, func(w *World) error {
 		i, err := w.instance(a)
 		if err != nil {
 			return err
@@ -398,17 +455,34 @@ func (f profiles) Import(ctx context.Context, a numbering.Alloc, link secret.Tex
 		if link == "" {
 			return bad("there is no subscription link")
 		}
-		i.Profile = true
-		i.Import++
+		if i.Same {
+			i.New = i.Working
+			return nil
+		}
+		i.Made++
+		i.New = i.Made
 		return nil
+	})
+}
+
+func (f profiles) Keep(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Profiles.Keep", a.Instance, func(w *World) error {
+		n, err := w.profile(a, backend.New)
+		if err == nil {
+			w.Instances[a.Instance].Working = n
+		}
+		return err
 	})
 }
 
 func (f profiles) ExitIP(ctx context.Context, a numbering.Alloc) (string, error) {
 	return fmt.Sprintf("203.0.113.%d", a.Slot), f.call(ctx, "Profiles.ExitIP", a.Instance, func(w *World) error {
 		i, err := w.running(a)
+		if err == nil && i.Loaded == i.Bad {
+			err = bad("no answer through instance %d", a.Instance)
+		}
 		if err == nil {
-			i.Checked = i.Starts
+			i.Checked, i.Good = i.Starts, i.Loaded
 		}
 		return err
 	})
@@ -504,7 +578,7 @@ func (f follow) Copy(ctx context.Context, from, to numbering.Alloc) ([]string, e
 func (r *Router) AddControl() {
 	r.Edit(func(w *World) {
 		if w.Instances[numbering.ControlInstance] == nil {
-			w.Instances[numbering.ControlInstance] = &Instance{Running: true, Profile: true,
+			w.Instances[numbering.ControlInstance] = &Instance{Running: true, Made: 1, New: 1, Working: 1, Loaded: 1,
 				Nodes: []string{"node-1", "node-2", "node-3"}, Now: map[string]string{"Main": "node-2"}}
 		}
 	})
