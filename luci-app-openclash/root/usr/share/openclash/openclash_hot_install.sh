@@ -164,6 +164,13 @@ no_opkg() {
    local i=0
    while pidof opkg >/dev/null; do i=$((i + 1)); [ "$i" -le 60 ] || return 1; sleep 1; done
 }
+# others_done: somebody may have started opkg for another package just before ours, which then failed on
+# opkg's lock. Nothing is judged or put back beside it: as the guard does, until it has ended
+others_done() {
+   pidof opkg >/dev/null || return 0
+   say "another opkg is at work, waiting for its end"
+   while pidof opkg >/dev/null; do sleep 1; done
+}
 # opkg_reads <list> <packages>: each of them is in it, with a version
 opkg_reads() {
    local p
@@ -193,6 +200,13 @@ legacy_stale() {
    done
    return 1
 }
+# takes_legacy: refuses a package that cannot put back what an unfinished upgrade has left in $LEGACY, the
+# only copy then: stock and v0.48.002_p1 know nothing of it
+takes_legacy() {
+   [ -f "$LEGACY/complete" ] && [ ! -f "$KEEP/complete" ] && ! legacy_stale || return 0
+   tar -xzOf "$IPK" ./data.tar.gz | tar -xzO "./${DEFAULTS#/}" 2>/dev/null | grep -qF "$LEGACY/complete" ||
+      die "refused, nothing was changed: $VERSION cannot put back the settings that an unfinished upgrade has left in $LEGACY (instances: $(ls "$LEGACY" | grep '^[1-9][0-9]*$' | sort -n | tr '\n' ' ')). Finish that upgrade first, with this script and its package"
+}
 # users_own <setting>: what is there now is newer than the kept one; it may have been emptied
 users_own() { { [ -f "$KEEP/live" ] && [ -f "$1" ]; } || edited "$1"; }
 # changed_since <data file>: the same for a data file, which a failed install may not have put back:
@@ -200,7 +214,14 @@ users_own() { { [ -f "$KEEP/live" ] && [ -f "$1" ]; } || edited "$1"; }
 changed_since() { [ -f "$KEEP/live" ] && [ -s "$1" ] && [ "$1" -nt "$KEEP/live" ]; }
 # the router's own settings, which uci replaces with an empty or cut file on a full disk
 ROUTER_CONFIGS="firewall dhcp uhttpd ucitrack"
-config_ok() { [ -s "/etc/config/$1" ] && uci -q show "$1" >/dev/null; }
+# one that the scripts of stock or v0.48.002_p1 cut off can still be read: a full disk ends a file at a
+# whole number of blocks, and then it is shorter than the kept one
+config_ok() {
+   local n kept="$KEEP/etc/$1"
+   [ -s "/etc/config/$1" ] && uci -q show "$1" >/dev/null || return 1
+   n=$(wc -c < "/etc/config/$1")
+   [ "$((n % 1024))" != 0 ] || [ ! -f "$kept" ] || [ "$n" -ge "$(wc -c < "$kept")" ]
+}
 # repair_configs: a damaged one is replaced by the kept copy
 repair_configs() {
    local f rc=0
@@ -672,6 +693,7 @@ check() {
    local n
    read_package
    lock || die "refused, nothing was changed: another install is running"
+   takes_legacy
    case "$NEW_FILES" in *" /usr/share/openclash/openclash_instance.sh"*) ;; *)
       n=$(instances | sed 1d | tr '\n' ' ')
       [ -z "$n" ] || die "refused, nothing was changed: $VERSION knows only one instance, remove the others first (openclash_instance.sh remove <n>): $n" ;;
@@ -695,6 +717,7 @@ check() {
 # may run with half of the settings. $LEGACY has all: the new package's uci-defaults puts them back
 finish_legacy() {
    local new disk rc
+   takes_legacy
    say "an install with plain opkg was cut short: it is finished, with the settings kept in $LEGACY"
    new=$(echo "$NEW_FILES" | awk 'NF { n += int(($1 + 4095) / 4096) * 4 } END { print n + 0 }') disk=$(free_kb /etc)
    [ "$disk" -ge "$((new + DISK_SPARE))" ] || die "refused, nothing was changed: not enough space on the disk ($disk kB free, $((new + DISK_SPARE)) kB needed)"
@@ -704,6 +727,9 @@ finish_legacy() {
    opkg install --force-downgrade --force-reinstall "$IPK" > "$LOG" 2>&1 9>&-
    rc=$?
    cat "$LOG"
+   others_done
+   # opkg may have been killed while it wrote its list, also just between two packages
+   rebuild_status || die "FAILED: opkg's list of installed packages, $STATUS, is cut off and could not be made anew (opkg: $rc, see $LOG): free some space and run this again"
    interrupted || ! whole || [ -e "$LEGACY" ] || [ "$(installed_version)" != "$VERSION" ] || { say "done, OpenClash was started anew"; exit 0; }
    die "FAILED (opkg: $rc, see $LOG). The settings are in $LEGACY: free some space and run this again"
 }
@@ -722,7 +748,7 @@ still() {
    [ "$quiet" = 2 ] || say "they have not after $i s, going on"
 }
 install() {
-   local before after files_before files_after rc wrong f
+   local before after files_before files_after rc wrong f hint="free some space"
    trap '' HUP # the ssh session it was started from may end
    read_package
    lock || die "refused, nothing was changed: another install is running"
@@ -769,6 +795,8 @@ install() {
    OC_HOT_INSTALL=1 opkg install --force-downgrade --force-reinstall "$IPK" > "$LOG" 2>&1 9>&-
    rc=$?
    cat "$LOG"
+   others_done
+   grep -qs "Could not lock" "$LOG" && hint="another opkg was at work"
    rm -rf /tmp/openclash_ui /tmp/openclash_instances.bak
 
    wrong=$(wrong_files)
@@ -777,7 +805,7 @@ install() {
       [ -n "$wrong" ] && say "not installed as the package has them, such as: $(echo "$wrong" | head -n 3 | tr '\n' ' ')"
       if roll_back; then
          forget
-         die "FAILED (opkg: $rc, see $LOG). The version that was installed is back, with its settings: free some space and run this again"
+         die "FAILED (opkg: $rc, see $LOG). The version that was installed is back, with its settings: $hint, run this again"
       fi
       undo_scripts
       repair_status || say "opkg's list of installed packages could not be put back, its copy is $KEEP/opkg-status"

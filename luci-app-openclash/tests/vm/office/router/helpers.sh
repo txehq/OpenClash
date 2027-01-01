@@ -39,10 +39,30 @@ next_payload() {
    tar --owner=0 --group=0 -czf "$t/p/data.tar.gz" -C "$t/d" . && tar -czf "$2" -C "$t/p" . && rm -rf "$t"
 }
 
-# note_package <version> <out>: a small package with one settings file, /etc/office_note
+# half_setup: for "prepare": two instances, and v0.48.002_p1 was replaced by the next version, but only half
+# of the settings are back, with all of them in openclash.legacy: a power cut at the end of plain opkg
+half_setup() {
+   hot_install "$RELEASE" && instance2_add && next_version "$PACKAGE" /work/next.ipk &&
+      put_package /work/next.ipk /tmp/next.ipk && hot_helper /work/next.ipk /tmp/oc-next.sh &&
+      vm "cat > /tmp/office-sums.sh" < "$OFF/router/sums.sh" &&
+      on_router 200 'sh /tmp/office-sums.sh settings > /tmp/was
+         opkg install /tmp/next.ipk > /tmp/o 2>&1 &
+         while [ ! -f /etc/openclash.legacy/complete ]; do kill -0 $! 2>/dev/null || { cat /tmp/o; exit 1; }; done
+         cp -al /etc/openclash.legacy /root/legacy; wait $!; [ ! -e /etc/openclash.legacy ]' &&
+      core_ready 1 && core_ready 2
+}
+# half_now: and on the router
+half_now() {
+   on_router 60 'mkdir -p /etc/openclash.legacy; cp -a /root/legacy/. /etc/openclash.legacy; touch /etc/openclash.legacy/complete
+      echo "half" > /etc/openclash/custom/openclash_custom_rules.list; rm /etc/openclash/config/office.yaml /etc/config/openclash_2
+      sh /tmp/office-sums.sh settings | cmp -s - /tmp/was && { echo "nothing is missing"; exit 1; }; true'
+}
+
+# note_package <version> <out> [<postinst command>]: a small package with one settings file, /etc/office_note
 note_package() {
    local t; t=$(mktemp -d)
    mkdir -p "$t/c" "$t/d/etc" && echo "version $1" > "$t/d/etc/office_note" && echo /etc/office_note > "$t/c/conffiles" && echo 2.0 > "$t/debian-binary" &&
+   { [ -z "${3:-}" ] || { printf '#!/bin/sh\n%s\n' "$3" > "$t/c/postinst" && chmod 755 "$t/c/postinst"; }; } &&
    printf 'Package: office-note\nVersion: %s\nArchitecture: all\nInstalled-Size: 1\nDescription: for a test\n' "$1" > "$t/c/control" &&
    tar --owner=0 --group=0 -czf "$t/control.tar.gz" -C "$t/c" . && tar --owner=0 --group=0 -czf "$t/data.tar.gz" -C "$t/d" . &&
    tar --owner=0 --group=0 -czf "$2" -C "$t" ./debian-binary ./control.tar.gz ./data.tar.gz && rm -rf "$t"

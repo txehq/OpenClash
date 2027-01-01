@@ -17,7 +17,8 @@ op() {
       touch /tmp/filled; wait; rm -f /fill
       echo "install while the disk filled up: rc=$rc, $left kB free at its end"
       [ "$rc" != 0 ] || { echo "it reported success"; exit 1; }
-      [ "$left" -lt 1024 ] || { echo "the disk was not full"; exit 1; }
+      # putting the old version back may free a little again
+      [ "$left" -lt 1024 ] || grep -q "No space left on device" /tmp/openclash_hot_install.log || { echo "the disk was not full"; exit 1; }
       cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; exit 1; }
       # opkg writes its list of packages into the live file
       n=$(grep -c "^Package:" /usr/lib/opkg/status); echo "packages that opkg knows: $n, before: $pkgs"; [ "$n" = "$pkgs" ] || exit 1

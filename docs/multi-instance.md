@@ -453,7 +453,8 @@ the files opkg has for each package (`/usr/lib/opkg/info`) and the list of the f
 (`/rom/usr/lib/opkg/status`), and says which. They lose three notes: when the package was installed,
 whether you or the firmware installed it, and whether it was held back from upgrades (`opkg flag hold`;
 set that again). While another opkg is at work the helper waits for it, for up to a minute, and then
-refuses. So on a router where opkg says "Missing new line
+refuses. If one starts just after that, the install fails: the helper waits until the other one has
+ended, and then puts the installed version back. So on a router where opkg says "Missing new line
 character at end of file", run the helper, with `--check` too.
 
 **Instances above 9** stay when the new package knows them. One that knows only 1 to 9 (v0.48.002_p1)
@@ -511,6 +512,9 @@ upstream 0.48.002 or from v0.48.002_p1:
 | too little space in `/tmp` | refused | refused when the old scripts' copy is incomplete, but those scripts fill `/tmp` first, which can restart the router | settings are kept on the disk |
 | killed or power cut half-way | the installed version comes back by itself | all settings are on the disk, in `/etc/openclash.legacy`. Cut late, the next boot finishes the install; cut early, OpenClash stays off: run the helper, which finishes it | the installed version comes back by itself |
 | `--force-reinstall` of the same version | safe | a removal for the package scripts: not checked, and the settings are only in `/tmp` meanwhile | treated like an upgrade: refused without space, and the installed version comes back by itself |
+
+While `/etc/openclash.legacy` waits for that, the helper refuses stock and v0.48.002_p1, which can't put
+it back. Finish the upgrade with the new version first, then go back.
 
 `/etc/openclash.legacy` is made by the new package's `preinst`: copies of the settings and homes of all
 instances, only for root, with links to the cores. It is removed when the install is complete. So while it is there, some settings may

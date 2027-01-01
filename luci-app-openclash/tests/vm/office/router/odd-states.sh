@@ -35,4 +35,16 @@ cp /usr/share/openclash/res/default.uci $CONF; at 3600 $CONF
 rm $CONF; ! legacy_stale || fail "no settings are taken for the user's"
 cp -p /tmp/conf $CONF; cp -p /tmp/list $list
 echo "the copy of an unfinished upgrade is called old only when the user has changed something since"
-echo "4 odd states: recovered by --check, cut-off checksums, the package's own settings, a changed list" > /tmp/office-evidence
+
+# the scripts of stock and v0.48.002_p1 let uci cut the router's settings off on a full disk, and uci can
+# still read them
+sed -n '/^config_ok() {$/,/^}/p' /tmp/oc-hot.sh > /tmp/functions.sh; . /tmp/functions.sh
+KEEP=/tmp/keep; mkdir -p $KEEP/etc; cp -p /etc/config/dhcp /tmp/dhcp
+{ cat /tmp/dhcp; i=0; while [ "$i" -lt 150 ]; do i=$((i + 1)); printf "\nconfig host\n\toption name 'office-%03d'\n" "$i"; done; } > $KEEP/etc/dhcp
+cat $KEEP/etc/dhcp > /etc/config/dhcp; config_ok dhcp || whole=no
+head -c 4096 $KEEP/etc/dhcp > /etc/config/dhcp; reads=no; uci -q show dhcp >/dev/null && reads=yes; config_ok dhcp && cut=passes
+cp -p /tmp/dhcp /etc/config/dhcp; rm -r $KEEP
+[ -z "$whole" ] || fail "whole settings of the router are called damaged"
+[ -z "$cut" ] || fail "cut-off settings of the router pass as whole (uci reads them: $reads)"
+echo "cut-off settings of the router are noticed (uci reads them: $reads)"
+echo "5 odd states: recovered by --check, cut-off checksums, the package's own settings, a changed list, cut-off settings of the router" > /tmp/office-evidence

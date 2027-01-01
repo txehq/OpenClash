@@ -46,14 +46,20 @@ oc_put_all() {
 	(cd "$1" && find . -type f) | while read -r f; do oc_put "$1/$f" "$2/${f#./}" || exit 1; done
 }
 
-#oc_commit <config>: uci ignores write errors: what it wrote is read back, and the old file put back if
-#it is not that
+#oc_commit <config>: as "uci commit", which ignores write errors: on a full disk it renames a cut file into
+#the place of the live one. So the same content goes to a file beside it, is compared, and then renamed
 oc_commit() {
-	local want="$(uci -q show "$1")"
-	cp -pf "/etc/config/$1" "/etc/openclash_$1.oc_new" && cmp -s "/etc/config/$1" "/etc/openclash_$1.oc_new" || { rm -f "/etc/openclash_$1.oc_new"; uci -q revert "$1"; return 1; }
-	uci -q commit "$1"
-	[ "$(uci -q show "$1")" = "$want" ] && rm -f "/etc/openclash_$1.oc_new" && return 0
-	mv -f "/etc/openclash_$1.oc_new" "/etc/config/$1"
+	local new="/etc/config/.$1.oc_new" rc=1
+	rm -f "$new"
+	#cp: for the owner and the mode
+	if cp -p "/etc/config/$1" "$new" && uci -q export "$1" | sed 1d > "$new" && [ -s "$new" ] &&
+		[ "$(uci -q export "$1" | sed 1d | md5sum)" = "$(md5sum < "$new")" ]; then
+		sync
+		rc=0
+	fi 2>/dev/null
+	uci -q revert "$1"
+	[ "$rc" = 0 ] && mv -f "$new" "/etc/config/$1" && return 0
+	rm -f "$new"
 	return 1
 }
 
