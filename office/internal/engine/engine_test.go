@@ -1619,6 +1619,8 @@ func TestStopWithABrokenDisk(t *testing.T) {
 	}
 	op := r.do(id, "stop")
 	eventually(t, "blocked", func() bool { return !r.openNet(id) })
+	// the gate closes before the worker has noticed the disk; the core is stopped after that
+	eventually(t, "the core stopped", func() bool { return slices.Contains(r.calls(), r.call("Instances.Stop", id)) })
 	repair()
 	r.want(op, store.Failed)
 	if _, err := r.e.Retry(id, "admin"); err != nil {

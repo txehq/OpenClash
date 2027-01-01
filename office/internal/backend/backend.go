@@ -28,7 +28,9 @@
 // On its start the daemon takes over what it finds. An engineer stays open without any call
 // that changes something when the boot is the same, Gate.IsOpen and Network.Inspect
 // say so, Instances.Inspect gives the process and configuration recorded when the network was opened,
-// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked. So
+// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked, but for
+// one case: when a reload was cut off and only the configuration differs, the working profile is
+// loaded again with the network open. So
 // these must look at the router, not at what the part remembers, and give an error when in doubt.
 package backend
 
@@ -89,6 +91,7 @@ type Instances interface {
 	// personal rules go in together with the profile, in one step: there is no moment without
 	// them, and the rejected ranges (see Rules) hold all the time. Node choices stay where the
 	// profile still has the group and the node.
+	// New connections may fail for a moment; the daemon allows 10 seconds for it.
 	// Return nil only when the core answers and has loaded exactly this. After an error the
 	// daemon asks Inspect what is loaded. Return ErrRestart rather than restart anything.
 	Load(ctx context.Context, a numbering.Alloc, v Version, s rules.Set) error

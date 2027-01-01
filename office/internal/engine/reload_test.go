@@ -142,6 +142,70 @@ func TestPauseAfterALoadIsNoFailure(t *testing.T) {
 	}
 }
 
+// A new profile that is the same as the working one, but the rules did not go in with it: what
+// runs looks like the working profile, and still it is loaded again.
+func TestFailedReloadDoesNotTrustTheProfileAlone(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	n := r.st.Get().Engineers[id].Alloc.Instance
+	var loads atomic.Int32
+	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+		if call != "Instances.Load" || loads.Add(1) > 1 {
+			return land(ctx)
+		}
+		r.router.Edit(func(w *fake.World) { w.Instances[n].Rules.Personal = rule("odd.example.com") })
+		return errors.New("the rules did not arrive")
+	}
+	r.router.Edit(func(w *fake.World) { w.Calls = nil })
+	r.want(r.do(id, "reload"), store.Failed)
+	r.quiet()
+	r.consistent()
+	if loads.Load() != 2 {
+		t.Errorf("%d loads, want the working profile loaded again", loads.Load())
+	}
+}
+
+// Company rules are for everyone or nobody, so nothing else puts rules into a core meanwhile, and
+// they wait for whatever does.
+func TestReloadAndCompanyRulesExcludeEachOther(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	hold := func(call string) (reached, goOn chan struct{}) {
+		reached, goOn = make(chan struct{}), make(chan struct{})
+		var done atomic.Bool
+		r.router.Around = func(ctx context.Context, c string, _ int, land func(context.Context) error) error {
+			if c == call && !done.Swap(true) {
+				close(reached)
+				<-goOn
+			}
+			return land(ctx)
+		}
+		return reached, goOn
+	}
+	reached, goOn := hold("Rules.Apply")
+	op, err := r.e.SetCompanyRules("admin", 0, rule("one.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-reached
+	_, err = r.e.Begin(id, "reload", "admin", nil)
+	wantCode(t, err, "busy")
+	_, err = r.e.ReloadAll("admin")
+	wantCode(t, err, "busy")
+	close(goOn)
+	r.want(op, store.Done)
+	r.idle()
+
+	reached, goOn = hold("Instances.Load")
+	op = r.do(id, "reload")
+	<-reached
+	_, err = r.e.SetCompanyRules("admin", 1, rule("two.example.com"))
+	wantCode(t, err, "busy")
+	close(goOn)
+	r.want(op, store.Done)
+	r.consistent()
+}
+
 // What the running core cannot take in place interrupts, and the result says so.
 func TestReloadThatNeedsARestartSaysSo(t *testing.T) {
 	r := open(t, t.TempDir(), true)

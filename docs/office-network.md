@@ -21,8 +21,9 @@ refuses to set anyone up.
    with anything live is refused, with the reason. Nothing is silently overwritten or renumbered.
 4. No shared service restarts. dnsmasq, other DNS services, firewall4 and the other instances
    keep their process ids, and firewall4 is never flushed or fully reloaded.
-5. Fail closed. An engineer whose instance is stopped, crashed, starting, reloading or unhealthy
-   has no internet. They never reach another profile, instance 1 or a direct route.
+5. Fail closed. An engineer whose instance is stopped, crashed, starting or unhealthy has no
+   internet. A reload alone is no reason to block: their traffic still leaves only through their
+   own core, with the company rules in force. They never reach another profile, instance 1 or a direct route.
 
 ## Parts
 
@@ -102,11 +103,13 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 - A profile comes from a subscription link, one for each engineer. Only proxies, proxy groups and
   rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
   scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
-- The real exit address is checked before a network is opened, after a reboot too.
+- The real exit address is checked before a network is opened, after a reboot too. Two engineers
+  online with the same exit address are reported to administrators (`same_exit`). That blocks
+  nobody, and the portal doesn't show it.
 - The core of everyone who is online is looked at every minute. One that has died, was started
   again by something else, or twice in a row does not answer is blocked and brought back.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
-  to bring them back every minute until it works. That includes a failed reload.
+  to bring them back every minute until it works. A failed reload alone is not such a case.
 - No network is opened while it is not known that the stored office allow-list is in force. When a
   change of the list fails, networks that are open stay open while the stored list is set again:
   until then one of the two lists is in force, and an administrator has set both. If it can
@@ -129,9 +132,19 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
 - Follow copies the control instance's choices by group and node name. Where a name is missing
   the last choice stays and `follow_missing` names the group. Turning follow on catches up at
   once, and so does a restart or reload.
-- A reload blocks the engineer from the moment it is accepted until the instance has been checked.
-- Reload All starts two cores at a time and reports each result. Each engineer is blocked only
-  from when their own turn begins. A core that hangs gives up its place after 15 seconds.
+- A reload leaves the network open. The new profile is fetched and tested beside the running one,
+  then loaded into the running core together with the rules, in one step. Then the daemon checks the
+  core, the rules, DNS and the exit address. Only a profile that passes replaces the last working
+  one. Otherwise that one is loaded again, and the operation fails with the reason.
+  - Open connections stay. New ones can fail for a moment while the core applies a profile (0.16
+    seconds at most in a test with 3,000 rules, not on a router).
+  - While the new profile is checked, it already carries the engineer's traffic.
+  - The network closes only when the core has to restart, stops answering or is replaced, or when
+    the last working profile can't be restored. The result says so.
+  - A stop, suspend or delete during a reload blocks at once.
+  - A daemon that was killed in a reload loads the last working profile, then repeats the reload.
+- Reload All does the same for everyone online and reports each result. Two profiles at a time are
+  fetched or loaded. One that hangs gives up its place after 15 seconds.
 
 ## Identity
 

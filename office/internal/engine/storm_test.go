@@ -653,7 +653,9 @@ func (s *storm) nextProfile(p *person) {
 			case 0:
 				i.Bad = i.Made + 1
 			case 1:
-				i.Stiff = i.Made + 1
+				if i.Stiff != i.New { // or it may be on its way into the core
+					i.Stiff = i.Made + 1
+				}
 			}
 		}
 	})
@@ -672,6 +674,9 @@ func (s *storm) watch(op, id string, err error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		p := s.people[id]
+		for _, w := range s.ops {
+			w.over = w.over || w.op == op // a retry is the same operation, and its time begins anew
+		}
 		s.ops = append(s.ops, &watched{op: op, id: id, at: time.Now(),
 			over: p != nil && time.Since(p.crashed) < crashBound}) // it may fail for this
 	}

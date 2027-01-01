@@ -497,7 +497,8 @@ func (w *worker) back(ctx context.Context, name, text string, why error) (string
 	}
 	if _, shut := w.gate.now(); !shut {
 		run, err := w.alive(ctx, p, w.core)
-		if err == nil && run.Config != "" && run.Config == w.conf {
+		// the same profile is not enough: a new one that is the same came with its own set of rules
+		if err == nil && run.Config != "" && run.Config == w.conf && w.inForce(ctx, p) == nil {
 			w.rested()
 			return text + stayed, nil
 		}
@@ -911,7 +912,7 @@ func (w *worker) patient(ctx context.Context, look func() error) error {
 // checkProfile checks what was loaded: the same core answers, with the stored rules, and reaches
 // the internet by name.
 func (w *worker) checkProfile(ctx context.Context, p *store.Engineer) error {
-	e, b := w.e, w.e.Backends
+	e := w.e
 	run, err := w.checked(ctx, p)
 	if err != nil {
 		return err
@@ -922,22 +923,28 @@ func (w *worker) checkProfile(ctx context.Context, p *store.Engineer) error {
 	if err := w.patient(ctx, func() error { return e.healthy(ctx, readLimit, p) }); err != nil {
 		return err
 	}
+	if err := w.inForce(ctx, p); err != nil {
+		return err
+	}
+	return w.patient(ctx, func() error { return w.exit(ctx, p) })
+}
+
+// inForce returns nil when the core has the stored rules.
+func (w *worker) inForce(ctx context.Context, p *store.Engineer) error {
+	e := w.e
 	personal, err := e.Store.LoadRules(w.id)
 	if err != nil {
 		return err
 	}
-	if err := w.patient(ctx, func() error {
+	return w.patient(ctx, func() error {
 		same, err := look(e, ctx, readLimit, "InForce", p.Alloc.Instance, func(ctx context.Context, want rules.Set) (bool, error) {
-			return b.Rules.InForce(ctx, p.Alloc, want)
+			return e.Backends.Rules.InForce(ctx, p.Alloc, want)
 		}, ruleSet(e.companyFor(w.id), personal.Rules))
 		if err == nil && !same {
 			err = refuse(http.StatusInternalServerError, "failed", "the core does not have the stored rules in force")
 		}
 		return err
-	}); err != nil {
-		return err
-	}
-	return w.patient(ctx, func() error { return w.exit(ctx, p) })
+	})
 }
 
 // exit asks for the exit address. It is only for the page: a full disk is no reason to cut off.

@@ -174,8 +174,9 @@ var sharedKinds = []string{reloadAll, companyRules, officeAccess, controlSelect}
 
 func isShared(kind string) bool { return slices.Contains(sharedKinds, kind) }
 
+// appliesRules says that a kind puts rules into a core: whatever ends with an open network does.
 func appliesRules(kind string) bool {
-	return kind == reloadAll || kind == companyRules || slices.Contains(kinds[kind].steps, "apply_rules")
+	return kind == reloadAll || kind == companyRules || kinds[kind].serves
 }
 
 // running returns the operation that runs for an engineer, or the shared ones for "".

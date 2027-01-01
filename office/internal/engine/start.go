@@ -94,6 +94,7 @@ func midOperation(s *store.State) map[string]bool {
 	return out
 }
 
+// otherConfig is the one mismatch that a reload leaves when it is cut off.
 const otherConfig = "the instance runs another configuration"
 
 // reloading says that a reload of an engineer has begun and not ended.
