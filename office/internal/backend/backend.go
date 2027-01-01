@@ -43,7 +43,9 @@ type Instances interface {
 	Remove(ctx context.Context, a numbering.Alloc) error
 }
 
-// Network owns the engineer interfaces and the feature's own firewall table.
+// Network owns the engineer interfaces and the feature's own firewall table. What an
+// instance's core sends itself leaves from the router, not from the engineer's interface:
+// the filter must keep that away from private networks as well (see Rules).
 type Network interface {
 	// Ensure creates the VLAN interface, DHCP and filter. A new network is blocked; one that
 	// exists keeps being open or blocked.
@@ -90,6 +92,12 @@ type Profiles interface {
 }
 
 // Rules puts rules into a running instance.
+//
+// A personal rule may name any domain, and a domain can resolve to a private address. So
+// package rules cannot keep a rule from sending an engineer to the office network or the
+// router through their core. The implementation must: private, router, engineer and fake-IP
+// destinations are rejected ahead of every company and personal rule, for names too, and
+// Apply reads that back with the rest.
 type Rules interface {
 	// Apply replaces the company and personal rules, reads them back and checks DNS and
 	// traffic. After an error the daemon applies the previous set again.

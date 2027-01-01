@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +43,7 @@ type Verifier struct {
 	issuer, clientID string
 	client           *http.Client
 	now              func() time.Time
+	started          time.Time
 
 	mu      sync.Mutex
 	keys    oidc.KeySet
@@ -50,7 +52,7 @@ type Verifier struct {
 }
 
 func New(issuer, clientID string, now func() time.Time) *Verifier {
-	return &Verifier{issuer: issuer, clientID: clientID, now: now,
+	return &Verifier{issuer: issuer, clientID: clientID, now: now, started: now().Truncate(time.Second),
 		client: &http.Client{Timeout: 10 * time.Second}, used: map[[32]byte]time.Time{}}
 }
 
@@ -112,6 +114,28 @@ func (v *Verifier) keySet() (oidc.KeySet, *fetchFailure, error) {
 	return k, failed, nil
 }
 
+// reason says why the library refused a token. Its own text quotes the claims, which at this
+// point are whatever a stranger wrote.
+func reason(err error) string {
+	var expired *oidc.TokenExpiredError
+	if errors.As(err, &expired) {
+		return "it has expired"
+	}
+	for _, r := range [][2]string{
+		{"different provider", "the issuer is another one"},
+		{"expected audience", "the audience is another one"},
+		{"nbf", "it is not valid yet"},
+		{"verify signature", "the signature is wrong"},
+		{"algorithm", "the signing algorithm is not allowed"},
+		{"malformed", "it is malformed"},
+	} {
+		if strings.Contains(err.Error(), r[0]) {
+			return r[1]
+		}
+	}
+	return "it could not be checked"
+}
+
 // Verify checks signature, algorithm, issuer, audience, expiry and nonce, and that the
 // token has not been used before.
 func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error) {
@@ -136,7 +160,7 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 		if f := failed.get(); f != nil {
 			return Claims{}, fmt.Errorf("%w: %v", ErrUnavailable, f)
 		}
-		return invalid("%v", err)
+		return invalid("%s", reason(err))
 	}
 	if subtle.ConstantTimeCompare([]byte(tok.Nonce), []byte(nonce)) != 1 {
 		return invalid("the nonce is not the one of this sign-in")
@@ -148,6 +172,10 @@ func (v *Verifier) Verify(ctx context.Context, raw, nonce string) (Claims, error
 	}
 	if err := tok.Claims(&c); err != nil {
 		return invalid("the claims cannot be read")
+	}
+	// used is empty after a restart; a token from before it may have been used already
+	if tok.IssuedAt.Before(v.started) {
+		return invalid("it was issued before this service started")
 	}
 	if tok.Subject == "" {
 		return invalid("it has no subject")

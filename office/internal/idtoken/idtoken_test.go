@@ -135,13 +135,13 @@ func TestVerify(t *testing.T) {
 		"signed by another key":    {other.sign(t, "RS256", claims(nil)), "n1", "signature"},
 		"claims changed":           {parts[0] + "." + b64(forged) + "." + parts[2], "n1", "signature"},
 		"signature removed":        {parts[0] + "." + parts[1] + ".", "n1", ""},
-		"wrong issuer":             {iss.sign(t, "RS256", claims(set("iss", other.URL))), "n1", "issued by a different provider"},
+		"wrong issuer":             {iss.sign(t, "RS256", claims(set("iss", other.URL))), "n1", "issuer"},
 		"wrong audience":           {iss.sign(t, "RS256", claims(set("aud", "wiki"))), "n1", "audience"},
 		"two audiences, no azp":    {iss.sign(t, "RS256", claims(set("aud", []string{"office", "wiki"}))), "n1", "another client"},
 		"issued to another client": {iss.sign(t, "RS256", claims(set("azp", "wiki"))), "n1", "another client"},
 		"expired":                  {iss.sign(t, "RS256", claims(set("exp", now.Add(-time.Second).Unix()))), "n1", "expired"},
 		"no expiry":                {iss.sign(t, "RS256", claims(del("exp"))), "n1", "expired"},
-		"not valid yet":            {iss.sign(t, "RS256", claims(set("nbf", now.Add(time.Hour).Unix()))), "n1", "before the nbf"},
+		"not valid yet":            {iss.sign(t, "RS256", claims(set("nbf", now.Add(time.Hour).Unix()))), "n1", "not valid yet"},
 		"wrong nonce":              {good, "n2", "nonce"},
 		"no nonce in the token":    {iss.sign(t, "RS256", claims(del("nonce"))), "n1", "nonce"},
 		"no nonce given":           {iss.sign(t, "RS256", claims(set("nonce", ""))), "", "nonce"},
@@ -165,6 +165,9 @@ func TestVerify(t *testing.T) {
 			if !errors.Is(err, ErrInvalid) || got != (Claims{}) {
 				t.Fatalf("got %+v, %v; want a refusal", got, err)
 			}
+			if strings.Contains(err.Error(), other.URL) || strings.Contains(err.Error(), "wiki") {
+				t.Errorf("the refusal quotes an unverified token: %v", err)
+			}
 			if !strings.Contains(err.Error(), c.reason) {
 				t.Errorf("refused for another reason: %v; want %q", err, c.reason)
 			}
@@ -178,6 +181,12 @@ func TestVerify(t *testing.T) {
 		}
 		if _, err := v.Verify(context.Background(), good, "n1"); !errors.Is(err, ErrInvalid) {
 			t.Errorf("used twice: %v", err)
+		}
+	})
+	t.Run("not again after a restart", func(t *testing.T) {
+		v := New(iss.URL, "office", func() time.Time { return now.Add(time.Minute) })
+		if _, err := v.Verify(context.Background(), good, "n1"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("a token from before the start was accepted: %v", err)
 		}
 	})
 	t.Run("issuer down", func(t *testing.T) {

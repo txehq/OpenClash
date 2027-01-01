@@ -290,10 +290,16 @@ func (e *Engine) SignIn(c idtoken.Claims) (handle string, expires time.Time, err
 		return nil
 	}
 	found = match(e.Store.Get())
-	if found == nil && c.EmailVerified && c.Email != "" {
+	// the form is checked before the case is folded: folding turns some other letters into ASCII
+	mail := c.Email
+	if strings.IndexFunc(mail, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+		mail = ""
+	}
+	mail = strings.ToLower(mail)
+	if found == nil && c.EmailVerified && email.MatchString(mail) {
 		err = e.Store.Update(func(s *store.State) error {
 			for _, eng := range s.Engineers {
-				if eng.Subject == "" && eng.State != store.Deleting && eng.Email == strings.ToLower(c.Email) {
+				if eng.Subject == "" && eng.State != store.Deleting && eng.Email == mail {
 					eng.Issuer, eng.Subject = c.Issuer, c.Subject
 					return nil
 				}

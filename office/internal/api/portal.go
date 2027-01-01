@@ -40,9 +40,12 @@ func Portal(e *engine.Engine, v Verifier) http.Handler {
 			if err := read(r, &in); err != nil {
 				return nil, err
 			}
+			if len(in.Token) > 16<<10 || len(in.Nonce) > 256 {
+				return nil, badRequest("", "the sign-in is too large")
+			}
 			claims, err := v.Verify(r.Context(), in.Token, in.Nonce)
 			if err != nil {
-				e.Logger.Warn("sign-in refused", "reason", secret.Scrub(err.Error(), secret.Text(in.Token), secret.Text(in.Nonce)))
+				e.Logger.Warn("sign-in refused", "reason", scrub(err.Error())) // idtoken quotes nothing of the token
 				if errors.Is(err, idtoken.ErrUnavailable) {
 					return nil, &engine.Error{Status: http.StatusServiceUnavailable, Code: "sign_in_unavailable",
 						Message: "the sign-in service cannot be reached; your network keeps working"}

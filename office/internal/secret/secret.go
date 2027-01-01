@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -25,7 +26,7 @@ func (t Text) LogValue() slog.Value       { return slog.StringValue(Hidden) }
 func (t Text) Format(s fmt.State, _ rune) { _, _ = s.Write([]byte(Hidden)) }
 
 var (
-	links  = regexp.MustCompile(`(?i)[a-z][a-z0-9+.\-]*:(?://|\\/\\/|%2f%2f)[^\s"'<>]+`)
+	links  = regexp.MustCompile(`(?i)[a-z][a-z0-9+.\-]*(?::|%3a)(?://|\\/\\/|%2f%2f)[^\s"'<>]+`)
 	tokens = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-]*\.?[A-Za-z0-9_\-]*`)
 )
 
@@ -33,6 +34,7 @@ var (
 // logged or shown. For a secret that is a link, its path and query are removed on their
 // own too: an HTTP client may print them without the host.
 func Scrub(s string, known ...Text) string {
+	var find []string
 	for _, k := range known {
 		v := k.Reveal()
 		if v == "" {
@@ -55,9 +57,16 @@ func Scrub(s string, known ...Text) string {
 		}
 		for _, p := range parts {
 			if len(p) >= 6 || p == v {
-				s = strings.ReplaceAll(s, p, Hidden)
+				find = append(find, p)
 			}
 		}
 	}
+	// in one pass, longest first: what was put in is not searched again
+	slices.SortFunc(find, func(a, b string) int { return len(b) - len(a) })
+	var pairs []string
+	for _, p := range slices.Compact(find) {
+		pairs = append(pairs, p, Hidden)
+	}
+	s = strings.NewReplacer(pairs...).Replace(s)
 	return tokens.ReplaceAllString(links.ReplaceAllString(s, "<link>"), "<token>")
 }

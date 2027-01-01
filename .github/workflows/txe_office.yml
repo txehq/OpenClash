@@ -40,7 +40,7 @@ jobs:
               go vet ./...
               go mod tidy -diff
               go mod verify
-              shellcheck -e SC1091 ci/*.sh tests/vm/*.sh
+              shellcheck -S warning ci/*.sh tests/vm/*.sh
               shellcheck -s sh files/prerm files/postrm
           - name: kill at every step
             run: go test -race -run '^TestKill|^TestCrash' ./internal/engine

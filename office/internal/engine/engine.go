@@ -74,6 +74,9 @@ type Engine struct {
 	locks  locks
 	heavy  chan struct{}
 
+	// RetryEvery is the pause before a failed reconciliation runs again.
+	RetryEvery time.Duration
+
 	// Hook is called at each step; the crash tests end the process in it.
 	Hook func(point string)
 }
@@ -81,7 +84,7 @@ type Engine struct {
 func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
-		heavy: make(chan struct{}, atOnce), Hook: func(string) {}}
+		heavy: make(chan struct{}, atOnce), RetryEvery: time.Minute, Hook: func(string) {}}
 }
 
 // again marks the steps of a retry or a recovery as not done. An operation that ends with an
@@ -124,6 +127,9 @@ func (e *Engine) Start() error {
 		if e.ctx.Err() != nil || len(e.Backends.Missing()) > 0 {
 			return
 		}
+		if err := e.storedAccess(e.ctx); err != nil {
+			e.Logger.Error("the office allow-list could not be set", "error", e.scrub(err.Error()))
+		}
 		for id, eng := range e.Store.Get().Engineers {
 			kind := map[string]string{store.Online: "reconcile", store.Stopped: "keep_blocked", store.Suspended: "keep_blocked"}[eng.State]
 			if kind == "" {
@@ -135,6 +141,31 @@ func (e *Engine) Start() error {
 		}
 	}()
 	return nil
+}
+
+// reconcileLater repeats a failed reconciliation: after a reboot the internet connection may
+// come up later than this service. It gives way to anything else that happened meanwhile.
+func (e *Engine) reconcileLater(engineer string) {
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		for {
+			select {
+			case <-time.After(e.RetryEvery):
+			case <-e.ctx.Done():
+				return
+			}
+			p := eng(e, engineer)
+			if p == nil || p.State != store.Online || !strings.HasPrefix(p.Fault, "reconcile ") {
+				return
+			}
+			_, err := e.Begin(engineer, "reconcile", "system", nil)
+			var busy *Error
+			if err == nil || !errors.As(err, &busy) || busy.Code != "busy" {
+				return // when it fails again, it comes back here by itself
+			}
+		}
+	}()
 }
 
 // Close stops after the current step; the journal continues at the next Start.
@@ -224,7 +255,7 @@ var kinds = map[string]kind{
 	"reload": {from: []string{store.Online}, serves: true,
 		steps: []string{"refresh_profile", "block", "reload_instance", "apply_rules", "follow", "check_exit", "open_network"}},
 	"reconcile": {from: []string{store.Online}, serves: true, quiet: true,
-		steps: []string{"create_network", "start_instance", "apply_rules", "follow", "open_network"}},
+		steps: []string{"create_network", "start_instance", "apply_rules", "follow", "check_exit", "open_network"}},
 	"keep_blocked": {from: []string{store.Stopped, store.Suspended}, quiet: true,
 		steps: []string{"create_network", "block"}},
 	"stop": {from: []string{store.Online}, during: store.Stopped, takesOver: true,
@@ -436,6 +467,7 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 	if !ok {
 		return "", refuse(http.StatusNotFound, "not_found", "there is no such engineer")
 	}
+	// what is retried is decided again below, in the write that accepts it
 	last := s.Ops[eng.LastOp]
 	if last == nil || last.State == store.Done {
 		switch {
@@ -455,8 +487,9 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 		return "", err
 	}
 	err := e.Store.Update(func(s *store.State) error {
-		op := s.Ops[last.ID]
-		if op == nil || len(running(s, engineer)) > 0 || op.State == store.Running {
+		op, now := s.Ops[last.ID], s.Engineers[engineer]
+		if op == nil || now == nil || now.LastOp != last.ID || len(running(s, engineer)) > 0 ||
+			op.State != store.Failed && op.State != store.Blocked {
 			return refuse(http.StatusConflict, "busy", "another change of this engineer is running")
 		}
 		if err := conflict(s, op.Kind); err != nil {
@@ -565,6 +598,9 @@ func (e *Engine) run(id string) {
 			}
 			text := e.explain(err, "operation", op.Kind, "step", st.Name, "engineer", op.Engineer)
 			giveUp()
+			if k.during != "" {
+				text += e.cutOff(eng(e, op.Engineer), k.during != store.Stopped)
+			}
 			e.finish(id, func(s *store.State, o *store.Op) {
 				o.Steps[i].State, o.Steps[i].Message = store.Failed, text
 				o.State = store.Failed
@@ -575,6 +611,9 @@ func (e *Engine) run(id string) {
 					eng.Fault = op.Kind + " failed at " + st.Name
 				}
 			})
+			if op.Kind == "reconcile" {
+				e.reconcileLater(op.Engineer)
+			}
 			return
 		}
 		if i == len(op.Steps)-1 {
@@ -607,6 +646,32 @@ func (e *Engine) run(id string) {
 	}
 }
 
+func eng(e *Engine, id string) *store.Engineer { return e.Store.Get().Engineers[id] }
+
+// cutOff is for a stop, suspend or delete that failed: the person must be offline even when
+// one way of doing it does not work. It tries all of them and says when the network may
+// still be open.
+func (e *Engine) cutOff(eng *store.Engineer, wifi bool) string {
+	if eng == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), stepTimeout)
+	defer cancel()
+	blocked := e.Backends.Network.Block(ctx, eng.Alloc)
+	stopped := e.Backends.Instances.Stop(ctx, eng.Alloc)
+	var off error
+	if wifi {
+		off = e.Backends.WiFi.Disable(ctx, backend.WiFiUser{ID: eng.ID, Name: eng.Name, VLAN: eng.Alloc.VLAN, Password: eng.WiFiPassword})
+	}
+	if err := errors.Join(blocked, stopped, off); err != nil {
+		e.Logger.Error("not cut off completely", "engineer", eng.ID, "error", e.scrub(err.Error()))
+	}
+	if blocked != nil && stopped != nil {
+		return "; the network may still be open: retry"
+	}
+	return ""
+}
+
 // closeAfter makes sure that an operation that did not get to its end leaves no open network.
 func (e *Engine) closeAfter(k kind, engineer string) {
 	eng := e.Store.Get().Engineers[engineer]
@@ -617,6 +682,9 @@ func (e *Engine) closeAfter(k kind, engineer string) {
 	defer cancel()
 	if err := e.Backends.Network.Block(ctx, eng.Alloc); err != nil {
 		e.Logger.Error("the network could not be blocked", "engineer", engineer, "error", e.scrub(err.Error()))
+		if err := e.Backends.Instances.Stop(ctx, eng.Alloc); err != nil {
+			e.Logger.Error("nor could the instance be stopped", "engineer", engineer, "error", e.scrub(err.Error()))
+		}
 	}
 }
 

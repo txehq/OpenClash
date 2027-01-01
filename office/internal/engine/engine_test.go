@@ -3,6 +3,7 @@ package engine_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -908,5 +909,152 @@ func TestNoSecretGetsOut(t *testing.T) {
 	}
 	if !strings.Contains(r.log.String(), secret.Hidden) {
 		t.Error("the failure was not logged at all")
+	}
+}
+
+// When the firewall cannot be changed, a stop, suspend or delete still cuts the person off
+// by every other means: a stopped core has no way to the internet.
+func TestFailedBlockStillCutsOff(t *testing.T) {
+	for _, kind := range []string{"stop", "suspend", "delete"} {
+		r := open(t, t.TempDir(), true)
+		id := r.create("Alex", false)
+		a := r.st.Get().Engineers[id].Alloc
+		r.fail("Network.Block", "nft does not answer")
+		op := r.do(id, kind)
+		o := r.wait(op)
+		if o.State != store.Blocked && o.State != store.Failed || !strings.Contains(o.Steps[0].Message, "nft does not answer") {
+			t.Errorf("%s: %+v", kind, o)
+		}
+		r.router.Edit(func(w *fake.World) {
+			if w.Instances[a.Instance].Running {
+				t.Errorf("%s: the block failed and the core still runs", kind)
+			}
+			if w.WiFi[id].Enabled != (kind == "stop") {
+				t.Errorf("%s: Wi-Fi enabled = %v", kind, w.WiFi[id].Enabled)
+			}
+		})
+		r.fail("Network.Block", "")
+		if _, err := r.e.Retry(id, "admin"); err != nil {
+			t.Fatal(err)
+		}
+		r.want(op, store.Done)
+		r.consistent()
+	}
+}
+
+// After a restart nobody's network opens before their exit is checked again, and a check
+// that fails is repeated until it passes.
+func TestReconcileChecksTheExit(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.close()
+	r = open(t, dir, false)
+	r.e.RetryEvery = 20 * time.Millisecond
+	r.fail("Profiles.ExitIP", "no answer")
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); r.st.Get().Engineers[id].Fault == ""; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the network opened without an exit check")
+		}
+	}
+	if r.openNet(id) {
+		t.Error("the network is open although the exit check failed")
+	}
+	r.fail("Profiles.ExitIP", "")
+	for end := time.Now().Add(5 * time.Second); r.st.Get().Engineers[id].Fault != "" || !r.openNet(id); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("not repeated: %+v", r.st.Get().Engineers[id])
+		}
+	}
+}
+
+// A retry decides on what is true when it is accepted: it must not open the network of a
+// person who was suspended a moment before.
+func TestRetryAgainstSuspend(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	for range 40 {
+		r.want(r.do(id, "stop"), store.Done)
+		r.fail("Instances.Start", "no")
+		r.want(r.do(id, "start"), store.Failed)
+		r.fail("Instances.Start", "")
+		done := make(chan struct{})
+		go func() { defer close(done); _, _ = r.e.Retry(id, "admin") }()
+		for {
+			if _, err := r.e.Begin(id, "suspend", "admin", nil); err == nil {
+				break
+			}
+		}
+		<-done
+		r.idle()
+		if eng := r.st.Get().Engineers[id]; eng.State != store.Suspended || r.openNet(id) {
+			t.Fatalf("state %s, network open %v", eng.State, r.openNet(id))
+		}
+		r.want(r.do(id, "resume"), store.Done)
+	}
+}
+
+// An allow-list that could not be set gives way to the stored one, or to none; a restart
+// sets the stored one again.
+func TestFailedAccessListIsTakenBack(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	list := func(a string) store.OfficeAccess {
+		return store.OfficeAccess{Rev: r.st.Get().Access.Rev, Rules: []backend.AccessRule{{Address: a, Protocol: "tcp", Port: 443}}}
+	}
+	set := func(a, state string) *store.Op {
+		op, err := r.e.SetOfficeAccess("admin", list(a))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.want(op, state)
+	}
+	inForce := func() (out string) {
+		r.router.Edit(func(w *fake.World) {
+			for _, x := range w.Access {
+				out += x.Address
+			}
+		})
+		return out
+	}
+	set("192.0.2.10", store.Done)
+	// it writes half and then fails
+	r.router.Edit(func(w *fake.World) { w.Access = list("192.0.2.66").Rules })
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, _ int) (err error) {
+		if call == "Network.SetOfficeAccess" {
+			once.Do(func() { err = errors.New("nft does not answer") })
+		}
+		return err
+	}
+	set("192.0.2.66", store.Failed)
+	if got := inForce(); got != "192.0.2.10" {
+		t.Errorf("after a failure the list in force is %q", got)
+	}
+	r.idle()
+	r.close()
+	r = open(t, dir, false)
+	r.router.Edit(func(w *fake.World) { w.Access = nil })
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(3 * time.Second); inForce() != "192.0.2.10"; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("after a restart the list in force is %q", inForce())
+		}
+	}
+}
+
+// U+212A, the Kelvin sign, becomes an ASCII k in lower case: another mailbox.
+func TestLookalikeEmailBindsNobody(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Kim", false)
+	_, _, err := r.e.SignIn(idtoken.Claims{Issuer: "https://id.example.com", Subject: "x", Email: "\u212aim@example.com", EmailVerified: true})
+	wantCode(t, err, "no_profile")
+	if r.st.Get().Engineers[id].Subject != "" {
+		t.Error("the account was bound")
 	}
 }

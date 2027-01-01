@@ -79,6 +79,14 @@ func (r reply) code() string {
 	return c
 }
 
+// Before the sign-in nobody is known: what a stranger sends must stay small in the log.
+func TestStrangerCannotFillTheLog(t *testing.T) {
+	r := newRig(t)
+	long := strings.Repeat("e", 300)
+	r.want(r.send(r.portal, "POST", "/v1/session", `{"id_token":"x","nonce":"`+long+`"}`), 400, "bad_request")
+	r.want(r.send(r.portal, "POST", "/v1/session", `{"id_token":"`+strings.Repeat("e", 17<<10)+`","nonce":"n"}`), 400, "bad_request")
+}
+
 func (r *rig) send(h http.Handler, method, target, body string, header ...string) reply {
 	r.t.Helper()
 	var in io.Reader

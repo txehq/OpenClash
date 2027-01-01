@@ -137,6 +137,9 @@ func (e *Engine) runShared(op *store.Op) {
 			return
 		}
 	}
+	if op.Kind == officeAccess && failed {
+		e.restoreAccess()
+	}
 	e.finish(op.ID, func(s *store.State, o *store.Op) {
 		o.State = store.Done
 		if failed {
@@ -241,6 +244,27 @@ func (e *Engine) setFault(engineer, fault string) {
 	})
 	if err != nil {
 		e.Logger.Error("the state could not be written", "error", e.scrub(err.Error()))
+	}
+}
+
+func (e *Engine) storedAccess(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	return e.Backends.Network.SetOfficeAccess(ctx, e.Store.Get().Access.Rules)
+}
+
+// restoreAccess puts the stored allow-list back after another could not be set. When that
+// fails too nobody knows which one is in force, so it tries to have none.
+func (e *Engine) restoreAccess() {
+	err := e.storedAccess(context.WithoutCancel(e.ctx))
+	if err == nil {
+		return
+	}
+	e.Logger.Error("the last office allow-list could not be restored", "error", e.scrub(err.Error()))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), stepTimeout)
+	defer cancel()
+	if err := e.Backends.Network.SetOfficeAccess(ctx, nil); err != nil {
+		e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(err.Error()))
 	}
 }
 

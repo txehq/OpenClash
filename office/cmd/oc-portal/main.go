@@ -18,11 +18,18 @@ import (
 	"time"
 )
 
+const prSetNoNewPrivs = 38 // linux/prctl.h
+
 func main() {
 	run := flag.String("run", "/var/run/oc-office", "directory of the sockets")
 	state := flag.String("state", "/etc/oc-office", "state directory, which must be out of reach")
 	once := flag.Bool("check", false, "check the boundary and exit")
 	flag.Parse()
+	// procd sets this only for services in a jail. The process can set it for itself, for good.
+	if _, _, e := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); e != 0 {
+		fmt.Fprintln(os.Stderr, "oc-portal: no_new_privs:", e)
+		os.Exit(1)
+	}
 	err := check(*run, *state)
 	for i := 0; err != nil && !*once && i < 20; i++ { // the daemon may still be starting
 		time.Sleep(500 * time.Millisecond)

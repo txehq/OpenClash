@@ -63,14 +63,25 @@ echo "== boot"
 net_up
 cp --sparse=always /state/base/owrt-stock.img "$IMG"
 boot "$IMG" || { echo "FAIL boot"; exit 1; }
-for i in $(seq 1 60); do vm "grep -q 'OpenClash Start Successful' /tmp/openclash.log" 2>/dev/null && break; sleep 1; done
-for i in $(seq 1 30); do client-test.sh ocA 7874 up 2>/dev/null | grep -q 'exit=127.0.0.2' && break; sleep 1; done
+for _ in $(seq 1 60); do vm "grep -q 'OpenClash Start Successful' /tmp/openclash.log" 2>/dev/null && break; sleep 1; done
+for _ in $(seq 1 30); do client-test.sh ocA 7874 up 2>/dev/null | grep -q 'exit=127.0.0.2' && break; sleep 1; done
 check "instance 1 serves before the test" bash -c 'client-test.sh ocA 7874 up | grep exit=127.0.0.2'
+# Instance 1 rebuilds its firewall rules for a while after its start, and the WAN gets an IPv6
+# address late. Wait until the router has been the same for 15 seconds.
+settled=0
+snapshot /work/s1
+for _ in $(seq 1 12); do
+   sleep 15; snapshot /work/s2
+   same /work/s1 /work/s2 >/dev/null && { settled=1; break; }
+   mv /work/s2 /work/s1
+done
+check "the router is at rest before the test" [ "$settled" = 1 ]
 rm -f /tmp/office-cont.json*
 ip netns exec ocA python3 /src/multi-instance/host/cont.py 10.0.0.1 7874 /tmp/office-cont.json > /work/cont.log 2>&1 &
 vm "cat > /tmp/office.ipk" < "$PKG"
 vm "cat > /tmp/oc-officed-fake; chmod 755 /tmp/oc-officed-fake" < "$FAKE"
-sleep 5
+sleep 8
+check "the flows run" flows
 snapshot /work/before
 
 echo "== install"
@@ -90,14 +101,22 @@ check "it refuses to set anyone up" has '"not_ready"' "echo https://sub.example.
 check "admin.sock is root's, 0600" has "srw------- root root" "ls -l /var/run/oc-office/admin.sock | awk '{print \$1, \$3, \$4}'"
 check "portal.sock is ocportal's group, 0660" has "srw-rw---- root ocportal" "ls -l /var/run/oc-office/portal.sock | awk '{print \$1, \$3, \$4}'"
 check "the state directory is 0700" has "drwx------ root root" "ls -ld /etc/oc-office | awk '{print \$1, \$3, \$4}'"
-check "the portal runs as ocportal" vm '[ "$(stat -c %U /proc/$(pidof oc-portal))" = ocportal ]'
+check "the portal runs as ocportal" has "ocportal ocportal" "ls -ld /proc/\$(pidof oc-portal) | awk '{print \$3, \$4}'"
 check "the portal cannot gain privileges" has "NoNewPrivs:	1" "cat /proc/\$(pidof oc-portal)/status"
-# start-stop-daemon runs a command as ocportal: BusyBox has no su for a user without a shell
-as_portal() { echo "start-stop-daemon -S -c ocportal:ocportal -x $1 -- $2"; }
-check "ocportal reaches the portal socket only" vm "$(as_portal /usr/sbin/oc-portal -check)"
-check "ocportal cannot use the admin socket" refused "$(as_portal /usr/sbin/oc-office engineers)"
-check "ocportal cannot read the state or LuCI's sessions" refused "$(as_portal /bin/cat /etc/oc-office/state.json)"
-check "nobody else can open the portal socket" refused "start-stop-daemon -S -c nobody:nogroup -x /usr/bin/curl -- -sf --unix-socket /var/run/oc-office/portal.sock http://x/v1/me -o /dev/null -w '%{http_code}' | grep 401"
+# BusyBox has no su for a user without a shell. start-stop-daemon can change the user, but does
+# nothing when the same program file already runs, so it gets copies.
+vm "mkdir -p /tmp/as && cp /usr/sbin/oc-portal /usr/sbin/oc-office /usr/bin/curl /tmp/as/ && cp /bin/busybox /tmp/as/busybox && chmod -R 755 /tmp/as"
+as() { echo "start-stop-daemon -S -c $1 -x /tmp/as/$2 -- $3"; }
+me="-s --unix-socket /var/run/oc-office/portal.sock http://x/v1/me -o /dev/null -w '%{http_code}'"
+check "control: this way of running as ocportal works" has "ocportal" "$(as ocportal:ocportal busybox 'id -un')"
+check "control: and can read a public file" has "ocportal:" "$(as ocportal:ocportal busybox 'cat /etc/passwd')"
+check "control: and as nobody" has "nobody" "$(as nobody:nogroup busybox 'id -un')"
+check "ocportal reaches the portal socket only" vm "$(as ocportal:ocportal oc-portal -check)"
+check "ocportal is answered 401 there without a session" has 401 "$(as ocportal:ocportal curl "$me")"
+check "ocportal cannot use the admin socket" has "permission denied" "$(as ocportal:ocportal oc-office engineers) 2>&1"
+check "ocportal cannot read the state" has "Permission denied" "$(as ocportal:ocportal busybox 'cat /etc/oc-office/state.json') 2>&1"
+check "ocportal cannot read the office settings" has "Permission denied" "$(as ocportal:ocportal busybox 'cat /etc/config/oc-office') 2>&1"
+check "nobody else can open the portal socket" has 000 "$(as nobody:nogroup curl "$me")"
 check "the portal check refuses to run as root" refused "oc-portal -check"
 snapshot /work/on
 check "turning it on changes nothing else" bash -c "diff <(sed '/^== uci/,/^== users/d' /work/installed) <(sed '/^== uci/,/^== users/d' /work/on) | grep '^[<>]' | grep -vE '/etc/(config/oc-office|oc-office/)' | { ! grep .; }"
@@ -119,9 +138,9 @@ vm "ip route del 10.40.2.0/25 dev eth0 table 77; ip rule add fwmark 0x4002 looku
 check "a policy rule's mark is refused" has 'mark 0x4002 is used by a policy rule' "oc-office preflight"
 vm "ip rule del fwmark 0x4002 lookup 77; nft add table inet octest; nft add chain inet octest c; nft add rule inet octest c meta mark set 0x4002"
 check "a firewall rule's mark is refused" has 'mark 0x4002 is used by a firewall rule' "oc-office preflight"
-vm "nft delete table inet octest; (nc -l -p 20020 >/dev/null 2>&1 &) ; sleep 1"
+vm "nft delete table inet octest; uhttpd -p 127.0.0.1:20020 -h /www; sleep 1"
 check "an open port is refused" has 'port 20020 is used by a running program' "oc-office preflight"
-vm "killall nc; cp /etc/config/openclash /etc/config/openclash_2"
+vm "kill \$(netstat -lntp | sed -n 's#.*:20020 .* \([0-9]*\)/.*#\1#p'); cp /etc/config/openclash /etc/config/openclash_2"
 check "a later instance 2 takes its fake-IP range" has 'OpenClash instance 2 uses 198.19.0.0/19' "oc-office preflight"
 vm "rm /etc/config/openclash_2"
 check "then nothing but the missing sign-in is left" vm "oc-office preflight | grep -c '\"message\"' | grep -qx 1 && oc-office preflight | grep -q 'nobody can sign in'"
@@ -135,9 +154,16 @@ check "no secret in the system log, the 90-day log or an answer" refused "{ logr
 vm "cp /tmp/oc-officed.real /usr/sbin/oc-officed; md5sum /etc/oc-office/state.json | cut -c1-32 > /tmp/state.md5; /etc/init.d/oc-office stop; sleep 1; md5sum /etc/oc-office/state.json | cut -c1-32 > /tmp/state.md5"
 check "removal is refused while engineers' networks could not be taken down" refused "opkg remove openclash-office"
 check "and everything is still there" vm "[ -x /usr/sbin/oc-officed ] && grep -q ocportal /etc/passwd && [ \"\$(md5sum /etc/oc-office/state.json | cut -c1-32)\" = \"\$(cat /tmp/state.md5)\" ]"
-vm "opkg install --force-reinstall /tmp/office.ipk" > /work/reinstall.log 2>&1
-check "a reinstall keeps the state and the settings" vm "[ \"\$(uci get oc-office.office.enabled)\" = 1 ] && grep -q blake /etc/oc-office/state.json && grep -q ocportal /etc/passwd"
-check "and the portal's user can still reach its socket" until_ok 15 "$(as_portal /usr/sbin/oc-portal -check)"
+# the same package as the next version
+mkdir -p /work/up/c && tar -xzf "$PKG" -C /work/up && tar -xzf /work/up/control.tar.gz -C /work/up/c &&
+   sed -i 's/^Version: .*/Version: 99.0.0-r1/' /work/up/c/control && tar -C /work/up/c -czf /work/up/control.tar.gz . &&
+   tar -C /work/up -czf /work/office-next.ipk ./debian-binary ./data.tar.gz ./control.tar.gz
+vm "cat > /tmp/next.ipk" < /work/office-next.ipk
+vm "/etc/init.d/oc-office start; sleep 1; opkg install /tmp/next.ipk" > /work/upgrade.log 2>&1
+check "an upgrade is installed" has 99.0.0-r1 "opkg status openclash-office"
+check "it keeps the state, the settings and the user" vm "[ \"\$(uci get oc-office.office.enabled)\" = 1 ] && grep -q blake /etc/oc-office/state.json && grep -q ^ocportal: /etc/passwd && [ \"\$(md5sum /etc/oc-office/state.json | cut -c1-32)\" = \"\$(cat /tmp/state.md5)\" ]"
+check "the new version runs" until_ok 15 "oc-office engineers | grep -q blake"
+check "and the portal's user can still reach its socket" until_ok 15 "$(as ocportal:ocportal oc-portal -check)"
 
 echo "== remove"
 vm '/etc/init.d/oc-office stop; sleep 1; cp /usr/sbin/oc-officed /tmp/oc-officed.real

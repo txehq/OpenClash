@@ -20,7 +20,6 @@ start_service() {
 	procd_set_param command /usr/sbin/oc-portal
 	procd_set_param user ocportal
 	procd_set_param group ocportal
-	procd_set_param no_new_privs 1
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
 	procd_close_instance

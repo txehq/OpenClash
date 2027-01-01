@@ -91,13 +91,18 @@ have undone the earlier ones.
 - A profile comes from a subscription link, one for each engineer. Only proxies, proxy groups and
   rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
   scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
-- The real exit address is checked before a network is opened.
+- The real exit address is checked before a network is opened, after a reboot too. There the check
+  is repeated every minute until it passes.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.
 - Rule types are `domain`, `domain_suffix` (the name and everything below it) and `ip_cidr`
   (IPv4). Targets are `proxy` (one main group of the profile) and `direct`. A personal range is
   /24 or smaller and may not cover private, router or engineer networks. A range matches
   addresses, not names that resolve into it.
+- A domain can resolve to a private address, which would let a rule lead an engineer through
+  their own core to the office network or the router. So destinations in private, router, engineer
+  and fake-IP ranges are rejected ahead of every rule, by resolved address, and the feature's
+  firewall table keeps the cores' own traffic away from them too. The allow-list is the only way.
 - A core can accept a broken rule list and drop its rules. So every apply validates, writes,
   applies, reads the rules back and compares, then checks DNS and traffic. A failure restores the
   last working version and says so. If that fails too, the network is blocked. Company rules are
@@ -113,7 +118,8 @@ have undone the earlier ones.
 - An administrator enters a work email. At the first sign-in a verified email that matches binds
   the profile to the issuer and subject of the token. From then on only these count.
 - The portal passes the ID token to `oc-officed`, which checks signature, algorithm (RS256 or
-  ES256), issuer, audience, expiry and nonce, and accepts each token once. It answers with a
+  ES256), issuer, audience, expiry and nonce, and accepts each token once, and none from before its own
+  start. It answers with a
   random session handle. Each later call carries the handle, and the daemon finds the engineer
   from it. The portal never names an engineer, so a portal that was taken over cannot pick
   another person.
@@ -182,6 +188,8 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
 - Delete: block traffic and close connections, end sessions, delete the Wi-Fi password, erase
   files, release the slot. A failed step leaves the person blocked and the slot reserved until a
   retry succeeds. The sign-in account and shared settings are never deleted.
+- When blocking the traffic fails, the core is still stopped and, for suspend and delete, the
+  Wi-Fi password still turned off.
 - These three do not wait for an operation that is running for the person: they cancel it.
 - What stays after a deletion is a log for 90 days: who, by whom, when, the action and its result.
   No link, password, rule or profile.
