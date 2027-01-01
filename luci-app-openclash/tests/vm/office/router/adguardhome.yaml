@@ -1,0 +1,34 @@
+# AdGuard Home of the made-up office (TXE-13741): test only, no account
+http:
+  address: 127.0.0.1:3000
+users: []
+dns:
+  bind_hosts:
+    - 0.0.0.0
+  port: 53
+  ratelimit: 0
+  cache_size: 0
+  upstream_dns:
+    - 127.0.0.1:5335
+    - '[/office.test/]127.0.0.1:5453'
+  bootstrap_dns:
+    - 203.0.113.210
+  use_private_ptr_resolvers: false
+querylog:
+  enabled: false
+statistics:
+  enabled: false
+filtering:
+  protection_enabled: true
+  filtering_enabled: true
+filters: []
+user_rules:
+  - '||ads.test^'
+clients:
+  runtime_sources:
+    whois: false
+    arp: false
+    rdns: false
+    dhcp: false
+    hosts: false
+schema_version: 29

@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""The internet of the made-up office (TXE-13741): in the test container only, no credentials.
+
+On the container's loopback, which the VM reaches through qemu's user network (office/inside/net-up.sh
+adds the addresses):
+  203.0.113.200      HTTP :80 answers "exit=<peer address>", TCP echo :7007, UDP echo :7008 answers
+                     "exit=<peer address> <data>"
+  203.0.113.210      DNS :53 (UDP, TCP) for the names in NAMES, NXDOMAIN for the rest
+  127.0.0.1:10801/2  SOCKS5 test exits exit-A and exit-B, which leave from 203.0.113.201 and .202
+A direct connection (past Clash) leaves from 203.0.113.193. The exits connect to 203.0.113.200
+only, and the container has no default route, so nothing leaves it.
+"""
+import os
+import socket
+import struct
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../inside"))
+from exits import pipe, recvn  # noqa: E402
+
+ORIGIN, RESOLVER = "203.0.113.200", "203.0.113.210"
+NAMES = {"whoami.test": ("203.0.113.200", "2001:db8:ffff::200"), "stream.test": ("203.0.113.200", None)}
+
+
+class Echo(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = ("exit=%s\n" % self.client_address[0]).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def listen(addr, port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((addr, port))
+    s.listen(256)
+    return s
+
+
+def serve(sock, fn, *args):
+    while True:
+        c, _ = sock.accept()
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        threading.Thread(target=fn, args=(c,) + args, daemon=True).start()
+
+
+def echo(c):
+    try:
+        while True:
+            d = c.recv(4096)
+            if not d:
+                break
+            c.sendall(d)
+    except OSError:
+        pass
+    finally:
+        c.close()
+
+
+def udp_echo(addr, port):
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind((addr, port))
+    while True:
+        d, peer = u.recvfrom(65536)
+        u.sendto(("exit=%s " % peer[0]).encode() + d, peer)
+
+
+def dns_answer(q):
+    i, labels = 12, []
+    while q[i]:
+        labels.append(q[i + 1:i + 1 + q[i]].decode("latin1").lower())
+        i += q[i] + 1
+    qtype, name = struct.unpack("!H", q[i + 1:i + 3])[0], ".".join(labels)
+    question, v = q[12:i + 5], NAMES.get(name)
+    data = b""
+    if v and qtype == 1:
+        data = socket.inet_aton(v[0])
+    elif v and qtype == 28 and v[1]:
+        data = socket.inet_pton(socket.AF_INET6, v[1])
+    rr = b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, 60, len(data)) + data if data else b""
+    return q[:2] + struct.pack("!HHHHH", 0x8580 if v else 0x8583, 1, 1 if rr else 0, 0, 0) + question + rr
+
+
+def dns_udp():
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind((RESOLVER, 53))
+    while True:
+        q, peer = u.recvfrom(4096)
+        try:
+            u.sendto(dns_answer(q), peer)
+        except (IndexError, struct.error):
+            pass
+
+
+def dns_tcp(c):
+    try:
+        while True:
+            a = dns_answer(recvn(c, struct.unpack("!H", recvn(c, 2))[0]))
+            c.sendall(struct.pack("!H", len(a)) + a)
+    except (OSError, IndexError, struct.error):
+        c.close()
+
+
+def socks(c, src):
+    try:
+        _, nm = recvn(c, 2)
+        recvn(c, nm)
+        c.sendall(b"\x05\x00")
+        _, cmd, _, atyp = recvn(c, 4)
+        host = {1: lambda: socket.inet_ntoa(recvn(c, 4)),
+                3: lambda: recvn(c, recvn(c, 1)[0]).decode(),
+                4: lambda: socket.inet_ntop(socket.AF_INET6, recvn(c, 16))}[atyp]()
+        port = struct.unpack("!H", recvn(c, 2))[0]
+        host = NAMES.get(host, (host,))[0]
+        if cmd == 3:
+            return socks_udp(c, src)
+        if cmd != 1 or host != ORIGIN:
+            c.sendall(b"\x05\x02\x00\x01" + b"\x00" * 6)
+            return c.close()
+        u = socket.socket()
+        u.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        u.bind((src, 0))
+        u.connect((host, port))
+        c.sendall(b"\x05\x00\x00\x01" + b"\x00" * 6)
+        threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+        pipe(u, c)
+    except (OSError, KeyError):
+        pass
+    c.close()
+
+
+def socks_udp(c, src):
+    near = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # slirp maps 10.0.2.2 to 127.0.0.1
+    near.bind(("127.0.0.1", 0))
+    far = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    far.bind((src, 0))
+    c.sendall(b"\x05\x00\x00\x01" + b"\x00" * 4 + struct.pack("!H", near.getsockname()[1]))
+    st = {}
+
+    def up():
+        while True:
+            try:
+                d, st["peer"] = near.recvfrom(65536)
+            except OSError:
+                return
+            if len(d) < 10 or d[2]:
+                continue
+            if d[3] == 1:
+                host, i = socket.inet_ntoa(d[4:8]), 8
+            elif d[3] == 3:
+                host, i = d[5:5 + d[4]].decode(), 5 + d[4]
+            else:
+                continue
+            host = NAMES.get(host, (host,))[0]
+            if host == ORIGIN:
+                st["head"] = d[:i + 2]
+                far.sendto(d[i + 2:], (host, struct.unpack("!H", d[i:i + 2])[0]))
+
+    def down():
+        while True:
+            try:
+                d, _ = far.recvfrom(65536)
+                near.sendto(st["head"] + d, st["peer"])
+            except OSError:
+                return
+
+    for f in (up, down):
+        threading.Thread(target=f, daemon=True).start()
+    try:
+        while c.recv(1024):
+            pass
+    except OSError:
+        pass
+    for s in (near, far, c):
+        # shutdown wakes the thread blocked in recvfrom; close alone does not
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        s.close()
+
+
+if __name__ == "__main__":
+    jobs = [(serve, listen("127.0.0.1", 10801), socks, "203.0.113.201"),
+            (serve, listen("127.0.0.1", 10802), socks, "203.0.113.202"),
+            (serve, listen(ORIGIN, 7007), echo), (udp_echo, ORIGIN, 7008),
+            (dns_udp,), (serve, listen(RESOLVER, 53), dns_tcp)]
+    for fn, *args in jobs:
+        threading.Thread(target=fn, args=args, daemon=True).start()
+    ThreadingHTTPServer((ORIGIN, 80), Echo).serve_forever()

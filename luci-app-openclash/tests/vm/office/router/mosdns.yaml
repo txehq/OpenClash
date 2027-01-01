@@ -1,0 +1,28 @@
+# mosdns of the made-up office (TXE-13741): everything to Clash's DNS, one name of its own, which
+# shows that queries pass here
+log:
+  level: error
+plugins:
+  - tag: own
+    type: hosts
+    args:
+      entries:
+        - "full:mosdns.test 192.0.2.53"
+  - tag: clash
+    type: forward
+    args:
+      upstreams:
+        - addr: "udp://127.0.0.1:7874"
+  - tag: main
+    type: sequence
+    args:
+      - exec: $own
+      - matches: has_resp
+        exec: accept
+      - exec: $clash
+  - tag: udp
+    type: udp_server
+    args: { entry: main, listen: "127.0.0.1:5335" }
+  - tag: tcp
+    type: tcp_server
+    args: { entry: main, listen: "127.0.0.1:5335" }

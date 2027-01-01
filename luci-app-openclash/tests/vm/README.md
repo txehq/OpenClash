@@ -92,3 +92,8 @@ To look at the dashboards in a browser: `run.sh --keep <package>` prints contain
 (`127.0.0.1:<port>` on remote-dev); `ssh -N -L 19090:127.0.0.1:<port> remote-dev`, then open
 `http://127.0.0.1:19090/ui/metacubexd/` and `/ui/zashboard/` (backend `127.0.0.1:19090`, secret
 from `uci get openclash.config.dashboard_password` on the VM). Then `docker rm -f` the three containers it named.
+
+## The office network
+
+`office-up.sh` and `office.sh` build a made-up office network on this VM and check that installing,
+using and removing the package changes nothing that existed: [office/README.md](office/README.md).

@@ -1,0 +1,15 @@
+# Downloads of the office network's VM (TXE-13741), on top of ../pins. Format: <sha256> <file> <url>
+# OpenWrt 24.10.3 packages, with the SHA256sum of the feed indexes on 2027-01-01
+670c82305c563f7d1fef42abb63489eee29003925e5cf5534bd8b9288e0d2825 adguardhome_0.107.57-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/adguardhome_0.107.57-r1_x86_64.ipk
+a9aecc3f7a2b7b977a59f7aa21f6d2b64f7305f434824b8dc403f7e269a798bb nginx-ssl_1.26.3-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/nginx-ssl_1.26.3-r2_x86_64.ipk
+a47be24da4f6ab5814f14ebbb773b27c3aa546fcbc9bde12874f09e9549334a3 nginx-ssl-util_1.7-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/nginx-ssl-util_1.7-r1_x86_64.ipk
+65aeef2eb0653ba77385d822866cd054b96d4bacfcb392c38773eac39aad49cc libopenssl3_3.0.22-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libopenssl3_3.0.22-r1_x86_64.ipk
+a46620d240f631da9db9ad3fa34620c82d9d0a8c34f06c5e0b244de6cfefc62a libpcre2_10.42-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libpcre2_10.42-r1_x86_64.ipk
+9b69d9c63eafd81b068ad4c8c89bd5173b9c8e859ca4814c064ff5873fe9b240 libxml2-16_2.14.5-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/libxml2-16_2.14.5-r2_x86_64.ipk
+52858ec6b27dfbd70663e678e08a37f1f18e09c1ee2256d50d302b26b92602f2 socat_1.8.1.3-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/socat_1.8.1.3-r1_x86_64.ipk
+8f019075cf76190ab47b05b1a8c2f96a84fe29e04f4d97e9a387d4e1e4036d06 kmod-veth_6.6.104-r1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/kmods/6.6.104-1-3505295dd1edf1c0eda57c9ce372bf57/kmod-veth_6.6.104-r1_x86_64.ipk
+66946f66a2acb12e5754b2e5920100ac922f4927a53f03bf4b35765c5a05d4f6 libstdcpp6_13.3.0-r4_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/targets/x86/64/packages/libstdcpp6_13.3.0-r4_x86_64.ipk
+# mosdns (not in the 24.10 feeds; its GitHub release digest)
+3abcc73080789eb1ccca78dab5049b85ac1e9b8f865ab60158a527b77cd72e85 mosdns-linux-amd64-v5.3.4.zip https://github.com/IrineSistiana/mosdns/releases/download/v5.3.4/mosdns-linux-amd64.zip
+# this fork's first release, the package of the first recorded run (its GitHub asset digest)
+3a0b1fcaabaaab6b519553cd313052755df0fa4224c9722fd244a37dc86bf1fc luci-app-openclash_0.48.002_p1_all.ipk https://github.com/txehq/OpenClash/releases/download/v0.48.002_p1/luci-app-openclash_0.48.002_p1_all.ipk
