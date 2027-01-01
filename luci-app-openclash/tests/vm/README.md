@@ -81,9 +81,9 @@ Three more containers on the same setup, in parallel; `above9.sh <package> <part
 
 | part | checks |
 |---|---|
-| above9 | hot install over stock, then `multi-instance/run-above9.sh` with instances 1, 2, 9, 10, 13, 20 and 21 running together (2 GiB VM): numbers, LuCI, refusals, settings, no catch-all, a full fw4 reload, a stop during it, removal of 2. Between them a client of each instance asks DNS and fetches a page: the fake-ip must be of its own instance's range and the page come through its own exit. Last a plain reinstall (backup and restore) and a reboot, each with every number unchanged |
+| above9 | hot install over stock, then `multi-instance/run-above9.sh` with instances 1, 2, 9, 10, 13, 20 and 21 running together (2 GiB VM): numbers, LuCI, refusals, settings, no catch-all, a full fw4 reload, a stop during it, one procd service per instance (again after the reboot), dnsmasq left alone, removal of 2. Between them a client of each instance asks DNS and fetches a page: the fake-ip must be of its own instance's range and the page come through its own exit. Last a plain reinstall (backup and restore) and a reboot, each with every number unchanged |
 | stock | hot install over stock, plain reinstall, reboot: instance 1 as before, the limit 9 |
-| p1 | stock to v0.48.002_p1 (pinned) with instances 1 and 2, then the same three steps with this package |
+| p1 | stock to v0.48.002_p1 (pinned) with instances 1 and 2, then the same three steps with this package, and one procd service per instance after the reboot |
 
 To look at the dashboards in a browser: `run.sh --keep <package>` prints container a's port
 (`127.0.0.1:<port>` on remote-dev); `ssh -N -L 19090:127.0.0.1:<port> remote-dev`, then open

@@ -670,6 +670,9 @@ function M.check(n, opts)
 		if #my_src == 0 then
 			err("instance %d has no source CIDRs; only instance 1 may serve every source", n)
 		end
+		if get(c, n, "enable_redirect_dns") == "1" then
+			err("instance %d: enable_redirect_dns is 1 (dnsmasq); an instance from %d up never changes dnsmasq, use 2 or 0", n, M.FIRST)
+		end
 		if not my_mark then err("instance %d: option instance_fwmark is missing or not a mark", n) end
 		if not my_table then err("instance %d: option instance_route_table is missing or not a route table", n) end
 	end

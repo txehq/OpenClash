@@ -194,6 +194,8 @@ o.description = translate("If DNS is abnormal after stopping the OpenClash, plea
 o.inputtitle = translate("Fix")
 o.inputstyle = "reload"
 o.write = function()
+	-- an instance from 10 up never touches dnsmasq (TXE-13739)
+	if oc_n > OCI.MAX then return end
 	uci:set("dhcp", "@dnsmasq[0]", "noresolv", "0")
 	uci:set("dhcp", "@dnsmasq[0]", "localuse", "1")
 	local resolv_file = uci:get("dhcp", "@dnsmasq[0]", "resolvfile")

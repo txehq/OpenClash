@@ -197,7 +197,7 @@ part_above9() {
    prep; hot_install
    a9 900 a01_default_limit a02_mixed a03_numbers a04_luci
    clients clients-of-seven 1 2 9 10 13 20 21
-   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload
+   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq
    clients clients-after-refusals 1 2 9 10 13 20 21
    a9 600 a08_remove_two
    clients clients-without-2 1 9 10 13 20 21
@@ -205,6 +205,7 @@ part_above9() {
    a9 120 a09_firewall
    clients clients-after-reinstall 1 9 10 13 20 21
    reboot_vm reboot 1 9 10 13 20 21
+   a9 300 a13_services
    a9 120 a09_firewall
    clients clients-after-reboot 1 9 10 13 20 21
 }
@@ -246,6 +247,7 @@ part_p1() {
    [ "$(vm "md5sum /etc/config/openclash_2")" = "$(tail -1 <<< "$uci1")" ] && result PASS p1-restored "UCI file of instance 2 restored byte for byte" || result FAIL p1-restored "openclash_2 changed"
    clients clients-after-reinstall 1 2
    reboot_vm reboot 1 2
+   a9 300 a13_services
    [ "$(vm "ip rule show | grep fwmark | sed 's/^[0-9]*://' | sort")" = "$(sed 's/^[0-9]*://' <<< "$rules" | sort)" ] && result PASS p1-marks "marks and tables as on p1 after the reboot" || result FAIL p1-marks "$(vm 'ip rule show | grep fwmark')"
    clients clients-after-reboot 1 2
 }

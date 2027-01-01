@@ -278,6 +278,7 @@ seven, in this order: http, socks, redir (`proxy_port`), mixed, DNS, tproxy, API
 * one of its ports already has a listener on the router, a routing rule uses its mark or
   table, its table holds a route this app did not put there, or its fake-ip range overlaps a
   route of the main table (a rule with an inverted mark, "not fwmark", is no clash);
+* (start only) it has `enable_redirect_dns=1`, which rewrites dnsmasq;
 * (start only) its source CIDR list is empty, has an entry wider than a /8, or overlaps another
   instance's.
 
@@ -287,6 +288,12 @@ instances from 10 up a pool of their own.
 
 An instance from 10 up never serves every source. Its rules always carry the source guard:
 with an empty list its source set is empty, so after a firewall reload it serves nobody.
+
+An instance from 10 up never restarts, reloads or rewrites dnsmasq. The domains of its China
+bypass list (`openclash_custom_chnroute_pass.list`), which work through dnsmasq on the other
+instances, therefore have no effect on it; addresses in the list do. Instances 2..9 restart
+dnsmasq at a start or stop only when they changed its configuration: with
+`enable_redirect_dns=1`, or with a bypass list file for it. Instance 1 always does, as upstream.
 
 #### Commands for another program
 

@@ -32,6 +32,8 @@ else
    DNSMASQ_CONF_DIR="/tmp/dnsmasq.d"
 fi
 DNSMASQ_CONF_DIR=${DNSMASQ_CONF_DIR%*/}
+# an instance from 10 up never touches dnsmasq (TXE-13739): what it writes for it stays here
+[ "$OC_INSTANCE" -lt 10 ] || DNSMASQ_CONF_DIR="/tmp/openclash${OC_SFX}_dnsmasq.d"
 }
 CLASH="${OC_ETC}/clash"
 CLASH_CONFIG="${OC_ETC}"
@@ -273,10 +275,23 @@ load_ip_route_pass() {
    fi
 }
 
+# what dnsmasq reads that an instance can change: its UCI config and this instance's files
+dnsmasq_state() {
+   { uci -q show dhcp; cat ${DNSMASQ_CONF_DIR}/dnsmasq_openclash${OC_SFX}_*.conf; } 2>/dev/null | md5sum
+}
+
 change_dnsmasq() {
+   if [ "$OC_INSTANCE" -ge 10 ]; then
+      # only its own nft sets; enable_redirect_dns=1 is refused at its start
+      load_ip_route_pass
+      return
+   fi
+
    if ! /etc/init.d/dnsmasq enabled; then
       return
    fi
+
+   local masq_state="$(dnsmasq_state)"
 
    # 区域绕过黑名单
    load_ip_route_pass
@@ -319,14 +334,23 @@ change_dnsmasq() {
 
    uci -q commit ${OC_UCI}
    uci -q commit dhcp
+   # instances 2..9 restart dnsmasq only when they changed something in it (TXE-13739)
+   [ -n "$OC_SFX" ] && [ "$1" != "1" ] && [ "$(dnsmasq_state)" = "$masq_state" ] && return
    /etc/init.d/dnsmasq restart
 } >/dev/null 2>&1
 
 revert_dnsmasq()
 {
+   if [ "$OC_INSTANCE" -ge 10 ]; then
+      rm -rf "$DNSMASQ_CONF_DIR"
+      return
+   fi
+
    if ! /etc/init.d/dnsmasq enabled; then
       return
    fi
+
+   local masq_state="$(dnsmasq_state)"
 
    redirect_dns=$(uci_get_config "redirect_dns")
    dnsmasq_server=$(uci_get_config "dnsmasq_server")
@@ -388,6 +412,8 @@ revert_dnsmasq()
 
    uci -q commit dhcp
    uci -q commit ${OC_UCI}
+
+   [ -n "$OC_SFX" ] && [ "$redirect_dns" != "1" ] && [ "$(dnsmasq_state)" = "$masq_state" ] && return
 
    masq_port=$(uci -q get dhcp.@dnsmasq[0].port)
    if [ "$(nslookup www.apple.com 127.0.0.1:${masq_port} >/dev/null 2>&1 || echo $?)" = "1" ]; then

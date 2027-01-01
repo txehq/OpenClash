@@ -12,9 +12,9 @@ NAME=$(basename "$1"); cp "$1" "$RUN/$NAME"; shift
 PARTS=${*:-above9 stock p1}
 echo "package: $NAME, sha256 $(sha256sum < "$RUN/$NAME" | cut -d' ' -f1); logs: $RUN"
 declare -A EXPECT=(
-   [above9]="hot-install a01_default_limit a02_mixed a03_numbers a04_luci clients-of-seven a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload clients-after-refusals a08_remove_two clients-without-2 reinstall a09_firewall clients-after-reinstall reboot clients-after-reboot"
+   [above9]="hot-install a01_default_limit a02_mixed a03_numbers a04_luci clients-of-seven a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq clients-after-refusals a08_remove_two clients-without-2 reinstall a09_firewall clients-after-reinstall reboot clients-after-reboot"
    [stock]="hot-install stock-unchanged default-limit reinstall reboot clients"
-   [p1]="hot-install p1-clients p1-unchanged clients-after-hot reinstall p1-restored clients-after-reinstall reboot p1-marks clients-after-reboot"
+   [p1]="hot-install p1-clients p1-unchanged clients-after-hot reinstall p1-restored clients-after-reinstall reboot a13_services p1-marks clients-after-reboot"
 )
 declare -A PID
 for p in $PARTS; do

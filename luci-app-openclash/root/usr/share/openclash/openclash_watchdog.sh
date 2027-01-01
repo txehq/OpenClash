@@ -413,7 +413,7 @@ fi
    fi
 
 ## DNS转发劫持
-   if [ "$enable_redirect_dns" = "1" ]; then
+   if [ "$enable_redirect_dns" = "1" ] && [ "$OC_INSTANCE" -lt 10 ]; then
       if [ -z "$(uci -q get dhcp.@dnsmasq[0].server |grep "$dns_port")" ] || [ ! -z "$(uci -q get dhcp.@dnsmasq[0].server |awk -F ' ' '{print $2}')" ]; then
          LOG_WATCHDOG "Force Reset DNS Hijack..."
          uci -q del dhcp.@dnsmasq[-1].server

@@ -361,6 +361,71 @@ a12_stop_mid_reload() {
    sh "$RS" check-ranges >/dev/null 2>&1 && pass "check-ranges matches" || fail "check-ranges: $(sh "$RS" check-ranges 2>&1 | head -2)"
 }
 
+services() { # every enabled instance runs exactly once, as its own procd service; prints what is wrong
+   local n s p total=0
+   for n in $(existing); do
+      [ "$(opt "$n" enable)" = 1 ] || continue
+      s="openclash$(sfx "$n")"
+      p=$(ubus call service list "{\"name\":\"$s\"}" | jsonfilter -e "@['$s'].instances['openclash'].pid")
+      [ -n "$p" ] && [ "$(core_pid "$n" | wc -w)" = 1 ] && [ "$p" = "$(core_pid "$n")" ] || echo "$n(service $s: '$p', cores of its home: '$(core_pid "$n")')"
+      total=$((total + 1))
+   done
+   s=$(pidof clash | wc -w)
+   [ "$s" = "$total" ] || echo "$s cores for $total enabled instances"
+}
+others() { local n; for n in $(existing); do [ "$n" = "$1" ] || echo "$n:$(core_pid "$n")"; done; }
+
+a13_services() {
+   T=a13
+   local n bad before
+   bad=$(services)
+   [ -z "$bad" ] && pass "each enabled instance runs once, under its own service: $(existing | tr '\n' ' ')" || fail "$(echo $bad)"
+   for n in $(existing); do
+      case "$n" in 1|2|9|20) ;; *) continue ;; esac
+      before=$(others "$n"); p=$(core_pid "$n")
+      restart_wait "$n"; wait_started "$n"
+      bad=$(services)
+      [ "$(others "$n")" = "$before" ] && [ -z "$bad" ] && [ "$(core_pid "$n")" != "$p" ] && pass "restart of $n leaves the others running" || fail "restart of $n: $(echo $bad) others before: $(echo $before) after: $(echo $(others "$n"))"
+   done
+}
+
+masq() { echo "$(pgrep dnsmasq | sort | tr '\n' ' ')$(uci show dhcp | md5sum | cut -c1-8) $(ls /tmp/dnsmasq*.d 2>/dev/null | grep -v '^/tmp' | sort | tr '\n' ' ')"; }
+a14_dnsmasq() {
+   # dnsmasq keeps its process and config through the whole life of an instance above 9, also
+   # with a China bypass list; instance 2 restarts it only when it changes it
+   T=a14
+   local m bad=""
+   m=$(masq); [ -n "$(pgrep dnsmasq)" ] || fail "no dnsmasq to test with"
+   same() { [ "$(masq)" = "$m" ] || bad="$bad $1:$(masq)"; }
+   sh "$RS" add 11 >/dev/null 2>&1; same create
+   cp /tmp/b.yaml /etc/openclash_11/config/b.yaml
+   echo bypass.test >> /etc/openclash_11/custom/openclash_custom_chnroute_pass.list
+   uci set openclash_11.config.config_path=/etc/openclash_11/config/b.yaml
+   uci add_list openclash_11.config.instance_src_cidr=10.40.0.111/32
+   uci set openclash_11.config.china_ip_route=1
+   uci set openclash_11.config.enable=1; uci set openclash_11.config.enable_redirect_dns=1; uci commit openclash_11
+   refused "dnsmasq redirect" "never changes dnsmasq"; same refused
+   uci set openclash_11.config.enable_redirect_dns=0; uci set openclash_11.config.enable=1; uci commit openclash_11
+   /etc/init.d/openclash_11 start >/dev/null 2>&1; wait_started 11 || bad="$bad no-start"; same start
+   : > /tmp/openclash_11.log
+   /etc/init.d/openclash_11 restart >/dev/null 2>&1; wait_started 11 || bad="$bad no-restart"; same restart
+   /etc/init.d/openclash_11 stop >/dev/null 2>&1; sleep 2; same stop
+   sh "$RS" remove 11 >/dev/null 2>&1; sleep 2; same remove
+   [ -z "$bad" ] && pass "dnsmasq as before through create, start, restart, stop and remove of 11: $m" || fail "dnsmasq before: $m; changed at$bad"
+   [ -f /etc/config/openclash_2 ] || return
+   m=$(masq); : > /tmp/openclash_2.log
+   restart_wait 2; wait_started 2; sleep 2
+   [ "$(masq)" = "$m" ] && pass "a restart of 2 without a dnsmasq change leaves it running" || fail "restart of 2: dnsmasq $m -> $(masq)"
+   m=$(pgrep dnsmasq | sort | tr '\n' ' '); : > /tmp/openclash_2.log
+   uci set openclash_2.config.enable_redirect_dns=1; uci commit openclash_2
+   restart_wait 2; wait_started 2; sleep 2
+   uci -q get dhcp.@dnsmasq[0].server | grep -q "127.0.0.1#7974" && [ "$(pgrep dnsmasq | sort | tr '\n' ' ')" != "$m" ] && pass "2 with a dnsmasq redirect still restarts it" || fail "2 with enable_redirect_dns=1: server '$(uci -q get dhcp.@dnsmasq[0].server)'"
+   m=$(pgrep dnsmasq | sort | tr '\n' ' '); : > /tmp/openclash_2.log
+   uci set openclash_2.config.enable_redirect_dns=2; uci commit openclash_2
+   restart_wait 2; wait_started 2; sleep 2
+   ! uci -q get dhcp.@dnsmasq[0].server | grep -q "127.0.0.1#7974" && [ "$(pgrep dnsmasq | sort | tr '\n' ' ')" != "$m" ] && pass "and again when it takes the redirect back" || fail "redirect of 2 not taken back: '$(uci -q get dhcp.@dnsmasq[0].server)'"
+}
+
 a09_firewall() {
    # fw4 fails as a whole, and the router has no firewall, when one include lost its path
    T=a09
