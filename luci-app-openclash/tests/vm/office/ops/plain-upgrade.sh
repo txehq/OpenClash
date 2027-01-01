@@ -1,16 +1,19 @@
 # the next version installed with plain opkg, two instances: it stops the cores, as always, but the
 # settings, the boot links and the files of every instance are the same after it (TXE-13744)
-. "$OFF/router/plain-allow.sh"
+. "$OFF/router/helpers.sh"
+proves installed same
 allow_package_files
-instance2_allow
-plain_allow
+known_plain two
 prepare() { hot_install "$PACKAGE" && instance2_add && next_version "$PACKAGE" /work/next.ipk; }
 op() {
+   vm "cat > /tmp/office-sums.sh" < "$OFF/router/sums.sh"
    put_package /work/next.ipk /tmp/next.ipk
-   on_router 300 'sums() { (cd /etc && find config openclash openclash_2 -type f ! -name "cache.db*" ! -path "*/history/*" -exec sha256sum {} + | sort -k 2; ls rc.d | grep openclash); }
-      sums > /tmp/was
-      opkg install /tmp/next.ipk || exit 1
-      sums > /tmp/now; cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; grep -vxFf /tmp/now /tmp/was; exit 1; }
-      i=0; while [ -e /etc/openclash.keep ] && [ "$i" -lt 20 ]; do sleep 1; i=$((i + 1)); done; sleep 2
-      [ ! -e /etc/openclash.keep ] && [ ! -e /etc/uci-defaults/00_openclash_keep ] && opkg status luci-app-openclash | grep "_p99$"' && core_ready 1 && core_ready 2
+   on_router 60 'sh /tmp/office-sums.sh settings > /tmp/was'
+   install_with /work/next.ipk on_router 300 "opkg install /tmp/next.ipk"
+   on_router 60 'i=0; while [ -e /etc/openclash.keep ] && [ "$i" -lt 20 ]; do sleep 1; i=$((i + 1)); done; sleep 2
+      ls -d /etc/openclash.keep* /etc/openclash.legacy* /etc/uci-defaults/*openclash* 2>/dev/null && { echo "left over"; exit 1; }
+      sh /tmp/office-sums.sh settings > /tmp/now; cmp /tmp/was /tmp/now || { grep -vxFf /tmp/was /tmp/now; echo ---; grep -vxFf /tmp/now /tmp/was; exit 1; }
+      echo "the same $(wc -l < /tmp/was) settings, files and boot links" > /tmp/office-evidence'
+   prove same evidence
+   core_ready 1 && core_ready 2
 }

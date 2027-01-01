@@ -1,0 +1,221 @@
+// Package backend is the contract between oc-officed and the parts that change the router
+// or a Wi-Fi controller. Later changes implement one interface each; until then the shipped
+// daemon has none of them and refuses to set anyone up (Set.Missing).
+//
+// Rules for every implementation:
+//
+//   - Every call can be repeated. After a crash the daemon runs the step that was cut off
+//     again, so "make it so" on something that is already so must succeed and disturb
+//     nothing, and removing what is gone must succeed.
+//   - Return nil only when the result was read back and is right.
+//   - Every call must honour cancellation: when ctx ends, it returns soon, whatever it waits
+//     for. Give ctx to each command, request and lock, and a deadline to each socket. Every call
+//     has a time limit, and the daemon cancels it when something newer is wanted.
+//   - The daemon makes one call of a method for an instance at a time, and starts no other while
+//     one hangs. So a call that ignores ctx costs that engineer their network: a read counts as
+//     unknown, after one that changes something nothing else is done for them, and while
+//     Gate.Set hangs on closing nothing but stopping the core cuts them off.
+//   - Calls that change something for one engineer come one after another. Those of Gate are the
+//     exception: they come at any time and must not wait for any other call. Closing can come
+//     while opening still runs.
+//   - Never put a secret in an error. Return *Error for text an administrator should read;
+//     any other error is shown as "internal error" and only logged, scrubbed.
+//   - Touch only what belongs to the given allocation.
+//   - Work without the daemon. It may crash or be upgraded at any time, and engineers keep
+//     their internet meanwhile. What a part has set up stays in force as it is, and nothing
+//     may open, or stay open, because the daemon is not there to close it (see Network).
+//
+// On its start the daemon takes over what it finds. An engineer stays open without any call
+// that changes something when the boot is the same, Gate.IsOpen and Network.Inspect
+// say so, Instances.Inspect gives the process and configuration recorded when the network was opened,
+// and Rules.InForce confirms the stored rules. Everybody else is blocked and checked. So
+// these must look at the router, not at what the part remembers, and give an error when in doubt.
+package backend
+
+import (
+	"context"
+	"errors"
+
+	"github.com/txehq/OpenClash/office/internal/numbering"
+	"github.com/txehq/OpenClash/office/internal/rules"
+	"github.com/txehq/OpenClash/office/internal/secret"
+)
+
+// Error is a failure with text that is safe to show and to log.
+type Error struct{ Message string }
+
+func (e *Error) Error() string { return e.Message }
+
+// Running is the core process of an instance.
+type Running struct {
+	// Process is empty when no core runs. Otherwise it names this one process and no other of
+	// the same boot, such as the process id with its start time.
+	Process string
+	// Config is a fingerprint of the configuration this process has loaded: numbers, profile
+	// and settings, without the rules of package rules and without proxy choices.
+	Config string
+}
+
+// Instances controls OpenClash instances 10 and up. The numbers in the allocation are the
+// daemon's decision: ports, mark, route table and fake-IP pool are written as given.
+//
+// A core that is started again without the daemon, by procd or by hand, must come up with the
+// configuration and rules last applied, or not at all. No instance starts by itself at boot.
+type Instances interface {
+	// Ensure creates the instance, stopped, or corrects its settings.
+	Ensure(ctx context.Context, a numbering.Alloc) error
+	// Start returns once the core answers. A healthy core keeps its process.
+	Start(ctx context.Context, a numbering.Alloc) error
+	// Reload restarts the core on the current profile.
+	Reload(ctx context.Context, a numbering.Alloc) error
+	Stop(ctx context.Context, a numbering.Alloc) error
+	// Healthy is a quick check: nil when the core runs and answers.
+	Healthy(ctx context.Context, a numbering.Alloc) error
+	// Inspect says which core process runs and with what. It changes nothing.
+	Inspect(ctx context.Context, a numbering.Alloc) (Running, error)
+	// Remove stops the instance and erases its files, profile included.
+	Remove(ctx context.Context, a numbering.Alloc) error
+}
+
+// Gate says whether an engineer's traffic may pass, and nothing else: one element in a set of the
+// feature's firewall table, for example. It is the only thing that cuts a person off at once, so
+// it is small, local and fast, and needs nothing of the other parts.
+type Gate interface {
+	// Set opens or closes the gate. Closing ends all internet and office traffic of the network
+	// and its connections. Opening lets the network reach its own instance and the office
+	// allow-list. current must be asked after every wait, under the same lock as the write: when
+	// it says false, something newer was decided, and Set must change nothing and return
+	// ErrStale. current is quick and never waits.
+	Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error
+	// IsOpen looks at the router. It changes nothing.
+	IsOpen(ctx context.Context, a numbering.Alloc) (bool, error)
+}
+
+// ErrStale is the answer of Gate.Set when current says false.
+var ErrStale = errors.New("something newer was decided for this gate")
+
+// Network owns the engineer interfaces and the feature's own firewall table. What an
+// instance's core sends itself leaves from the router, not from the engineer's interface:
+// the filter must keep that away from private networks as well (see Rules).
+//
+// Blocked and open are states of the kernel, not of a program. While the daemon is down:
+//   - a blocked network stays blocked and an open one stays as limited as it was. No timer,
+//     lease or helper process is needed to keep the filter in force;
+//   - an open network leads only into its own instance and to the allow-list. When the core
+//     dies or is replaced there is no internet, never another way out;
+//   - a reload of firewall4, netifd or dnsmasq neither removes nor bypasses the filter. If the
+//     table is removed all the same, the networks have no forwarding left;
+//   - after a boot no engineer network exists or forwards anything until the daemon opens it.
+type Network interface {
+	// Ensure creates the VLAN interface, DHCP and filter. The gate of a new network is closed;
+	// that of one that exists stays as it is.
+	Ensure(ctx context.Context, a numbering.Alloc) error
+	// Inspect reports whether interface, addresses and filter are complete and exactly as Ensure
+	// leaves them for this allocation. It changes nothing.
+	Inspect(ctx context.Context, a numbering.Alloc) (complete bool, err error)
+	// Remove also removes what all networks share, such as the table, with the last of them.
+	Remove(ctx context.Context, a numbering.Alloc) error
+	// SetOfficeAccess replaces the allow-list for every engineer network, in one step.
+	// Connections that the new list allows are not disturbed.
+	SetOfficeAccess(ctx context.Context, list []AccessRule) error
+}
+
+// AccessRule is one office service engineers may reach.
+type AccessRule struct {
+	Address  string `json:"address"`
+	Protocol string `json:"protocol"` // tcp or udp
+	Port     int    `json:"port"`
+}
+
+// WiFiUser is one private Wi-Fi password and the VLAN it leads to. ID is the engineer's
+// permanent id: find the controller's entry by it, not by the name.
+type WiFiUser struct {
+	ID       string
+	Name     string
+	VLAN     int
+	Password secret.Text
+}
+
+// WiFi manages private passwords on the Wi-Fi controller.
+type WiFi interface {
+	Ensure(ctx context.Context, u WiFiUser) error // create or correct, enabled
+	Disable(ctx context.Context, u WiFiUser) error
+	Delete(ctx context.Context, u WiFiUser) error
+}
+
+// Profiles turns a subscription link into an instance's profile.
+type Profiles interface {
+	// Import fetches the link, takes proxies, groups and rules from it and stores the
+	// result for the instance. On failure the last working profile stays.
+	Import(ctx context.Context, a numbering.Alloc, link secret.Text) error
+	// ExitIP returns the address the internet sees for the running instance.
+	ExitIP(ctx context.Context, a numbering.Alloc) (string, error)
+}
+
+// Rules puts rules into a running instance.
+//
+// A personal rule may name any domain, and a domain can resolve to a private address. So
+// package rules cannot keep a rule from sending an engineer to the office network or the
+// router through their core. The implementation must: private, router, engineer and fake-IP
+// destinations are rejected ahead of every company and personal rule, for names too, and
+// Apply reads that back with the rest.
+type Rules interface {
+	// Apply replaces the company and personal rules, reads them back and checks DNS and
+	// traffic. After an error the daemon applies the previous set again.
+	Apply(ctx context.Context, a numbering.Alloc, s rules.Set) error
+	// InForce reads the rules back and reports whether they are exactly these.
+	InForce(ctx context.Context, a numbering.Alloc, s rules.Set) (bool, error)
+	// ProfileTarget says where the profile's own rules send host: proxy, direct or reject.
+	ProfileTarget(ctx context.Context, a numbering.Alloc, host string) (string, error)
+}
+
+// Group is a proxy group of an instance and its choice.
+type Group struct {
+	Name    string   `json:"name"`
+	Now     string   `json:"now"`
+	Options []string `json:"options"`
+}
+
+// Selection is one choice: this node in this group.
+type Selection struct {
+	Group string `json:"group"`
+	Node  string `json:"node"`
+}
+
+// Follow reads and copies proxy choices.
+type Follow interface {
+	Groups(ctx context.Context, a numbering.Alloc) ([]Group, error)
+	Select(ctx context.Context, a numbering.Alloc, s Selection) error
+	// Copy makes the choices of from in to, by group and node name. A group whose node to
+	// does not have keeps its last choice and is returned in missing.
+	Copy(ctx context.Context, from, to numbering.Alloc) (missing []string, err error)
+}
+
+// Set is every part. A nil part is not built yet.
+type Set struct {
+	Instances Instances
+	Gate      Gate
+	Network   Network
+	WiFi      WiFi
+	Profiles  Profiles
+	Rules     Rules
+	Follow    Follow
+}
+
+// Missing names the parts this build does not have.
+func (s Set) Missing() []string {
+	var out []string
+	for _, p := range []struct {
+		name string
+		nil  bool
+	}{
+		{"instance control", s.Instances == nil}, {"engineer networks", s.Network == nil || s.Gate == nil},
+		{"Wi-Fi passwords", s.WiFi == nil}, {"profile import", s.Profiles == nil},
+		{"rules", s.Rules == nil}, {"selection follow", s.Follow == nil},
+	} {
+		if p.nil {
+			out = append(out, p.name)
+		}
+	}
+	return out
+}

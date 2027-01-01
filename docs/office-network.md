@@ -1,0 +1,225 @@
+# Office network
+
+`openclash-office` is an optional package. It gives each engineer a network of their own, with
+their own OpenClash instance, subscription and exit address; a page in LuCI to add and remove
+people; and a portal where they edit their personal rules.
+
+This document is the agreed design. The source is in [`office/`](../office/README.md). Built so
+far: the daemon, its state and journal, the numbering checks, both sockets and the command line.
+The parts that change a router (instances, networks, Wi-Fi passwords, profile import, rules,
+selection follow), the LuCI pages and the portal come later. Until they are there the daemon
+refuses to set anyone up.
+
+## Hard rules
+
+1. Nothing that exists changes: interfaces, bridges, VLANs, Wi-Fi, DHCP, firewall, NAT, routes,
+   policy rules, other DNS services, the OpenClash instances that are there and their
+   selections, containers, VPN, administrator access.
+2. Installing does nothing until an administrator turns the feature on. Removing it restores the
+   previous behaviour.
+3. Check before changing. A VLAN, network, port, mark, route table or fake-IP pool that clashes
+   with anything live is refused, with the reason. Nothing is silently overwritten or renumbered.
+4. No shared service restarts. dnsmasq, other DNS services, firewall4 and the other instances
+   keep their process ids, and firewall4 is never flushed or fully reloaded.
+5. Fail closed. An engineer whose instance is stopped, crashed, starting, reloading or unhealthy
+   has no internet. They never reach another profile, instance 1 or a direct route.
+
+## Parts
+
+- `luci-app-openclash`: instance numbers above 9. Instances 1 to 9 keep every port, name, mark
+  and range they have.
+- `openclash-office`:
+  - `oc-officed`, the root daemon and only writer of the office state. It has two sockets in
+    `/var/run/oc-office`: `admin.sock` (root, 0600) for LuCI and the `oc-office` command, and
+    `portal.sock` (group `ocportal`, 0660) for the portal.
+  - `oc-portal`, the HTTPS portal, running as user `ocportal`. It has no access to the state,
+    LuCI, a core's API or the admin socket.
+  - LuCI pages: Engineers, Control, Company rules, Reload.
+
+State is in `/etc/oc-office` (0700). A file is written to a temporary name, synced, then renamed.
+An operation of several steps is a journal entry. A person, their slot and their journal entry
+are one write, so a crash cannot leave a slot without an operation or give it out twice. After a
+crash or reboot the daemon goes on from the step that was cut off; every step can be repeated.
+An operation that ends with an open network starts over from its first step, because a reboot may
+have undone the earlier ones.
+
+A restart of the daemon interrupts nobody. Blocked and open are states of the kernel, so they hold
+while the daemon is down. When it starts it takes over what is there. An engineer stays online,
+untouched, when the kernel's boot id is the one their network was opened under, the network is open,
+the core is the same process with the same configuration, and the stored rules are in force. Only
+their exit is checked again, in the background, and only they are blocked if that fails. A full disk
+is no such failure: what cannot be written is logged, and the network stays as it is. An engineer
+for whom something differs, cannot be read or was in the middle of a change is blocked until they
+have been checked. After a reboot that is everyone. Each is checked on their own, so one whose
+instance hangs delays nobody else. The office allow-list is the one thing all
+share: if the daemon cannot set it, it blocks everyone, because nobody knows which list is in force.
+
+## Numbering
+
+`/etc/config/oc-office`, section `office`:
+
+| option | default | |
+|---|---|---|
+| `enabled` | 0 | |
+| `max_engineers` | 31 | up to 254 |
+| `vlan_base` | 400 | slot s has VLAN `vlan_base` + s |
+| `cidr_base` | 10.40.0.0/16 | slot s has the s-th /24 |
+| `port_base` | 20000 | ten ports for each instance from 10 up |
+| `mark_base` | 0x4000 | one mark and route table for each instance from 10 up |
+| `fakeip_pool` (list) | 198.19.0.0/16 | |
+| `fakeip_prefix` | 21 | the size of one instance's pool |
+| `issuer`, `client_id` | empty | the OpenID Connect sign-in of the portal |
+
+- Instance 10 is the control instance; it serves nobody and is where an administrator makes
+  choices that others follow. Engineer slot s uses instance 10 + s.
+- 198.19.0.0/16 holds 32 pools of /21: control and 31 engineers. Instances 2 to 9 already own
+  fixed /19 ranges of it. The range of each one that is configured is skipped. If too little is
+  left, or the limit is raised, the check says so and asks for another range in `fakeip_pool`.
+- The check reads interfaces, addresses, routes in every table, policy rules, open ports,
+  firewall marks, `/etc/config/network` and every OpenClash instance. When one of these cannot
+  be read, nobody is set up. A new engineer gets the lowest free slot; if that one clashes, they
+  are refused and the slot is not skipped.
+- An engineer has a permanent random id. Slot, instance, VLAN and network are replaceable and are
+  stored with the person, so a changed setting moves nobody. Rules and sessions belong to the id.
+
+## Network
+
+- Each engineer network is an 802.1Q interface on the existing LAN bridge, IPv4 only. Router
+  advertisements, DHCPv6 and IPv6 forwarding are off on it.
+- Filtering is in a table of its own, `inet oc_office`. Traffic from an engineer interface is
+  never forwarded, except to the office allow-list: single addresses with protocol and port, set
+  by an administrator. The router itself and the engineer networks cannot be on that list.
+  Internet traffic reaches the WAN only through the engineer's own core, Direct included, so a
+  dead core means no internet. The bypass for Chinese addresses is off for these instances.
+- A packet must come from the right interface and the right network.
+- Port 53, TCP and UDP, goes to the engineer's own instance. Other DNS services are not involved.
+  The portal's name resolves there to the router, outside fake-IP.
+- Wi-Fi: one network name with a private password for each person, which leads to their VLAN. The
+  router asks the Wi-Fi controller for it; a guided manual step is the fallback.
+
+## Profiles, rules, follow
+
+- A profile comes from a subscription link, one for each engineer. Only proxies, proxy groups and
+  rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
+  scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
+- The real exit address is checked before a network is opened, after a reboot too.
+- The core of everyone who is online is looked at every minute. One that has died, was started
+  again by something else, or twice in a row does not answer is blocked and brought back.
+- An online engineer for whom something failed is blocked, the page says why, and the daemon tries
+  to bring them back every minute until it works. That includes a failed reload.
+- No network is opened while it is not known that the stored office allow-list is in force. When a
+  change of the list fails, networks that are open stay open while the stored list is set again:
+  until then one of the two lists is in force, and an administrator has set both. If it can
+  neither be set again nor emptied, everyone is blocked. Each of these tries has two minutes.
+- Company rules come first, then personal rules, then the profile's. In a list the first match
+  wins, in the order shown.
+- Rule types are `domain`, `domain_suffix` (the name and everything below it) and `ip_cidr`
+  (IPv4). Targets are `proxy` (one main group of the profile) and `direct`. A personal range is
+  /24 or smaller and may not cover private, router or engineer networks. A range matches
+  addresses, not names that resolve into it.
+- A domain can resolve to a private address, which would let a rule lead an engineer through
+  their own core to the office network or the router. So destinations in private, router, engineer
+  and fake-IP ranges are rejected ahead of every rule, by resolved address, and the feature's
+  firewall table keeps the cores' own traffic away from them too. The allow-list is the only way.
+- A core can accept a broken rule list and drop its rules. So every apply validates, writes,
+  applies, reads the rules back and compares, then checks DNS and traffic. A failure restores the
+  last working version and says so. If that fails too, the network is blocked. Company rules are
+  for everyone or nobody: one failure restores them for all.
+- Personal rules take effect at once and keep their last 20 versions for undo.
+- Follow copies the control instance's choices by group and node name. Where a name is missing
+  the last choice stays and `follow_missing` names the group. Turning follow on catches up at
+  once, and so does a restart or reload.
+- A reload blocks the engineer from the moment it is accepted until the instance has been checked.
+- Reload All starts two cores at a time and reports each result. Each engineer is blocked only
+  from when their own turn begins. A core that hangs gives up its place after 15 seconds.
+
+## Identity
+
+- An administrator enters a work email. At the first sign-in a verified email that matches binds
+  the profile to the issuer and subject of the token. From then on only these count.
+- The portal passes the ID token to `oc-officed`, which checks signature, algorithm (RS256 or
+  ES256), issuer, audience, expiry and nonce, and accepts each token once, also across
+  restarts. It answers with a
+  random session handle. Each later call carries the handle, and the daemon finds the engineer
+  from it. The portal never names an engineer, so a portal that was taken over cannot pick
+  another person.
+- A session lasts 8 hours at most and ends at once on suspend and delete. It is kept in memory: a
+  restart of the daemon signs everyone out. When the sign-in service is down, nobody new can sign
+  in, and the networks keep working.
+
+## Socket API
+
+JSON over HTTP. An error is `{"error":{"code","message","field?"}}`. A long operation answers 202
+with `{"op":"<id>"}`.
+
+### admin.sock
+
+| | |
+|---|---|
+| `GET /v1/engineers`, `GET /v1/engineers/{id}` | |
+| `POST /v1/engineers` | `{name,email,subscription,follow}`; answers `{op,id}` |
+| `POST /v1/engineers/{id}/{stop,start,suspend,resume,reload,retry}` | |
+| `PUT /v1/engineers/{id}/follow` | `{follow}` |
+| `GET /v1/engineers/{id}/delete-preview` | what goes and what stays |
+| `DELETE /v1/engineers/{id}` | `{confirm_name}` |
+| `GET /v1/control/selections` | `{groups:[{name,now,options}]}` |
+| `PUT /v1/control/selections` | `{group,node}` |
+| `GET`, `PUT /v1/company-rules` | `{rev,rules:[{type,value,target}]}` |
+| `POST /v1/reload-all` | |
+| `GET`, `PUT /v1/office-access` | `{rev,rules:[{address,protocol,port}]}` |
+| `GET /v1/preflight` | `{ok,problems:[{code,field?,slot?,message}]}` |
+| `GET /v1/ops/{id}` | `{state,steps:[{name,state,message?}]}`, kept for a day |
+| `GET /v1/log` | `{entries:[{time,who,who_id,by,action,result}]}` |
+
+A caller may name the administrator for the log in the header `X-Office-Actor`. The subscription
+link and the Wi-Fi password are never returned.
+
+Engineer states: `setup_incomplete`, `online`, `stopped`, `suspended`, `deleting`, `unhealthy`.
+Operation states: `running`, `done`, `failed`, `blocked` (failed, and the person stays cut off
+until a retry succeeds).
+
+Codes: `bad_request`, `not_found`, `wrong_state`, `busy`, `stale_rev`, `invalid_rule`,
+`target_not_allowed`, `email_in_use`, `confirm_mismatch`, `nothing_to_retry`, `instance_down`,
+`no_free_slot`, `clash`, `capacity`, `config`, `live_read_failed`, `not_ready`, `restarting`,
+`forbidden`, `internal`.
+
+### portal.sock
+
+Every call but the first carries `Authorization: Bearer <session>`.
+
+| | |
+|---|---|
+| `POST /v1/session` | `{id_token,nonce}`; answers `{session,expires}` |
+| `DELETE /v1/session` | |
+| `GET /v1/me` | `{name,exit_ip,state,rules_rev}` |
+| `GET /v1/me/rules` | `{company,personal,rev,history:[{rev,time,rules}]}` |
+| `PUT /v1/me/rules` | `{rev,rules}` |
+| `POST /v1/me/rules/undo` | `{rev}` |
+| `GET /v1/me/check?host=` | `{target,layer,rule?}`; the layer is `company`, `personal` or `profile` |
+
+Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `session_expired`,
+`stale_rev`, `invalid_rule`, `target_not_allowed`, `apply_failed_restored`, `instance_down`,
+`nothing_to_undo`, `busy`, `bad_request`, `not_found`, `live_read_failed`, `not_ready`, `internal`.
+
+## Stop, suspend, delete
+
+- Stop: no internet; the Wi-Fi password stays; the portal shows and changes nothing.
+- Suspend: no internet, Wi-Fi password off, portal blocked, data kept.
+- Delete: block traffic and close connections, end sessions, delete the Wi-Fi password, erase
+  files, release the slot. A failed step leaves the person blocked and the slot reserved until a
+  retry succeeds. The sign-in account and shared settings are never deleted.
+- When blocking the traffic fails, the core is still stopped and, for suspend and delete, the
+  Wi-Fi password still turned off. The block is repeated every second until it works.
+- These three do not wait for whatever is running for the person, work in the background included:
+  they cancel it. The traffic is blocked at once, even when that work does not stop, and nothing
+  that was begun before can open it again.
+- What stays after a deletion is a log for 90 days: who, by whom, when, the action and its result.
+  No link, password, rule or profile.
+
+## Turning it on and removing it
+
+`oc-office preflight` lists what stands in the way. It needs the daemon, which runs when
+`oc-office.office.enabled` is 1 and changes nothing by itself. Removing the package first takes
+down every engineer's network, instance and Wi-Fi password, then erases the state. If that fails
+the package stays, so that no network is left without the program that knows it. An upgrade keeps
+the state.

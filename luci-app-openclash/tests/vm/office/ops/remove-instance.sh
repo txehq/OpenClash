@@ -1,5 +1,7 @@
 # the second instance stopped and removed: back to one catch-all
-instance2_allow
-known_dnsmasq_restart
+proves instance-removed
+instance2_allow gone
+known_instance2_stop
+known "process openclash_2-watchdog/openclash_2-watchdog: pid <n> started <n> -> not running" "TXE-13741 procd keeps an empty entry of the removed instance"
 prepare() { hot_install "$PACKAGE" && instance2_add; }
-op() { on_router 120 "/etc/init.d/openclash_2 stop; sh /usr/share/openclash/openclash_instance.sh remove 2"; }
+op() { instance2_remove; }

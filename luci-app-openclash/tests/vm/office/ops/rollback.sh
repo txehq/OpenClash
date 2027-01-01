@@ -1,11 +1,8 @@
 # back to stock OpenClash 0.48.002 with plain opkg
+proves installed
 allow_package_files
-known_web_restart
+known_web_restart 1 1 15
 known_dnsmasq_restart
-why="TXE-13741 plain opkg stops the core, and it starts again"
-known_clash_away "$why"
-for p in "process openclash/*" "process openclash-watchdog/*" "dns * whoami.test A*"; do
-   known "$p" "$why"
-done
+known_clash_away "TXE-13741 plain opkg stops the core, and it starts again" 13 22
 prepare() { hot_install "$PACKAGE"; }
-op() { put_package "$STOCK" /tmp/stock.ipk; on_router 300 "opkg install --force-downgrade /tmp/stock.ipk"; }
+op() { opkg_install "$STOCK" --force-downgrade; }

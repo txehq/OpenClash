@@ -121,9 +121,10 @@ while [ "$i" -lt "$N" ]; do
    if [ "$ok" = 1 ]; then echo "ok   kill $i: $was"; else bad=$((bad + 1)); echo "BAD  kill $i: $was"; fi
 done
 if [ "$MODE" = recovery ]; then
-   echo "killed $cut of $N runs and then the recovery, $again of them before its end, $bad ended differently"
-   [ "$bad" = 0 ] && [ "$again" -ge $((N / 3)) ]
+   end="killed $cut of $N runs and then the recovery, $again of them before its end, $bad ended differently"; echo "$end"
+   [ "$bad" = 0 ] && [ "$again" -ge $((N / 3)) ] || exit 1
 else
-   echo "killed $cut of $N runs, $alone of them left alone, $both with the guard, $bad ended differently"
-   [ "$bad" = 0 ] && [ "$both" -ge $((N / 4)) ] && [ "$cut" -ge $((N * 2 / 3)) ]
+   end="killed $cut of $N runs, $alone of them left alone, $both with the guard, $bad ended differently"; echo "$end"
+   [ "$bad" = 0 ] && [ "$both" -ge $((N / 4)) ] && [ "$cut" -ge $((N * 2 / 3)) ] || exit 1
 fi
+echo "$end" > /tmp/office-evidence

@@ -131,6 +131,36 @@ repair_status() {
    say "opkg's list of installed packages was cut off, the kept one is put back"
    put "$KEEP/opkg-status" "$STATUS"
 }
+# rebuild_status: the same without a kept copy, when plain opkg was killed, with any package. What is
+# missing is made from the control file that opkg keeps of every installed package, or is the firmware's
+# own entry for the same version. Lost are only notes: when it was installed, and whether by the user or the firmware
+rebuild_status() {
+   local p miss new="$STATUS.oc_new"
+   miss=$(awk '/^Package: / { if (FILENAME == ARGV[1]) have[$2] = 1; else if (!($2 in have)) print $2 }' "$STATUS" "$INFO"/*.control 2>/dev/null)
+   for p in $miss; do [ -f "$INFO/$p.list" ] || miss=$(echo "$miss" | grep -vxF "$p"); done
+   [ -s "$STATUS" ] && [ -z "$(tail -n 1 "$STATUS")" ] && [ -z "$miss" ] && return 0
+   # the last entry may be half of one
+   awk -v RS= -v ORS='\n\n' -v cut="$(tail -n 1 "$STATUS" 2>/dev/null)" 'NR > 1 { print last } { last = $0 } END { if (NR && cut == "") print last }' "$STATUS" > "$new" 2>/dev/null
+   miss=$(awk '/^Package: / { if (FILENAME == ARGV[1]) have[$2] = 1; else if (!($2 in have)) print $2 }' "$new" "$INFO"/*.control 2>/dev/null)
+   for p in $miss; do
+      [ -f "$INFO/$p.list" ] || continue
+      [ -f "/rom$STATUS" ] && awk -v RS= -v ORS='\n\n' -v p="$p" -v v="$(sed -n 's/^Version: //p' "$INFO/$p.control")" '$2 == p && $4 == v { print; ok = 1 } END { exit !ok }' "/rom$STATUS" && continue
+      grep -E '^(Package|Version|Depends|Provides|Conflicts|Essential|Architecture|ABIVersion):' "$INFO/$p.control"
+      echo 'Status: install user installed'
+      # its settings files: without them opkg would overwrite them in the next upgrade. Their original
+      # checksums are lost; with one that fits nothing opkg takes them as changed, and keeps them
+      [ ! -s "$INFO/$p.conffiles" ] || { echo 'Conffiles:'; sed -n "s|^ *\(/[^ ]*\).*| \1 $(printf '%064d' 0)|p" "$INFO/$p.conffiles"; }
+      printf 'Installed-Time: %s\n\n' "$(date +%s)"
+   done >> "$new"
+   if [ -n "$(tail -n 1 "$new")" ] || ! sync_file "$new" || ! opkg_reads "$new" "$miss"; then rm -f "$new"; return 1; fi
+   say "opkg's list of installed packages was cut off: $(echo "$miss" | wc -w) entries were made anew ($(echo $miss | cut -c1-200))"
+   mv -f "$new" "$STATUS"
+}
+# opkg_reads <list> <packages>: each of them is in it, with a version
+opkg_reads() {
+   local p
+   for p in $2; do [ ! -f "$INFO/$p.list" ] || awk -v RS= -v p="$p" '$2 == p && /\nVersion: / && /\nStatus: / { ok = 1 } END { exit !ok }' "$1" || return 1; done
+}
 # put_status: our package's entry as it was. The rest of the list stays, if it is whole: other packages
 # may have been installed since
 put_status() {
@@ -610,12 +640,17 @@ check() {
       n=$(instances | sed 1d | tr '\n' ' ')
       [ -z "$n" ] || die "refused, nothing was changed: $VERSION knows only one instance, remove the others first (openclash_instance.sh remove <n>): $n" ;;
    esac
+   # v0.48.002_p1 takes the instances from 10 up for instance 1
+   n=$(instances | awk '$1 > 9' | tr '\n' ' ')
+   [ -z "$n" ] || tar -xzOf "$IPK" ./data.tar.gz | tar -xzO ./usr/share/openclash/instance.sh 2>/dev/null | grep -q '^oc_instance_valid()' ||
+      die "refused, nothing was changed: $VERSION knows only the instances 1 to 9, remove the others first (openclash_instance.sh remove <n>): $n"
    # an earlier install that was cut short comes to its end first
    recover
    [ ! -f "$KEEP/complete" ] || heal || say "an earlier install was cut short, and the version from before it cannot be put back"
    pick_source
    room
    repair_status || die "refused: opkg's list of installed packages is cut off and could not be put back, its copy is $KEEP/opkg-status"
+   rebuild_status || die "refused: opkg's list of installed packages, $STATUS, is cut off and could not be made anew"
    noaction
 }
 
@@ -626,6 +661,7 @@ finish_legacy() {
    say "an install with plain opkg was cut short: it is finished, with the settings kept in $LEGACY"
    new=$(echo "$NEW_FILES" | awk 'NF { n += int(($1 + 4095) / 4096) * 4 } END { print n + 0 }') disk=$(free_kb /etc)
    [ "$disk" -ge "$((new + DISK_SPARE))" ] || die "refused, nothing was changed: not enough space on the disk ($disk kB free, $((new + DISK_SPARE)) kB needed)"
+   rebuild_status || die "refused: opkg's list of installed packages, $STATUS, is cut off and could not be made anew"
    noaction
    opkg install --force-downgrade --force-reinstall "$IPK" > "$LOG" 2>&1 9>&-
    rc=$?

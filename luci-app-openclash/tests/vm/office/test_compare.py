@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "inside"))
@@ -40,8 +41,9 @@ table inet office_vpn {
 SERVICES = {n: {"instances": {"instance1": {"running": True, "pid": p}}}
             for n, p in (("dnsmasq", 11), ("mosdns", 12), ("nginx", 13), ("odhcpd", 14), ("uhttpd", 15))}
 BASE = {
-    "link": [{"ifindex": 3, "ifname": "br-lan", "mtu": 1500, "linkinfo": {"info_kind": "bridge", "info_data": {"gc_timer": 3.1}}}],
-    "addr": [{"ifname": "br-lan", "addr_info": [{"local": "192.0.2.1", "prefixlen": 24, "valid_life_time": 100}]}],
+    "boot": "5d1b0c52-0000-4000-8000-000000000001",
+    "link": [{"ifindex": 3, "ifname": "br-lan", "mtu": 1500, "txqlen": 1000, "num_tx_queues": 1, "linkinfo": {"info_kind": "bridge", "info_data": {"gc_timer": 3.1}}}],
+    "addr": [{"ifname": "br-lan", "addr_info": [{"local": "192.0.2.1", "prefixlen": 24, "valid_life_time": 100, "preferred_life_time": 4294967295}]}],
     "route4": [{"dst": "default", "gateway": "10.0.2.2", "dev": "eth1"}, {"dst": "default", "dev": "vpn0", "table": "200"}],
     "route6": [{"dst": "2001:db8:10::/64", "dev": "br-lan", "expires": 99}],
     "rule4": [{"priority": 0, "src": "all", "table": "local"}, {"priority": 1010, "src": "203.0.113.129", "table": "200"}],
@@ -54,9 +56,11 @@ BASE = {
     "uci": "network.lan=interface\nnetwork.lan.ipaddr='192.0.2.1'",
     "files": "aa11  /etc/mosdns/config.yaml\nlink:../init.d/mosdns /etc/rc.d/S18mosdns",
     "listen": "tcp 0 0 0.0.0.0:80 0.0.0.0:* LISTEN 15/uhttpd\nudp 0 0 0.0.0.0:53 0.0.0.0:* 12/mosdns\nudp 0 0 0.0.0.0:45001 0.0.0.0:* 12/mosdns",
+    "ports": "32768\t60999\n  sl  local_address\n  12: 00000000:AFC9 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 4711 2 0 0",
+    "disk": "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/root 100 50 50 50% /",
     "sysctl": "net.ipv4.ip_forward = 1\nnet.netfilter.nf_conntrack_count = 31",
     "packages": "luci-app-openclash - 0.48.002\nnginx-ssl - 1.26.3-r2",
-    "clash": 'openclash proxies {"proxies":{"PROXY":{"type":"Selector","now":"exit-A"}}}\nopenclash configs {"mode":"rule"}',
+    "clash": 'openclash proxies {"proxies":{"PROXY":{"type":"Selector","now":"exit-A"}}}\nopenclash configs {"mode":"rule"}\nopenclash exit exit=203.0.113.201',
 }
 
 
@@ -89,7 +93,8 @@ def probe(gaps=(), breaks=(), answers=(), kind="tcp"):
 
 
 class Case(unittest.TestCase):
-    def compare(self, before=None, after=None, cb=None, ca=None, probes=None, allow="", want="", known=""):
+    def compare(self, before=None, after=None, cb=None, ca=None, probes=None, allow="", want="", known="", rc=0,
+                proves="waited", proof="waited\t60 s", away="", reported="", sockets="45001 passing\n51999 passing\n"):
         """-> (exit status, output) of compare.py on two snapshots"""
         from probes import PROBES
         with tempfile.TemporaryDirectory() as d:
@@ -99,12 +104,16 @@ class Case(unittest.TestCase):
                     f.write(router() if text is None else text)
                 with open(os.path.join(d, side, "clients.json"), "w") as f:
                     json.dump(clients() if cl is None else cl, f)
+                if sockets is not None:
+                    with open(os.path.join(d, side, "sockets"), "w") as f:
+                        f.write(sockets)
             os.mkdir(os.path.join(d, "probes"))
             allp = {n: probe() for n in PROBES}
             allp.update(probes or {})
             with open(os.path.join(d, "probes", "x.json"), "w") as f:
                 json.dump({n: p for n, p in allp.items() if p}, f)
-            for n, t in (("marks", '{"op": 20, "done": 30, "settled": 50}'), ("allow", allow), ("want", want), ("known", known)):
+            for n, t in (("marks", '{"op": 20, "done": 30, "settled": 50, "rc": %d}' % rc), ("allow", allow), ("want", want), ("known", known),
+                         ("proves", "" if want else proves), ("proof", "" if want else proof), ("away", away), ("reported", reported)):
                 with open(os.path.join(d, n), "w") as f:
                     f.write(t)
             out = io.StringIO()
@@ -149,9 +158,9 @@ class Harmless(Case):
 
     def test_lifetimes_timers_ephemeral_ports_and_counts(self):
         self.same(after=router(
-            addr=[{"ifname": "br-lan", "addr_info": [{"local": "192.0.2.1", "prefixlen": 24, "valid_life_time": 7}]}],
+            addr=[{"ifname": "br-lan", "addr_info": [{"local": "192.0.2.1", "prefixlen": 24, "valid_life_time": 7, "preferred_life_time": 4294967295}]}],
             route6=[{"dst": "2001:db8:10::/64", "dev": "br-lan", "expires": 3}],
-            link=[{"ifindex": 3, "ifname": "br-lan", "mtu": 1500, "linkinfo": {"info_kind": "bridge", "info_data": {"gc_timer": 9.9}}}],
+            link=[dict(BASE["link"][0], linkinfo={"info_kind": "bridge", "info_data": {"gc_timer": 9.9}})],
             listen=BASE["listen"].replace("45001", "51999"), sysctl=BASE["sysctl"].replace("31", "77")))
 
     def test_a_rebuilt_table_is_a_note(self):
@@ -194,12 +203,18 @@ class Changed(Case):
                      after=router(procs=BASE["procs"].replace("12 1 501", "12 1 900")))
 
     def test_nginx_worker(self):
-        self.differs("process nginx/instance1 workers: removed: pid 21", "process nginx/instance1 workers: added: pid 31",
+        self.differs("process nginx/instance1 workers: 1 -> 1, 1 of them new",
                      after=router(procs=BASE["procs"].replace("21 13 510", "31 13 999")))
 
     def test_exit(self):
         k = "exit laptop by name"
         self.differs(k + ": 200 exit=203.0.113.201 -> 200 exit=203.0.113.202", ca=clients(changed={k: "200 exit=203.0.113.202"}))
+
+    def test_listener_shared_by_master_and_worker(self):
+        line = "\ntcp 0 0 0.0.0.0:8088 0.0.0.0:* LISTEN %s"
+        a, b = (router(listen=BASE["listen"] + line % who) for who in ("13/uci.conf", "21/nginx: worker"))
+        self.same(before=a, after=b)
+        self.differs("listener tcp 0.0.0.0:8088: nginx -> mosdns", before=a, after=router(listen=BASE["listen"] + line % "12/mosdns"))
 
     def test_config_file_listener_selection(self):
         self.differs("config network.lan.ipaddr", "file /etc/mosdns/config.yaml", "listener tcp 0.0.0.0:80",
@@ -216,8 +231,6 @@ class Unread(Case):
     def test_every_section(self):
         """without any one section, before or after, the check fails"""
         for n in BASE:
-            if n == "nfttables":
-                continue
             cut = re.sub(r"=== begin %s\n.*?=== end %s rc=0\n" % (n, n), "", router(), flags=re.S)
             for kw in ({"before": cut}, {"after": cut}, {"before": cut, "after": cut}):
                 rc, out = self.compare(**kw)
@@ -226,14 +239,14 @@ class Unread(Case):
 
     def test_failed_command_on_both_sides(self):
         t = router().replace("=== end nft rc=0", "=== end nft rc=127")
-        self.differs("unread nft (before): its command failed (rc=127)", "unread nft (after): its command failed (rc=127)",
+        self.differs(*("unread %s (%s): its command failed (rc=127)" % (n, w) for n in ("nft", "section nft") for w in ("before", "after")),
                      before=t, after=t)
 
     def test_truncated_ruleset(self):
         self.differs("unread nft (after): the ruleset is cut short", after=router(nft=NFT[:NFT.index("chain dstnat")]))
 
     def test_empty_output(self):
-        self.differs("unread route (after)", after=router(route4=""))
+        self.differs("unread route (after)", "unread section route4 (after)", after=router(route4=""))
 
     def test_snapshot_cut_off(self):
         self.differs("unread router (after)", after=router().replace("=== done\n", ""))
@@ -262,28 +275,34 @@ class Traffic(Case):
         self.same(probes={"tcp past Clash": probe(gaps=[(22, 22.3)])})
 
     def test_gap_that_lasts_to_the_end(self):
-        out = self.differs("gap udp past Clash: 2", probes={"udp past Clash": probe(gaps=[(22, 99)])})
-        self.assertIn("had not come back at the end", out)
+        lost = {"udp past Clash": probe(gaps=[(22, 99)])}
+        self.differs("lost udp past Clash: no answer from +2.0 s until the end", probes=lost)
+        # nothing excuses it
+        for kw in ({"allow": "lost *\tx"}, {"known": "lost udp past Clash: *\tTXE-1 x\t1"}, {"known": "gap udp past Clash: <0-99> s*\tTXE-1 x\t1"},
+                   {"proves": "rebooted", "proof": "rebooted\tboot id %s -> b" % BASE["boot"], "away": "20\t30\trestart", "after": router(boot="b")}):
+            rc, out = self.compare(probes=lost, **kw)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("CHANGED    lost udp past Clash", out)
 
     def test_broken_connection_without_a_gap(self):
-        self.differs("broken http to uhttpd: the connection broke 1x", probes={"http to uhttpd": probe(breaks=[(21, "closed")])})
+        self.differs("broken http to uhttpd: 1x from +1.0 s to +1.0 s: closed", probes={"http to uhttpd": probe(breaks=[(21, "closed")])})
 
     def test_unsteady_before(self):
         self.differs("unread probe tcp past Clash", probes={"tcp past Clash": probe(gaps=[(5, 9)])})
 
     def test_answer_changed_while_running(self):
-        self.differs("dns answers to the probe dns past Clash", probes={"dns past Clash": probe(kind="dns", answers=["a", "b"])})
+        self.differs("dns answers to the probe dns past Clash", probes={"dns past Clash": probe(kind="dns", answers=[[1, "a"], [25, "b"]])})
 
 
 class Expectations(Case):
     gone = {"after": router(rule4=BASE["rule4"][:1])}
 
     def test_allowed(self):
-        out = self.same(allow="policy-rule IPv4 priority 1010\tmeant", **self.gone)
+        out = self.same(allow="policy-rule IPv4 priority 1010: gone (was: *\tmeant", **self.gone)
         self.assertIn("expected   policy-rule IPv4 priority 1010: gone", out)
 
     def test_allow_matches_the_whole_item(self):
-        self.differs("policy-rule IPv4 priority 1010", allow="policy-rule IPv4 priority 1\tmeant", **self.gone)
+        self.differs("policy-rule IPv4 priority 1010", allow="policy-rule IPv4 priority 1: gone*\tmeant", **self.gone)
 
     def test_allow_by_what_changed(self):
         more = router(rule4=BASE["rule4"] + [{"priority": 998, "src": "all", "table": "355"}])
@@ -319,8 +338,14 @@ class Expectations(Case):
             self.assertIn("unread clash", out)
 
     def test_service_on_a_high_udp_port(self):
-        self.differs("listener udp 0.0.0.0:51820: gone", before=router(
-            listen=BASE["listen"] + "\nudp 0 0 0.0.0.0:51820 0.0.0.0:* 15/uhttpd"))
+        # by whatever process: it stays, so it is a service
+        for pid, who in (("15", "uhttpd"), ("11", "dnsmasq")):
+            more = router(listen=BASE["listen"] + "\nudp 0 0 0.0.0.0:53535 0.0.0.0:* %s/%s" % (pid, who))
+            watched = "45001 passing\n53535 stays\n"
+            self.differs("listener udp 0.0.0.0:53535: gone", before=more, sockets=watched)
+            self.differs("listener udp 0.0.0.0:53535: new: " + who, after=more, sockets=watched)
+        # nobody watched
+        self.differs("unread listener (before)", "unread listener (after)", sockets=None)
 
     def test_client_id(self):
         self.differs("lease of 02:00:5e:00:53:31", after=router(leases=BASE["leases"].replace("01:02", "01:03")))
@@ -330,7 +355,7 @@ class Expectations(Case):
 
     def test_allow_does_not_cover_unread(self):
         t = router().replace("=== end nft rc=0", "=== end nft rc=1")
-        self.differs("unread nft (after)", allow="nft *\tmeant", after=t)
+        self.differs("unread nft (after)", "unread section nft (after)", allow="nft *\tmeant", after=t)
 
     def test_want(self):
         rc, out = self.compare(want="policy-rule *\tx", **self.gone)
@@ -342,27 +367,183 @@ class Expectations(Case):
         self.assertEqual(rc, 1, out)
 
     def test_known_failure(self):
-        known = "policy-rule IPv4 priority 1010: gone*\tTXE-1 x"
+        known = "policy-rule IPv4 priority 1010: gone*\tTXE-1 x\t1"
         rc, out = self.compare(known=known, **self.gone)
         self.assertEqual(rc, 0, out)
         self.assertIn("VERDICT KNOWN: 0 unexpected, 0 expected, 1 known (TXE-1)", out)
         # it is gone
         rc, out = self.compare(known=known)
         self.assertEqual(rc, 1, out)
-        self.assertIn('GONE       the known failure "policy-rule IPv4 priority 1010: gone*"', out)
+        self.assertIn('GONE       the known failure "policy-rule IPv4 priority 1010: gone*" is no longer there', out)
         # it is there in another way, and something else is
-        rc, out = self.compare(known="policy-rule IPv4 priority 1010: removed*\tTXE-1 x", **self.gone)
+        rc, out = self.compare(known="policy-rule IPv4 priority 1010: removed*\tTXE-1 x\t1", **self.gone)
         self.assertEqual(rc, 1, out)
         self.assertIn("GONE  ", out)
         self.assertIn("CHANGED    policy-rule IPv4 priority 1010: gone", out)
         # unless it is one that does not happen every time; what else changes still fails
-        rc, out = self.compare(known=known + "\tsometimes")
+        rc, out = self.compare(known="policy-rule IPv4 priority 7: new: x\tTXE-1 x\tsometimes")
         self.assertIn("VERDICT PASS", out)
-        rc, out = self.compare(known="route *\tTXE-1 x\tsometimes", **self.gone)
+        rc, out = self.compare(known="policy-rule IPv4 priority 7: new: x\tTXE-1 x\tsometimes", **self.gone)
         self.assertEqual(rc, 1, out)
         # an allowance does not hide a known failure that is still there
-        rc, out = self.compare(known=known, allow="policy-rule *\tx", **self.gone)
+        rc, out = self.compare(known=known, allow="policy-rule *: gone*\tx", **self.gone)
         self.assertIn("VERDICT KNOWN", out)
+        # as often as it was recorded
+        rc, out = self.compare(known=known[:-1] + "2", **self.gone)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is there 1 times, not 2", out)
+        for times, code in (("0-1", 0), ("1-3", 0), ("2-3", 1), ("many", 1)):
+            rc, out = self.compare(known=known[:-1] + times, **self.gone)
+            self.assertEqual(rc, code, out)
+
+
+class Rules(Case):
+    """what may excuse what, so that no operation can pass without having been checked"""
+    def refused(self, **kw):
+        rc, out = self.compare(**kw)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("refused: ", out)
+
+    def test_an_operation_without_proof(self):
+        self.refused(proves="", proof="")
+        self.differs("proof missing: the operation has to prove \"rebooted\", and proved \"\"", proves="rebooted", proof="")
+        self.differs("proof missing", proves="installed rebooted", proof="rebooted\tboot id " + BASE["boot"] + " -> b\ninstalled\tx", after=router(boot="b"))
+        self.differs("proof waited: the operation gave no evidence", proof="waited\t")
+        # what it says is not what the snapshots show
+        self.differs("proof rebooted: proven: ", proves="rebooted", proof="rebooted\tboot id %s -> b" % BASE["boot"])
+
+    def test_a_restart_nobody_meant(self):
+        self.differs("boot router", after=router(boot="b"))
+        self.differs("boot router", "pattern", after=router(boot="b"), allow="boot router: *\tx")
+        self.same(after=router(boot="b"), proves="rebooted", proof="rebooted\tboot id %s -> b" % BASE["boot"])
+
+    def test_status_of_the_operation(self):
+        for rc, text in ((1, "it failed (rc=1)"), (124, "it did not end in time"), (125, "did not take a command"), (126, "restarted under it")):
+            _, out = self.compare(rc=rc)
+            self.assertRegex(out, r"CHANGED    operation status: .*" + re.escape(text))
+            code, out = self.compare(rc=rc, known="operation status\tTXE-1 x")
+            self.assertEqual(code, 1, out)
+            self.assertIn("CHANGED    operation status", out)
+
+    def test_reported_error(self):
+        kw = {"reported": "1\thot install: files changed: a:12/34\n"}
+        self.differs("operation reported: rc=1: hot install: files changed: a:12/34", **kw)
+        rc, out = self.compare(known="operation reported: rc=1: hot install: files changed: a:<n>/<n>\tTXE-1 x", **kw)
+        self.assertEqual(rc, 0, out)
+        for bad in ("operation reported: rc=1: *", "operation reported", "operation *"):
+            self.refused(known=bad + "\tTXE-1 x\t1", **kw)
+
+    def test_known_interruption(self):
+        kw = {"probes": {"tcp past Clash": probe(gaps=[(22, 24)], breaks=[(23, "reset")])}}
+        gap, broken = "gap tcp past Clash: <1.5-2.5> s without an answer, from <1-3> s\tTXE-1 x\n", "broken tcp past Clash: 1x from <1-4> s to <1-4> s: reset\tTXE-1 x\n"
+        rc, out = self.compare(known=gap + broken, **kw)
+        self.assertEqual(rc, 0, out)
+        for other in (gap.replace("1.5-2.5", "5-9"), gap.replace("1-3", "4-9")):
+            rc, out = self.compare(known=other + broken, **kw)
+            self.assertEqual(rc, 1, out)
+        rc, out = self.compare(known=gap + broken.replace("reset", "closed"), **kw)
+        self.assertEqual(rc, 1, out)
+        for bad in ("gap *", "gap tcp past Clash", "gap tcp past Clash: *", "gap tcp past Clash: <n> s without an answer, from <n> s", "broken *", "broken tcp past Clash: *"):
+            self.refused(known=bad + "\tTXE-1 x\t1", **kw)
+            self.refused(known=bad + "\tTXE-1 x\tsometimes", **kw)
+            self.refused(allow=bad + "\tx", **kw)
+
+    def test_breaks_of_two_interruptions(self):
+        self.differs("broken tcp past Clash: 2x from +1.0 s to +2.0 s: x", "broken tcp past Clash: 1x from +20.0 s to +20.0 s: x",
+                     probes={"tcp past Clash": probe(breaks=[(21, "x"), (22, "x"), (40, "x")])})
+
+    def test_end_waits_for_a_silent_probe(self):
+        from probes import ended, may_end
+        self.assertEqual([ended(e) for e in (ConnectionResetError(104, "x"), OSError("closed by the other side"), TimeoutError("timed out"))],
+                         ["closed by the other side", "closed by the other side", "timed out"])
+        self.assertTrue(may_end(100, 100.1, [100, 99.9]))
+        self.assertFalse(may_end(100, 100.1, [100, 99.5]))
+        self.assertFalse(may_end(100, 109.9, [109.8, 99.5]))
+        self.assertTrue(may_end(100, 110.1, [110, 99.5]))
+
+    def test_every_gap_is_reported(self):
+        self.differs("gap tcp past Clash: 2.0", "gap tcp past Clash: 3.0", probes={"tcp past Clash": probe(gaps=[(22, 24), (30, 33)])})
+
+    def test_interruption_by_a_restart(self):
+        kw = {"proves": "rebooted", "proof": "rebooted\tboot id %s -> b" % BASE["boot"], "after": router(boot="b"), "away": "21\t30\tthe router restarted"}
+        self.same(probes={"tcp past Clash": probe(gaps=[(22, 38)], breaks=[(37.1, "silent for 15 s")])}, **kw)
+        # one that began later is not the restart's, and without the proof nothing is
+        self.differs("gap tcp past Clash", probes={"tcp past Clash": probe(gaps=[(55, 57)])}, **kw)
+        self.differs("gap tcp past Clash", probes={"tcp past Clash": probe(gaps=[(22, 32)])}, away=kw["away"])
+
+    def test_a_failure_after_the_restart(self):
+        """the router was back at +10 s; what begins later is not the restart's"""
+        kw = {"proves": "rebooted", "proof": "rebooted\tboot id %s -> b" % BASE["boot"], "after": router(boot="b"), "away": "21\t30\tthe router restarted"}
+        self.differs("gap tcp over the VPN: 2.0", probes={"tcp over the VPN": probe(gaps=[(40, 42)])}, **kw)
+        self.differs("broken tcp over the VPN: 1x from +20.0 s", probes={"tcp over the VPN": probe(breaks=[(40, "closed")])}, **kw)
+        self.differs("dns answers to the probe dns past Clash: b, from +12.0 s",
+                     probes={"dns past Clash": probe(kind="dns", answers=[[1, "a"], [32, "b"], [33, "a"]])}, **kw)
+
+    def test_one_more_restart_than_proven(self):
+        for proof in ("boot id %s -> b" % BASE["boot"], "boot id x -> c", "somehow"):
+            rc, out = self.compare(proves="rebooted", proof="rebooted\t" + proof, after=router(boot="c"), away="21\t30\tx")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("CHANGED    proof rebooted", out)
+
+    def test_an_answer_that_fails_twice(self):
+        """rcode 2 for a moment is known; the second time is not"""
+        known = "dns answers to the probe dns past Clash: rcode 2, from <0-3> s\tTXE-1 x"
+        answers = lambda *l: {"dns past Clash": probe(kind="dns", answers=[[1, "a"]] + [list(x) for x in l])}
+        rc, out = self.compare(known=known, probes=answers((21, "rcode 2"), (22, "a")))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(known=known, probes=answers((21, "rcode 2"), (22, "a"), (50, "rcode 2"), (51, "a")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("rcode 2, from +30.0 s", out)
+        # and the probe keeps each change
+        import probes
+        p = probes.Probe("dns", "192.0.2.1", 53, "x", lambda: False)
+        said = iter("aabbab")
+        p.datagrams = lambda make, take: [take(d) for d in said]
+        with mock.patch.object(probes, "answer", lambda d: d):
+            p.dns()
+        self.assertEqual([a for _, a in p.answers], ["a", "b", "a", "b"])
+
+    def test_a_star_needs_a_count(self):
+        self.refused(known="policy-rule *\tTXE-1 x", **Expectations.gone)
+        self.refused(known="* *\tTXE-1 x\t1", **Expectations.gone)
+        self.refused(allow="* *: gone*\tx", **Expectations.gone)
+
+    def test_a_loss_has_to_be_named(self):
+        """an allowance for a restarted service does not cover one that never came back"""
+        for a, b in ((BASE["services"], dict(SERVICES, mosdns={"instances": {"instance1": {"running": False}}})),
+                     (BASE["services"], {k: v for k, v in SERVICES.items() if k != "mosdns"})):
+            self.differs("process mosdns/instance1: ", allow="process *\trestarted", before=router(services=a), after=router(services=b))
+        self.differs("clash openclash API: new: no-answer", "clash openclash mode: gone", "clash openclash selection of PROXY: gone", "clash openclash exit: gone",
+                     allow="clash *\trestarted", after=router(clash="openclash no-answer"))
+        self.differs("process nginx/instance1 workers: 1 -> 0, ", allow="process *\trestarted", after=router(procs=BASE["procs"].replace("\n21 13 510 nginx", "")))
+
+    def test_what_is_left_out_is_only_what_runs_down(self):
+        self.differs("interface br-lan: removed: txqlen=1000", "interface br-lan: added: txqlen=10", after=router(link=[dict(BASE["link"][0], txqlen=10)]))
+        self.differs("interface br-lan: removed: num_tx_queues=1", "interface br-lan: added: num_tx_queues=4", after=router(link=[dict(BASE["link"][0], num_tx_queues=4)]))
+        a = BASE["addr"][0]["addr_info"][0]
+        rc, out = self.compare(after=router(addr=[{"ifname": "br-lan", "addr_info": [dict(a, valid_life_time=4294967295)]}]))
+        self.assertEqual(rc, 1, out)    # an address that ran out does not any more
+        self.differs("lease of 02:00:5e:00:53:20", after=router(leases=BASE["leases"].replace("1798800500", "0")))
+
+    def test_a_section_nobody_uses(self):
+        for n in ("nfttables", "disk"):
+            self.differs("unread section %s (after): its command failed (rc=1)" % n, after=router().replace("=== end %s rc=0" % n, "=== end %s rc=1" % n))
+        self.differs("unread section more (after): compare.py does not know it", after=router(more="x"))
+
+
+class Sockets(unittest.TestCase):
+    def watch(self, *later, seconds=10):
+        """the answers of sockets.watch for port 45001, held in the snapshot; later: is it still held?"""
+        import sockets
+        t, free = iter(range(100)), "32768 60999\n"
+        left = [BASE["ports"] if held else free for held in later]
+        return sockets.watch(BASE["listen"], BASE["ports"], lambda: left.pop(0) if left else free, seconds, 0, lambda: next(t))
+
+    def test_a_query_goes_away(self):
+        self.assertEqual(self.watch(True, True, False), {"45001": "passing"})
+
+    def test_a_service_stays(self):
+        self.assertEqual(self.watch(*[True] * 30), {"45001": "stays"})
 
 
 if __name__ == "__main__":

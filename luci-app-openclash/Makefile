@@ -115,15 +115,16 @@ define Package/$(PKG_NAME)/preinst
 		[ -n "$$ours" ] && exit 0
 	fi
 #!/bin/sh
-	# instances 2..9 (TXE-12019): postrm deletes them, uci-defaults restores this copy
+	# the extra instances (TXE-12019): postrm deletes them, uci-defaults restores this copy
 	if [ ! -d "/tmp/openclash_instances.bak" ]; then
-		for n in 2 3 4 5 6 7 8 9; do
+		for n in $$(ls /etc/config 2>/dev/null | sed -n 's/^openclash_\([1-9][0-9]*\)$$/\1/p' | sort -nu); do
 			[ -f "/etc/config/openclash_$$n" ] || continue
 			mkdir -p "/tmp/openclash_instances.bak/$$n"
 			cp -f "/etc/config/openclash_$$n" "/tmp/openclash_instances.bak/$$n/uci"
 			[ -d "/etc/openclash_$$n" ] && cp -a "/etc/openclash_$$n" "/tmp/openclash_instances.bak/$$n/home"
 			[ -e "/etc/init.d/openclash_$$n" ] && "/etc/init.d/openclash_$$n" enabled && touch "/tmp/openclash_instances.bak/$$n/enabled"
 		done
+		[ -f "/etc/config/openclash_instances" ] && mkdir -p "/tmp/openclash_instances.bak" && cp -f "/etc/config/openclash_instances" "/tmp/openclash_instances.bak/settings"
 	fi
 	if [ -f "/etc/config/openclash" ] && [ ! -f "/tmp/openclash.bak" ]; then
 		cp -f "/etc/config/openclash" "/tmp/openclash.bak" >/dev/null 2>&1
@@ -142,6 +143,7 @@ define Package/$(PKG_NAME)/preinst
 			[ -f "$$c" ] && [ "$$n" -gt 1 ] 2>/dev/null || continue
 			cmp -s "$$c" "/tmp/openclash_instances.bak/$$n/uci" && [ "$$(sums "/etc/openclash_$$n")" = "$$(sums "/tmp/openclash_instances.bak/$$n/home")" ] || refuse "the settings of instance $$n could not be copied to /tmp"
 		done
+		[ ! -f /etc/config/openclash_instances ] || cmp -s /etc/config/openclash_instances /tmp/openclash_instances.bak/settings || refuse "the instance settings could not be copied to /tmp"
 		# /tmp is gone after a power cut: the same on the disk. uci-defaults puts it back. One that is there
 		# is of an install that was cut short: then the live settings are the package's.
 		# keep_home <home> <dir>: a copy, but links to the cores, which are large and never written in place
@@ -162,6 +164,7 @@ define Package/$(PKG_NAME)/preinst
 				mkdir $$legacy/$$n && cp -p "$$c" $$legacy/$$n/uci && cmp -s "$$c" $$legacy/$$n/uci && { [ ! -d "/etc/openclash_$$n" ] || keep_home "/etc/openclash_$$n" $$legacy/$$n/home; } || { rm -rf $$legacy; refuse "the settings of instance $$n could not be kept on the disk"; }
 				[ ! -e "/tmp/openclash_instances.bak/$$n/enabled" ] || touch $$legacy/$$n/enabled
 			done
+			[ ! -f /etc/config/openclash_instances ] || { cp -p /etc/config/openclash_instances $$legacy/settings && cmp -s /etc/config/openclash_instances $$legacy/settings; } || { rm -rf $$legacy; refuse "the instance settings could not be kept on the disk"; }
 			touch $$legacy/complete && sync
 		fi
 	fi
@@ -187,17 +190,18 @@ define Package/$(PKG_NAME)/prerm
 		exit 1
 	fi
 #!/bin/sh
-	# instances 2..9 (TXE-12019): postrm deletes them, uci-defaults restores this copy
+	# the extra instances (TXE-12019): postrm deletes them, uci-defaults restores this copy
 	if [ ! -d "/tmp/openclash_instances.bak" ]; then
-		for n in 2 3 4 5 6 7 8 9; do
+		for n in $$(ls /etc/config 2>/dev/null | sed -n 's/^openclash_\([1-9][0-9]*\)$$/\1/p' | sort -nu); do
 			[ -f "/etc/config/openclash_$$n" ] || continue
 			mkdir -p "/tmp/openclash_instances.bak/$$n"
 			cp -f "/etc/config/openclash_$$n" "/tmp/openclash_instances.bak/$$n/uci"
 			[ -d "/etc/openclash_$$n" ] && cp -a "/etc/openclash_$$n" "/tmp/openclash_instances.bak/$$n/home"
 			[ -e "/etc/init.d/openclash_$$n" ] && "/etc/init.d/openclash_$$n" enabled && touch "/tmp/openclash_instances.bak/$$n/enabled"
 		done
+		[ -f "/etc/config/openclash_instances" ] && mkdir -p "/tmp/openclash_instances.bak" && cp -f "/etc/config/openclash_instances" "/tmp/openclash_instances.bak/settings"
 	fi
-	for n in 2 3 4 5 6 7 8 9; do
+	for n in $$(ls /etc/init.d 2>/dev/null | sed -n 's/^openclash_\([1-9][0-9]*\)$$/\1/p' | sort -nu); do
 		[ -e "/etc/init.d/openclash_$$n" ] && /etc/init.d/openclash_$$n stop 2>/dev/null
 	done
 	[ -n "$(pidof clash)" ] && /etc/init.d/openclash stop 2>/dev/null
@@ -225,12 +229,13 @@ define Package/$(PKG_NAME)/postrm
 	fi
 	DNSMASQ_CONF_DIR=$${DNSMASQ_CONF_DIR%*/}
 	rm -rf /etc/openclash >/dev/null 2>&1
-	for n in 2 3 4 5 6 7 8 9; do
+	for n in $$(ls /etc/config /etc/init.d 2>/dev/null | sed -n 's/^openclash_\([1-9][0-9]*\)$$/\1/p' | sort -nu); do
 		[ -e "/etc/init.d/openclash_$$n" ] && /etc/init.d/openclash_$$n disable >/dev/null 2>&1
 		rm -rf "/etc/openclash_$$n" "/etc/config/openclash_$$n" "/etc/init.d/openclash_$$n" "/usr/share/ucitrack/luci-app-openclash_$$n.json" >/dev/null 2>&1
 		uci -q delete firewall.openclash_$$n
 	done
 	rm -rf /etc/config/openclash >/dev/null 2>&1
+	rm -f /etc/config/openclash_instances >/dev/null 2>&1
 	rm -rf /tmp/openclash.log >/dev/null 2>&1
 	rm -rf /tmp/openclash_start.log >/dev/null 2>&1
 	rm -rf /tmp/openclash.change >/dev/null 2>&1

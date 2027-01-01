@@ -1,0 +1,511 @@
+// Package fake is a pretend router for tests and for oc-officed-fake. It follows the
+// contract of package backend strictly and complains about what a real router would not
+// survive: two engineers on one VLAN, or opening a network whose core is down.
+//
+// With a file the world outlives the process, like a router's state outlives the daemon.
+// Editing "fail" in that file makes a call fail: {"Gate.Close": "message"}.
+package fake
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"sort"
+	"sync"
+
+	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/numbering"
+	"github.com/txehq/OpenClash/office/internal/rules"
+	"github.com/txehq/OpenClash/office/internal/secret"
+)
+
+type Instance struct {
+	Alloc   numbering.Alloc   `json:"alloc"`
+	Running bool              `json:"running"`
+	Starts  int               `json:"starts"`  // how often the core was started
+	Checked int               `json:"checked"` // the start whose exit was last found good
+	Profile bool              `json:"profile"`
+	Import  int               `json:"import"` // how often a profile was imported
+	Loaded  int               `json:"loaded"` // the import the running core has loaded
+	Rules   rules.Set         `json:"rules"`
+	Now     map[string]string `json:"now"`
+	Nodes   []string          `json:"nodes"` // nodes of its one group, "Main"
+}
+
+type Net struct {
+	VLAN int  `json:"vlan"`
+	Open bool `json:"open"`
+}
+
+type WiFiUser struct {
+	VLAN    int  `json:"vlan"`
+	Enabled bool `json:"enabled"`
+}
+
+type World struct {
+	Instances map[int]*Instance    `json:"instances"`
+	Nets      map[string]*Net      `json:"nets"` // by CIDR
+	WiFi      map[string]*WiFiUser `json:"wifi"` // by engineer id
+	Access    []backend.AccessRule `json:"access"`
+	Fail      map[string]string    `json:"fail"`
+	Calls     []string             `json:"-"`
+}
+
+// Router implements every interface of package backend.
+type Router struct {
+	*shared
+
+	// Around, when set, makes the call: land applies it to the world with the context it is
+	// given. So a test decides when a call takes effect, whether it obeys its context, and
+	// what it returns.
+	Around func(ctx context.Context, call string, instance int, land func(context.Context) error) error
+
+	// Before is called at the start of every call, outside the lock. Tests use it to wait,
+	// to count, and to return an error of their own.
+	Before func(ctx context.Context, call string, instance int) error
+}
+
+// shared is the router itself, which outlives the daemon.
+type shared struct {
+	mu    sync.Mutex
+	file  string
+	world World
+}
+
+// Again is the same router for another daemon, with hooks of its own.
+func (r *Router) Again() *Router { return &Router{shared: r.shared} }
+
+// New makes an empty router, or reads it from file when that exists. file may be empty.
+func New(file string) *Router {
+	r := &Router{shared: &shared{file: file}}
+	r.load()
+	return r
+}
+
+// Backends is the router as the daemon's full set of parts.
+func (r *Router) Backends() backend.Set {
+	return backend.Set{Instances: instances{r}, Gate: gate{r}, Network: network{r}, WiFi: wifi{r},
+		Profiles: profiles{r}, Rules: ruler{r}, Follow: follow{r}}
+}
+
+func (r *shared) load() {
+	calls := r.world.Calls
+	if r.file != "" {
+		if b, err := os.ReadFile(r.file); err == nil {
+			r.world = World{}
+			if err := json.Unmarshal(b, &r.world); err != nil {
+				panic("fake router file: " + err.Error())
+			}
+		}
+	}
+	r.world.Calls = calls
+	w := &r.world
+	if w.Instances == nil {
+		w.Instances = map[int]*Instance{}
+	}
+	if w.Nets == nil {
+		w.Nets = map[string]*Net{}
+	}
+	if w.WiFi == nil {
+		w.WiFi = map[string]*WiFiUser{}
+	}
+	if w.Fail == nil {
+		w.Fail = map[string]string{}
+	}
+}
+
+// Detach ends the use of the file. A call that the daemon no longer waits for changes only the
+// memory of this router afterwards.
+func (r *shared) Detach() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.file = ""
+}
+
+// Edit reads or changes the world.
+func (r *shared) Edit(fn func(*World)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.load()
+	fn(&r.world)
+	r.save()
+}
+
+func (r *shared) save() {
+	if r.file == "" {
+		return
+	}
+	b, err := json.MarshalIndent(r.world, "", " ")
+	if err == nil {
+		if err = os.WriteFile(r.file+".tmp", b, 0o600); err == nil {
+			err = os.Rename(r.file+".tmp", r.file)
+		}
+	}
+	if err != nil {
+		panic("fake router file: " + err.Error())
+	}
+}
+
+func (r *Router) call(ctx context.Context, name string, instance int, fn func(*World) error) error {
+	if r.Before != nil {
+		if err := r.Before(ctx, name, instance); err != nil {
+			return err
+		}
+	}
+	land := func(ctx context.Context) error { return r.land(ctx, name, instance, fn) }
+	if r.Around != nil {
+		return r.Around(ctx, name, instance, land)
+	}
+	return land(ctx)
+}
+
+func (r *Router) land(ctx context.Context, name string, instance int, fn func(*World) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var err error
+	r.Edit(func(w *World) {
+		w.Calls = append(w.Calls, fmt.Sprintf("%s %d", name, instance))
+		if m, ok := w.Fail[name]; ok {
+			err = &backend.Error{Message: m}
+			return
+		}
+		err = fn(w)
+	})
+	return err
+}
+
+func bad(format string, a ...any) error { return &backend.Error{Message: fmt.Sprintf(format, a...)} }
+
+func (w *World) instance(a numbering.Alloc) (*Instance, error) {
+	i, ok := w.Instances[a.Instance]
+	if !ok {
+		return nil, bad("instance %d does not exist", a.Instance)
+	}
+	return i, nil
+}
+
+func (w *World) running(a numbering.Alloc) (*Instance, error) {
+	i, err := w.instance(a)
+	if err == nil && !i.Running {
+		err = bad("instance %d is not running", a.Instance)
+	}
+	return i, err
+}
+
+type instances struct{ *Router }
+
+func (f instances) Ensure(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Instances.Ensure", a.Instance, func(w *World) error {
+		for n, o := range w.Instances {
+			if n != a.Instance && (o.Alloc.FakeIP == a.FakeIP || o.Alloc.Ports == a.Ports || o.Alloc.Mark == a.Mark) {
+				return bad("instance %d has the numbers of instance %d", a.Instance, n)
+			}
+		}
+		i, ok := w.Instances[a.Instance]
+		if !ok {
+			i = &Instance{Nodes: []string{"node-1", "node-2"}, Now: map[string]string{"Main": "node-1"}}
+			w.Instances[a.Instance] = i
+		}
+		i.Alloc = a
+		return nil
+	})
+}
+
+func (f instances) Start(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Instances.Start", a.Instance, func(w *World) error {
+		i, err := w.instance(a)
+		if err != nil {
+			return err
+		}
+		if !i.Profile {
+			return bad("instance %d has no profile", a.Instance)
+		}
+		if !i.Running {
+			i.Running = true
+			i.Starts++
+			i.Loaded = i.Import
+		}
+		return nil
+	})
+}
+
+func (f instances) Reload(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Instances.Reload", a.Instance, func(w *World) error {
+		i, err := w.instance(a)
+		if err != nil {
+			return err
+		}
+		i.Running = true
+		i.Starts++
+		i.Loaded = i.Import
+		return nil
+	})
+}
+
+func (f instances) Stop(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Instances.Stop", a.Instance, func(w *World) error {
+		if i, ok := w.Instances[a.Instance]; ok {
+			i.Running = false
+		}
+		return nil
+	})
+}
+
+func (f instances) Healthy(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Instances.Healthy", a.Instance, func(w *World) error {
+		_, err := w.running(a)
+		return err
+	})
+}
+
+func (f instances) Inspect(ctx context.Context, a numbering.Alloc) (out backend.Running, err error) {
+	err = f.call(ctx, "Instances.Inspect", a.Instance, func(w *World) error {
+		if i, ok := w.Instances[a.Instance]; ok && i.Running {
+			out = backend.Running{Process: fmt.Sprintf("start %d", i.Starts), Config: fmt.Sprintf("import %d, %v", i.Loaded, i.Alloc)}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Instances.Remove", a.Instance, func(w *World) error {
+		delete(w.Instances, a.Instance)
+		return nil
+	})
+}
+
+type gate struct{ *Router }
+
+func (f gate) Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error {
+	name := "Gate.Close"
+	if open {
+		name = "Gate.Open"
+	}
+	return f.call(ctx, name, a.Instance, func(w *World) error {
+		if !current() {
+			return backend.ErrStale
+		}
+		n, ok := w.Nets[a.CIDR.String()]
+		if open {
+			if !ok {
+				return bad("network %s does not exist", a.CIDR)
+			}
+			if _, err := w.running(a); err != nil {
+				return err
+			}
+		}
+		if ok {
+			n.Open = open
+		}
+		return nil
+	})
+}
+
+func (f gate) IsOpen(ctx context.Context, a numbering.Alloc) (open bool, err error) {
+	err = f.call(ctx, "Gate.IsOpen", a.Instance, func(w *World) error {
+		n, ok := w.Nets[a.CIDR.String()]
+		open = ok && n.Open
+		return nil
+	})
+	return open, err
+}
+
+type network struct{ *Router }
+
+func (f network) Ensure(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Network.Ensure", a.Instance, func(w *World) error {
+		for c, n := range w.Nets {
+			if c != a.CIDR.String() && n.VLAN == a.VLAN {
+				return bad("VLAN %d already belongs to %s", a.VLAN, c)
+			}
+		}
+		if n, ok := w.Nets[a.CIDR.String()]; ok {
+			n.VLAN = a.VLAN
+		} else {
+			w.Nets[a.CIDR.String()] = &Net{VLAN: a.VLAN}
+		}
+		return nil
+	})
+}
+
+func (f network) Inspect(ctx context.Context, a numbering.Alloc) (complete bool, err error) {
+	err = f.call(ctx, "Network.Inspect", a.Instance, func(w *World) error {
+		n, ok := w.Nets[a.CIDR.String()]
+		complete = ok && n.VLAN == a.VLAN
+		return nil
+	})
+	return complete, err
+}
+
+func (f network) Remove(ctx context.Context, a numbering.Alloc) error {
+	return f.call(ctx, "Network.Remove", a.Instance, func(w *World) error {
+		delete(w.Nets, a.CIDR.String())
+		return nil
+	})
+}
+
+func (f network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule) error {
+	return f.call(ctx, "Network.SetOfficeAccess", 0, func(w *World) error {
+		w.Access = slices.Clone(list)
+		return nil
+	})
+}
+
+type wifi struct{ *Router }
+
+func (f wifi) set(ctx context.Context, call string, u backend.WiFiUser, on bool) error {
+	return f.call(ctx, call, u.VLAN, func(w *World) error {
+		for id, o := range w.WiFi {
+			if id != u.ID && o.VLAN == u.VLAN {
+				return bad("two Wi-Fi passwords lead to VLAN %d", u.VLAN)
+			}
+		}
+		if on && u.Password == "" {
+			return bad("the Wi-Fi password is empty")
+		}
+		w.WiFi[u.ID] = &WiFiUser{VLAN: u.VLAN, Enabled: on}
+		return nil
+	})
+}
+
+func (f wifi) Ensure(ctx context.Context, u backend.WiFiUser) error {
+	return f.set(ctx, "WiFi.Ensure", u, true)
+}
+
+func (f wifi) Disable(ctx context.Context, u backend.WiFiUser) error {
+	return f.set(ctx, "WiFi.Disable", u, false)
+}
+
+func (f wifi) Delete(ctx context.Context, u backend.WiFiUser) error {
+	return f.call(ctx, "WiFi.Delete", u.VLAN, func(w *World) error {
+		delete(w.WiFi, u.ID)
+		return nil
+	})
+}
+
+type profiles struct{ *Router }
+
+func (f profiles) Import(ctx context.Context, a numbering.Alloc, link secret.Text) error {
+	return f.call(ctx, "Profiles.Import", a.Instance, func(w *World) error {
+		i, err := w.instance(a)
+		if err != nil {
+			return err
+		}
+		if link == "" {
+			return bad("there is no subscription link")
+		}
+		i.Profile = true
+		i.Import++
+		return nil
+	})
+}
+
+func (f profiles) ExitIP(ctx context.Context, a numbering.Alloc) (string, error) {
+	return fmt.Sprintf("203.0.113.%d", a.Slot), f.call(ctx, "Profiles.ExitIP", a.Instance, func(w *World) error {
+		i, err := w.running(a)
+		if err == nil {
+			i.Checked = i.Starts
+		}
+		return err
+	})
+}
+
+type ruler struct{ *Router }
+
+func (f ruler) Apply(ctx context.Context, a numbering.Alloc, s rules.Set) error {
+	return f.call(ctx, "Rules.Apply", a.Instance, func(w *World) error {
+		i, err := w.running(a)
+		if err == nil {
+			i.Rules = s
+		}
+		return err
+	})
+}
+
+func (f ruler) InForce(ctx context.Context, a numbering.Alloc, s rules.Set) (same bool, err error) {
+	err = f.call(ctx, "Rules.InForce", a.Instance, func(w *World) error {
+		i, err := w.running(a)
+		// as text: a list read from the file may be nil where the other is empty
+		same = err == nil && fmt.Sprint(i.Rules) == fmt.Sprint(s)
+		return err
+	})
+	return same, err
+}
+
+func (f ruler) ProfileTarget(ctx context.Context, a numbering.Alloc, _ string) (string, error) {
+	return rules.Proxy, f.call(ctx, "Rules.ProfileTarget", a.Instance, func(w *World) error {
+		_, err := w.running(a)
+		return err
+	})
+}
+
+type follow struct{ *Router }
+
+func (f follow) Groups(ctx context.Context, a numbering.Alloc) ([]backend.Group, error) {
+	out := []backend.Group{}
+	err := f.call(ctx, "Follow.Groups", a.Instance, func(w *World) error {
+		i, err := w.running(a)
+		if err != nil {
+			return err
+		}
+		for g, n := range i.Now {
+			out = append(out, backend.Group{Name: g, Now: n, Options: slices.Clone(i.Nodes)})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		return nil
+	})
+	return out, err
+}
+
+func (f follow) Select(ctx context.Context, a numbering.Alloc, s backend.Selection) error {
+	return f.call(ctx, "Follow.Select", a.Instance, func(w *World) error {
+		i, err := w.running(a)
+		if err != nil {
+			return err
+		}
+		if _, ok := i.Now[s.Group]; !ok || !slices.Contains(i.Nodes, s.Node) {
+			return bad("the control instance has no such group or node")
+		}
+		i.Now[s.Group] = s.Node
+		return nil
+	})
+}
+
+func (f follow) Copy(ctx context.Context, from, to numbering.Alloc) ([]string, error) {
+	var missing []string
+	err := f.call(ctx, "Follow.Copy", to.Instance, func(w *World) error {
+		src, err := w.running(from)
+		if err != nil {
+			return err
+		}
+		dst, err := w.running(to)
+		if err != nil {
+			return err
+		}
+		for g, n := range src.Now {
+			if _, ok := dst.Now[g]; ok && slices.Contains(dst.Nodes, n) {
+				dst.Now[g] = n
+			} else {
+				missing = append(missing, g)
+			}
+		}
+		sort.Strings(missing)
+		return nil
+	})
+	return missing, err
+}
+
+// AddControl makes the control instance, running, if there is none. Nothing in the daemon
+// sets it up yet.
+func (r *Router) AddControl() {
+	r.Edit(func(w *World) {
+		if w.Instances[numbering.ControlInstance] == nil {
+			w.Instances[numbering.ControlInstance] = &Instance{Running: true, Profile: true,
+				Nodes: []string{"node-1", "node-2", "node-3"}, Now: map[string]string{"Main": "node-2"}}
+		}
+	})
+}

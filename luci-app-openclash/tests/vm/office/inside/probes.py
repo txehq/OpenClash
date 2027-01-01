@@ -3,12 +3,12 @@
 the client's network namespace until <out.json>.stop exists.
 
 Every probe asks every 50 ms and notes when each answer arrived (CLOCK_MONOTONIC, one clock for
-the whole container); gaps.py turns the times into the longest gap. Kinds:
+the whole container); compare.py turns the times into the longest gap. Kinds:
   tcp      one connection to an echo; a reset, an EOF or 15 s of silence is a break, then it
            connects again
   udp      one socket to a UDP echo
   dns      one socket, the same query each time (no cache on the way); "answers" lists every
-           different answer
+           different answer and when it first came
   http     one keep-alive connection, one request at a time
   connect  a new TCP connection to an echo each time
 """
@@ -65,6 +65,11 @@ def resolve(name, tries=10):
     raise OSError("no address for %s" % name)
 
 
+def ended(e):
+    """what a break is called: a close and a reset are the same event, and which one comes is chance"""
+    return "closed by the other side" if isinstance(e, (ConnectionResetError, BrokenPipeError)) else str(e) or type(e).__name__
+
+
 class Probe(threading.Thread):
     def __init__(self, kind, host, port, detail, stop):
         super().__init__(daemon=True)
@@ -79,7 +84,7 @@ class Probe(threading.Thread):
             except OSError as e:
                 if self.stop():
                     return
-                self.breaks.append((now(), str(e) or type(e).__name__))
+                self.breaks.append((now(), ended(e)))
                 time.sleep(0.1)
                 if not self.name[0].isdigit():
                     try:
@@ -154,8 +159,8 @@ class Probe(threading.Thread):
     def dns(self):
         def take(d):
             a = answer(d)
-            if a not in self.answers:
-                self.answers.append(a)
+            if not self.answers or self.answers[-1][1] != a:
+                self.answers.append((now(), a))
         self.datagrams(lambda: query(self.detail, self.sent & 0xFFFF), take)
 
     def http(self):
@@ -184,8 +189,15 @@ class Probe(threading.Thread):
                 self.rx.append(now())
 
 
+def may_end(asked, t, last):
+    """may the probes stop, asked to at <asked>? last: each one's last answer. One that is silent at that
+    moment gets up to 10 s, which tells a moment without an answer from traffic that does not come back"""
+    return t - asked > 10 or all(t - x < 0.3 for x in last)
+
+
 def main(client, out):
-    stop = lambda: os.path.exists(out + ".stop")
+    ended, asked = threading.Event(), None
+    stop = ended.is_set
     mine = {}
     for name, (c, kind, host, port, detail) in PROBES.items():
         if c == client:
@@ -193,9 +205,12 @@ def main(client, out):
     for p in mine.values():
         p.start()
     open(out + ".started", "w").close()
-    while not stop():
+    while asked is None or not may_end(asked, now(), [p.rx[-1] if p.rx else 0 for p in mine.values()]):
         time.sleep(0.2)
+        if asked is None and os.path.exists(out + ".stop"):
+            asked = now()
     end = now()
+    ended.set()
     with open(out + ".tmp", "w") as f:
         json.dump({n: {"kind": p.kind, "start": p.start_at, "end": end, "sent": p.sent, "rx": p.rx,
                        "breaks": p.breaks, "answers": p.answers} for n, p in mine.items()}, f)

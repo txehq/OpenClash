@@ -1,0 +1,94 @@
+# The optional package openclash-office (office/, docs/office-network.md): its Go tests, and
+# the x86_64 package built with the OpenWrt SDK. luci-app-openclash is built by txe_package.yml,
+# which this does not touch. Nothing here releases anything.
+name: TXE Office
+
+on:
+  pull_request:
+    paths:
+      - 'office/**'
+      - '.github/workflows/txe_office.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'office/**'
+      - '.github/workflows/txe_office.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: txe-office-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: '1.27.3'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: static checks
+            run: |
+              test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+              go vet ./...
+              go mod tidy -diff
+              go mod verify
+              shellcheck -S warning ci/*.sh tests/vm/*.sh
+              shellcheck -s sh files/prerm files/postrm
+          - name: kill at every step
+            run: go test -race -run '^TestKill|^TestCrash' ./internal/engine
+          - name: random faults
+            run: |
+              OC_STORM_SEEDS=60 go test -race -run '^TestStorm$' ./internal/engine
+              OC_STORM_SEEDS=61-700 go test -run '^TestStorm$' ./internal/engine
+          - name: everything else
+            run: go test -race -skip '^TestKill|^TestCrash|^TestStorm' ./...
+    name: test (${{ matrix.name }})
+    defaults:
+      run:
+        working-directory: office
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: office/go.sum
+      - run: ${{ matrix.run }}
+
+  package:
+    runs-on: ubuntu-24.04 # the SDK needs GNU coreutils, which 26.04 does not have as its default
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: office/go.sum
+      - name: Build tools of the SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install gawk unzip rsync file zstd python3-setuptools libncurses-dev
+      - name: Build and check the package
+        run: bash office/ci/build-package.sh "$RUNNER_TEMP/out"
+      # the daemon on a pretend router, for tests/vm/run.sh and for work on the pages
+      - name: Build the test daemon
+        working-directory: office
+        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/out/" ./cmd/oc-officed-fake
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openclash-office-x86_64
+          path: |
+            ${{ runner.temp }}/out/*.ipk
+            ${{ runner.temp }}/out/oc-officed-fake
+          if-no-files-found: error

@@ -237,6 +237,7 @@ if [ -n "$OC_LEGACY" ]; then
 		[ ! -d "${d}home" ] || ln -s "${d}home" "/tmp/openclash_instances.bak/$n/home"
 		[ ! -f "${d}enabled" ] || touch "/tmp/openclash_instances.bak/$n/enabled"
 	done
+	[ ! -f "$OC_LEGACY/settings" ] || { mkdir -p /tmp/openclash_instances.bak && cp -pf "$OC_LEGACY/settings" /tmp/openclash_instances.bak/settings && cmp -s "$OC_LEGACY/settings" /tmp/openclash_instances.bak/settings; } || exit 1
 fi
 if [ -f "/etc/openclash.keep/complete" ]; then
 	sh /usr/share/openclash/openclash_hot_install.sh --restore || exit 1
@@ -316,6 +317,9 @@ for d in /tmp/openclash_instances.bak/*/; do
 	sync
 	rm -rf "${d}home"
 done
+if [ -f /tmp/openclash_instances.bak/settings ] && [ ! -f /etc/config/openclash_instances ]; then
+	oc_put /tmp/openclash_instances.bak/settings /etc/config/openclash_instances || exit 1
+fi
 
 #long-running requests (streaming log)
 #uhttpd backend (older LuCI)
@@ -348,7 +352,7 @@ if [ -d /etc/nginx/conf.d ]; then
 	[ "$(cat /etc/nginx/conf.d/openclash.conf /etc/nginx/conf.d/openclash.locations 2>/dev/null)" = "$NGINX_WAS" ] || WEB_CHANGED="$WEB_CHANGED nginx"
 fi
 
-#instances 2..9 copied aside by preinst/prerm (TXE-12019, docs/multi-instance.md)
+#extra instances copied aside by preinst/prerm (TXE-12019, docs/multi-instance.md)
 [ -d /tmp/openclash_instances.bak ] && sh /usr/share/openclash/openclash_instance.sh restore >/dev/null 2>&1
 #everything is back
 sync
@@ -356,9 +360,15 @@ sync
 #a hot install (openclash_hot_install.sh) leaves the running instances alone: they keep their
 #core and rules, the new code applies at their next start
 if [ "$OC_HOT_INSTALL" != "1" ]; then
-for n in 2 3 4 5 6 7 8 9; do
-	[ -f "/etc/config/openclash_$n" ] && [ -x "/etc/init.d/openclash_$n" ] && [ -n "$(uci -q get openclash_$n.config.enable | grep 1)" ] && (/etc/init.d/openclash_$n restart >/dev/null 2>&1 &)
+for n in $(oc_instance_list | sed 1d); do
+	[ "$n" -le 9 ] && [ -f "/etc/config/openclash_$n" ] && [ -x "/etc/init.d/openclash_$n" ] && [ -n "$(uci -q get openclash_$n.config.enable | grep 1)" ] && (/etc/init.d/openclash_$n restart >/dev/null 2>&1 &)
 done
+#those from 10 up may be many: one after another (TXE-13739)
+mkdir -p /tmp/lock
+(flock -x 886
+for n in $(oc_instance_list); do
+	[ "$n" -ge 10 ] && [ "$(uci -q get openclash_$n.config.enable)" = "1" ] && /etc/init.d/openclash_$n restart 886>&-
+done) >/dev/null 2>&1 886>/tmp/lock/openclash_start_extra.lock &
 fi
 
 for s in $WEB_CHANGED; do

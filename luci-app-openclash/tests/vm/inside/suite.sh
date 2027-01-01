@@ -6,6 +6,15 @@
 #             over stock and continuity), release tests on the package, the bundled dashboards
 #   suite     hot install over stock, then multi-instance/setup.sh and run.sh
 #   catchall  hot install over stock, then multi-instance/run-catchall.sh
+# and of above9.sh (TXE-13739):
+#   above9    instances 1, 2, 9, 10, 13, 20 and 21 together (multi-instance/run-above9.sh), a
+#             client of each, instance 2 removed, a plain reinstall and a reboot
+#   stock     hot install over stock, a plain reinstall, a reboot: instance 1 as it was
+#   scale     instances 1 and 10..41 started at once, a reboot, some restarted and removed under
+#             open connections (an 8 vCPU, 4 GiB VM)
+#   reboots   REBOOTS (8) reboots with instances 1, 2 and 10, the firewall config checked each time
+#   update    an in-app update with instances 2, 10, 13, 20 and 21
+#   p1        the same from v0.48.002_p1 with instances 1 and 2
 set -uo pipefail
 . /src/vm/inside/common.sh
 PART=$1 PKG=$2
@@ -116,6 +125,208 @@ part_catchall() {
    if grep -q '^DONE failures=0$' <<< "$out" && grep -q '^DONE failures=0$' <<< "$out2" && [ -z "$miss" ] && [ "$f" = 0 ]; then
       result PASS run-catchall "$p PASS, 0 FAIL, c01 c02 c03 c05 c06 c07 all reported"
    else result FAIL run-catchall "$p PASS, $f FAIL${miss:+, not reported:$miss}"; fi
+}
+
+# --- above9.sh -----------------------------------------------------------------------------
+A9="sh /root/mi-tests/run-above9.sh"
+numbers() { vm "$A9 numbers"; }
+# a9 <seconds> <step...>: steps of run-above9.sh, one RESULT each
+a9() {
+   local secs=$1 t; shift
+   for t in "$@"; do
+      step "$t" "$t" "$secs" "$A9 $t"
+      if grep -q '^DONE failures=0$' <<< "$OUT" && grep -q '^PASS' <<< "$OUT" && ! grep -q '^FAIL' <<< "$OUT"; then result PASS "$t" "$(count '^PASS' "$OUT") PASS, 0 FAIL"
+      else result FAIL "$t" "$(grep '^FAIL' <<< "$OUT" | head -2 | tr '\n' ';')"; fi
+   done
+}
+# clients <check> <n...>: a client of each instance gets a fake-ip of that instance's own range
+# on port 53 (instance 1: on its DNS port) and reaches that instance's exit (odd A, even B)
+clients() {
+   local check=$1 n ip r range want ns=ocB from bad="" good=""; shift
+   for n in "$@"; do
+      if [ "$n" = 1 ]; then ns=ocA; from=10.0.0.100; r="@10.0.0.1 -p 7874"; range=198.18.0.1/16
+      else
+         ns=ocB; from=10.40.0.$((100 + n)); r="@10.40.0.1"; range=$(vm "uci -q get openclash_$n.config.fakeip_range")
+         ip -n ocB addr replace "$from/24" dev eth0
+      fi
+      want=127.0.0.2; [ $((n % 2)) = 0 ] && want=127.0.0.3
+      ip=$(ip netns exec "$ns" dig -b "$from" +short +time=3 +tries=3 $r whoami.test | head -1)
+      r=$(ip netns exec "$ns" curl -s -m 8 --interface "$from" --resolve "whoami.test:8099:${ip:-192.0.2.1}" "http://whoami.test:8099/i$n")
+      if python3 -c 'import ipaddress,sys; sys.exit(ipaddress.ip_address(sys.argv[1]) not in ipaddress.ip_interface(sys.argv[2]).network)' "${ip:-192.0.2.1}" "$range" 2>/dev/null && grep -q "^exit=$want " <<< "$r"; then good="$good $n:$ip"
+      else bad="$bad $n(dns '$ip' of $range, http '$r', want $want)"; fi
+   done
+   [ -z "$bad" ] && result PASS "$check" "each client by its own instance:$good" || result FAIL "$check" "$bad"
+}
+# cores <n...>: wait until these instances run, their last start put the rules in place, and no
+# firewall reload is under way (WAN coming up after a boot starts one); prints those that do not
+cores() {
+   local n i f quiet=0
+   for n in "$@"; do
+      f=/tmp/openclash_$n.log; [ "$n" = 1 ] && f=/tmp/openclash.log
+      for i in $(seq 1 90); do vm "awk '/OpenClash Start Running/ { ok = 0 } /OpenClash Start Successful/ { ok = 1 } END { exit !ok }' $f" 2>/dev/null && continue 2; sleep 2; done
+      echo -n " $n"
+   done
+   for i in $(seq 1 90); do
+      if vm "ps w | grep -q '[o]penclash.* reload'" 2>/dev/null; then quiet=0; else quiet=$((quiet + 1)); fi
+      [ "$quiet" -ge 10 ] && return 0
+      sleep 1
+   done
+   echo -n " (a firewall reload does not end)"
+}
+# same <check> <numbers before> <detail> <n...>: these instances run, and no number changed
+same() {
+   local check=$1 before=$2 what=$3 down now; shift 3
+   down=$(cores "$@"); now=$(numbers)
+   [ -z "$down" ] && [ -n "$before" ] && [ "$now" = "$before" ] && result PASS "$check" "$what: instances $* run, every number as before" \
+      || result FAIL "$check" "$what: not up:${down:- none}; $(diff <(echo "$before") <(echo "$now") | head -4 | tr '\n' ' ')"
+}
+# the package's own scripts stop, back up, delete, restore and start every instance
+plain_install() { # <check> <n...>
+   local check=$1 before pids p; shift; before=$(numbers); pids=$(vm "$A9 pids")
+   step "$check" plain 900 "opkg install --force-reinstall /tmp/oc-hot.ipk; echo opkg=\$?"
+   grep -qx opkg=0 <<< "$OUT" || { result FAIL "$check" "opkg failed"; return; }
+   for p in $pids; do vm "kill -0 $p" 2>/dev/null && { result FAIL "$check" "core $p was not stopped"; return; }; done
+   same "$check" "$before" "plain reinstall (backup and restore)" "$@"
+}
+reboot_vm() { # <check> <n...>
+   local check=$1 before i boot; shift; before=$(numbers)
+   boot=$(vm "cat /proc/sys/kernel/random/boot_id")
+   vm "sync; reboot" >/dev/null 2>&1
+   for i in $(seq 1 90); do sleep 2; [ "$(vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || echo "$boot")" != "$boot" ] && { boot=""; break; }; done
+   [ -z "$boot" ] || { result FAIL "$check" "the VM did not reboot"; return; }
+   same "$check" "$before" "reboot" "$@"
+}
+
+part_above9() {
+   prep; hot_install
+   a9 900 a01_default_limit a02_mixed a03_numbers a04_luci
+   clients clients-of-seven 1 2 9 10 13 20 21
+   a9 900 a05_refusals a06_settings a07_never_catch_all a10_fw4_reload a11_excl_race a12_stop_mid_reload a13_services a14_dnsmasq a16_rules_lock a17_dnsmasq_of_2 a18_no_rewrite
+   clients clients-after-refusals 1 2 9 10 13 20 21
+   a9 600 a08_remove_two
+   clients clients-without-2 1 9 10 13 20 21
+   plain_install reinstall 1 9 10 13 20 21
+   a9 120 a09_firewall
+   clients clients-after-reinstall 1 9 10 13 20 21
+   reboot_vm reboot 1 9 10 13 20 21
+   a9 300 a13_services
+   a9 120 a09_firewall
+   clients clients-after-reboot 1 9 10 13 20 21
+}
+
+part_stock() {
+   prep
+   local before; before=$(vm "uci show openclash | grep -E '_port=|fakeip_range|config_path|enable='; ip rule show | grep fwmark")
+   hot_install
+   [ -n "$before" ] && [ "$(vm "uci show openclash | grep -E '_port=|fakeip_range|config_path|enable='; ip rule show | grep fwmark")" = "$before" ] && result PASS stock-unchanged "ports, range, config and mark of instance 1 as on stock" || result FAIL stock-unchanged "instance 1 changed"
+   OUT=$(vm "[ ! -e /etc/config/openclash_instances ] && sh /usr/share/openclash/openclash_instance.sh settings 2>&1; echo rc=\$?")
+   grep -qx limit=9 <<< "$OUT" && [ "$(wc -l <<< "$OUT")" = 7 ] && grep -qx rc=0 <<< "$OUT" && result PASS default-limit "limit 9, no settings file" || result FAIL default-limit "not 9: $OUT"
+   plain_install reinstall 1
+   reboot_vm reboot 1
+   clients clients 1
+   vm "cat > /tmp/b.yaml" < "$VMI/b.yaml" # gone with the reboot
+   a9 900 a15_parallel_start
+}
+
+many_clients() { # many_clients <check> <mode args...>: scale-clients.py with its last line as result
+   local check=$1 rc; shift
+   OUT=$(python3 /src/vm/inside/scale-clients.py "$@"); rc=$?
+   [ "$rc" = 0 ] && result PASS "$check" "$OUT" || result FAIL "$check" "$OUT"
+}
+part_scale() {
+   local all n t0 stop=/work/stream.stop i boot before
+   prep; hot_install
+   all=$(seq -s, 10 41); for n in $(seq 10 41); do ip -n ocB addr replace "10.40.0.$((100 + n))/24" dev eth0; done
+   all=1,$all
+   a9 900 s01_add_many s02_start_all
+   many_clients clients-of-33 stable 5 60 "$all"
+   before=$(numbers)
+   boot=$(vm "cat /proc/sys/kernel/random/boot_id")
+   t0=$(date +%s)
+   vm "sync; reboot" >/dev/null 2>&1
+   many_clients ready-after-reboot stable 45 420 "$all"
+   echo "seconds from the reboot command; the VM's uptime now: $(vm 'cut -d. -f1 /proc/uptime') s, $(( $(date +%s) - t0 )) s since the command"
+   [ -n "$boot" ] && [ "$(vm "cat /proc/sys/kernel/random/boot_id")" != "$boot" ] && [ "$(numbers)" = "$before" ] && result PASS rebooted "a new boot, every number as before" || result FAIL rebooted "same boot or changed numbers"
+   cores 1 $(seq 10 41) > /work/notup; [ -s /work/notup ] && echo "not up:$(cat /work/notup)"
+   a9 300 s03_after_boot
+   # streams of everyone while 15, 27, 33 restart and 20, 36 go
+   rm -f "$stop"
+   python3 /src/vm/inside/scale-clients.py stream "$stop" "$all" > /work/streams & local sp=$!
+   sleep 5
+   a9 400 s04_middle
+   touch "$stop"; wait "$sp"
+   cat /work/streams
+   OUT=$(awk '$1 !~ /^(15|20|27|33|36)$/ { n++; split($2, a, "="); split($3, g, "="); if ($4 != "end=open" || a[2] < 20 || g[2] > 3) bad = bad " " $0 ";"; if (g[2] > m) m = g[2] } END { print n " streams, longest gap " m " s;" bad; exit !(n == 28 && bad == "") }' /work/streams) \
+      && result PASS open-connections "$OUT" || result FAIL open-connections "$OUT"
+   many_clients clients-after-middle stable 5 60 "1,$(seq -s, 10 19),$(seq -s, 21 35),$(seq -s, 37 41)"
+   a9 400 s05_fw4_reload
+}
+
+# REBOOTS reboots, each followed by a check of the whole firewall config
+part_reboots() {
+   prep; hot_install
+   a9 400 r01_setup
+   local k i boot ok=0 n=${REBOOTS:-8}
+   for k in $(seq 1 "$n"); do
+      boot=$(vm "cat /proc/sys/kernel/random/boot_id")
+      vm "sync; reboot" >/dev/null 2>&1
+      for i in $(seq 1 90); do sleep 2; [ "$(vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || echo "$boot")" != "$boot" ] && { boot=""; break; }; done
+      [ -z "$boot" ] || { echo "REBOOT $k: FAIL the VM did not reboot"; break; }
+      OUT=$(vm "$A9 r02_boot" 2>&1); echo "REBOOT $k: $(grep -E '^(PASS|FAIL)' <<< "$OUT" | head -1)"
+      grep -q '^PASS r02' <<< "$OUT" && ok=$((ok + 1))
+      # the next one starts from a whole config
+      grep -q '^PASS r02' <<< "$OUT" || vm "uci show firewall | grep openclash; uci set firewall.openclash=include; uci set firewall.openclash.type=script; uci set firewall.openclash.path=/var/etc/openclash.include; uci commit firewall"
+   done
+   [ "$ok" = "$n" ] && result PASS reboots "$ok of $n reboots with the whole firewall config" || result FAIL reboots "$ok of $n reboots with the whole firewall config"
+}
+
+part_update() {
+   prep; hot_install
+   # the same package with a later version: what the next release is to the updater
+   local d=/work/newpkg; rm -rf "$d"; mkdir -p "$d/c"
+   tar -xzf "$PKG" -C "$d"; tar -xzf "$d/control.tar.gz" -C "$d/c"
+   sed -i 's/^Version: .*/Version: 0.48.002_p99/' "$d/c/control"
+   tar --owner=0 --group=0 -czf "$d/control.tar.gz" -C "$d/c" .
+   tar -czf "$d/new.ipk" -C "$d" ./debian-binary ./data.tar.gz ./control.tar.gz
+   vm "cat > /tmp/oc-new.ipk" < "$d/new.ipk"
+   for n in 110 120 121; do ip -n ocB addr replace "10.40.0.$n/24" dev eth0; done
+   a9 300 u01_setup
+   many_clients clients-before stable 3 60 1,10,20,21
+   a9 900 u02_update
+   many_clients clients-after-update stable 5 90 1,10,20,21
+   reboot_vm reboot 1 2 10 20
+   a9 60 u03_boot
+   many_clients clients-after-reboot stable 5 90 1,10,20
+}
+
+part_p1() {
+   prep
+   local new=$PKG want=$WANT_VER
+   PKG=/state/dl/luci-app-openclash_0.48.002_p1_all.ipk
+   vm "cat > /tmp/oc-hot.ipk" < "$PKG"
+   WANT_VER=$(tar -xzOf "$PKG" ./control.tar.gz | tar -xzO ./control | sed -n 's/^Version: //p')
+   hot_install
+   PKG=$new WANT_VER=$want
+   step two-instances two 600 "sh /root/mi-tests/rollout-b.sh"
+   vm "uci set openclash_2.config.enable_redirect_dns=2; uci -q delete openclash_2.config.instance_src_cidr; uci add_list openclash_2.config.instance_src_cidr=10.40.0.102/32; uci commit openclash_2"
+   step two-instances two2 300 "/etc/init.d/openclash_2 restart"
+   OUT=$(cores 2); [ -z "$OUT" ] || echo "not up:$OUT"
+   clients p1-clients 1 2
+   local uci1 uci2 rules
+   uci1=$(vm "md5sum /etc/config/openclash /etc/config/openclash_2"); rules=$(vm "ip rule show | grep fwmark | sort")
+   vm "cat > /tmp/oc-hot.ipk" < "$PKG"
+   # the helper checks that both cores keep their pids
+   hot_install
+   uci2=$(vm "md5sum /etc/config/openclash /etc/config/openclash_2")
+   [ "$uci1" = "$uci2" ] && [ "$(vm "ip rule show | grep fwmark | sort")" = "$rules" ] && result PASS p1-unchanged "both UCI files and marks as before the hot install" || result FAIL p1-unchanged "$uci1 -> $uci2"
+   clients clients-after-hot 1 2
+   plain_install reinstall 1 2
+   [ "$(vm "md5sum /etc/config/openclash_2")" = "$(tail -1 <<< "$uci1")" ] && result PASS p1-restored "UCI file of instance 2 restored byte for byte" || result FAIL p1-restored "openclash_2 changed"
+   clients clients-after-reinstall 1 2
+   reboot_vm reboot 1 2
+   a9 300 a13_services
+   [ "$(vm "ip rule show | grep fwmark | sed 's/^[0-9]*://' | sort")" = "$(sed 's/^[0-9]*://' <<< "$rules" | sort)" ] && result PASS p1-marks "marks and tables as on p1 after the reboot" || result FAIL p1-marks "$(vm 'ip rule show | grep fwmark')"
+   clients clients-after-reboot 1 2
 }
 
 "part_$PART"

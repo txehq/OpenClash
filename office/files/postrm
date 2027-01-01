@@ -1,0 +1,8 @@
+#!/bin/sh
+# After removal: the state (it holds secrets), the sockets and the portal's user go too.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$PKG_UPGRADE" = "1" ] && exit 0
+rm -rf /etc/oc-office /var/run/oc-office
+rm -f /etc/config/oc-office /etc/config/oc-office-opkg /tmp/.uci/oc-office
+sed -i '/^ocportal:/d' /etc/passwd /etc/shadow /etc/group
+exit 0

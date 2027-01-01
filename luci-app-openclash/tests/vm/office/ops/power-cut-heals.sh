@@ -1,16 +1,17 @@
-# the power fails half-way through the upgrade and nobody runs it again: the next boot puts the installed
-# version back, whole, with its settings and boot links, and removes its copy of them (TXE-13744).
-# What the clients notice is upgrade-power-cut's part
-allow_package_files; allow_reboot
-known_instance2_boot
-prepare() { hot_install "$RELEASE" && instance2_add && next_version "$PACKAGE" /work/next.ipk; }
+# the same between two versions of our package, whose boot starts both instances: every setting and file, the
+# boot links and what opkg knows are the same after the boot, and the kept copy is gone (TXE-13744)
+. "$OFF/router/helpers.sh"
+proves install-cut rebooted same
+allow_reboot
+known_after_start 30
+ROUTER_TMP=/root
+prepare() { hot_install "$PACKAGE" && instance2_add && next_version "$PACKAGE" /work/next.ipk; }
 op() {
    vm "cat > /root/office-sums.sh" < "$OFF/router/sums.sh"
-   on_router 60 'sh /root/office-sums.sh > /root/was; cat /proc/sys/kernel/random/boot_id > /root/boot.was; grep "^Version" /root/was' || return 1
-   hot_install_killed /work/next.ipk power && boot "$IMG" && { office_ready 240; core_ready 1 30; true; } || return 1
-   on_router 60 'cmp -s /root/boot.was /proc/sys/kernel/random/boot_id && { echo "it did not boot"; exit 1; }
-      # not config/firewall: its bytes differ, its content does not. The office compares the content
-      sh /root/office-sums.sh | grep -v " config/firewall$" > /root/now; sed -i "/ config\/firewall$/d" /root/was
-      cmp /root/was /root/now && echo "the same $(wc -l < /root/was) lines after the boot" && rm -f /root/was /root/now /root/boot.was /root/office-sums.sh && exit 0
-      grep -vxFf /root/was /root/now | head -n 20; echo ---; grep -vxFf /root/now /root/was | head -n 20; exit 1'
+   on_router 60 'sh /root/office-sums.sh > /root/was; grep "^Version" /root/was'
+   install_power_cut /work/next.ipk
+   on_router 60 'sh /root/office-sums.sh > /root/now
+      cmp /root/was /root/now || { grep -vxFf /root/was /root/now | head -n 20; echo ---; grep -vxFf /root/now /root/was | head -n 20; exit 1; }
+      echo "the same $(wc -l < /root/was) lines after the boot" > /root/office-evidence; rm -f /root/was /root/now /root/office-sums.sh'
+   prove same evidence
 }

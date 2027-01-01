@@ -1,0 +1,85 @@
+# helpers.sh: for the operations of TXE-13744 in ../ops, beside ../inside/lib.sh
+
+# hot_refused <ipk> <reason> [<ipk whose helper it is>]: the hot install says no, and opkg's record is the
+# same. Proves "refused"
+hot_refused() {
+   local was now out rc=0
+   put_package "$1" "$ROUTER_TMP/office-pkg.ipk" && hot_helper "${3:-$1}" "$ROUTER_TMP/oc-hot.sh" && was=$(vm "$PKG_RECORD") || return 1
+   out=$(on_router 120 "sh $ROUTER_TMP/oc-hot.sh $ROUTER_TMP/office-pkg.ipk") || rc=$?
+   echo "$out"; now=$(vm "$PKG_RECORD") || return 125
+   [ "$rc" = 1 ] && [ -n "$was" ] && [ "$was" = "$now" ] && grep -q "^hot install: refused, nothing was changed: $2" <<< "$out" || { echo "not refused: rc=$rc, \"$was\" -> \"$now\""; return 1; }
+   proven refused "rc=1, $(grep refused <<< "$out"); opkg has $now"
+}
+# healed <ipk>: nobody does anything after a kill: within a minute the version of this package is back,
+# whole, and nothing is left of the install. Proves "healed"
+healed() {
+   prove healed on_router 90 "i=0; while [ -e /etc/openclash.keep ] && [ \$i -lt 60 ]; do sleep 1; i=\$((i + 1)); done
+      ls -d /etc/openclash.keep* /etc/uci-defaults/*openclash* 2>/dev/null && { echo 'left over'; exit 1; }
+      for f in \$(grep -v '^/etc/uci-defaults/\|^/usr/share/openclash/ui/' /usr/lib/opkg/info/luci-app-openclash.list); do [ -e \$f ] || { echo \"missing: \$f\"; exit 1; }; done
+      [ \"\$(sha256sum /$PKG_FILE | cut -d' ' -f1)\" = $(ipk_sha "$1" "$PKG_FILE") ] || { echo 'files of another version'; exit 1; }
+      [ \"\$(opkg status luci-app-openclash | sed -n 's/^Version: //p')\" = $(ipk_field "$1" Version) ] || { echo 'opkg has another version'; exit 1; }
+      echo \"after \$i s version $(ipk_field "$1" Version) is back, whole\""
+}
+# evidence: what an operation's script on the router has found and written there
+evidence() { vm "cat $ROUTER_TMP/office-evidence"; }
+
+# servfail_known: for operations that install dozens of times. Under disk load AdGuard Home now and then
+# gets no answer from mosdns for 5 s and says SERVFAIL. Measured on 2027-01-01, a query every 50 ms: 2 of
+# 6001 while the router only unpacked and copied files, without opkg or OpenClash, 4 of 3000 during 39
+# installs, 0 of 6001 idle; Clash itself answered all of them, within 22 ms
+servfail_known() { known "dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 2, from <0-900> s" "TXE-13744 disk load alone makes AdGuard Home say SERVFAIL now and then (router/helpers.sh)" 0-12; }
+
+# next_payload <ipk> <out>: next_version, with one script that differs, so that files of one version beside
+# those of the other are noticed
+next_payload() {
+   local t f=usr/share/openclash/openclash_geo.sh; t=$(mktemp -d)
+   next_version "$1" "$t/v.ipk" && mkdir "$t/p" "$t/d" && tar -xzf "$t/v.ipk" -C "$t/p" && tar -xzpf "$t/p/data.tar.gz" -C "$t/d" &&
+   echo "# payload p99" >> "$t/d/$f" &&
+   { [ ! -f "$t/d/usr/share/openclash/files.md5" ] || sed -i "s#^.*  \./$f\$#$(md5sum < "$t/d/$f" | cut -d' ' -f1)  ./$f#" "$t/d/usr/share/openclash/files.md5"; } &&
+   tar --owner=0 --group=0 -czf "$t/p/data.tar.gz" -C "$t/d" . && tar -czf "$2" -C "$t/p" . && rm -rf "$t"
+}
+
+# note_package <version> <out>: a small package with one settings file, /etc/office_note
+note_package() {
+   local t; t=$(mktemp -d)
+   mkdir -p "$t/c" "$t/d/etc" && echo "version $1" > "$t/d/etc/office_note" && echo /etc/office_note > "$t/c/conffiles" && echo 2.0 > "$t/debian-binary" &&
+   printf 'Package: office-note\nVersion: %s\nArchitecture: all\nInstalled-Size: 1\nDescription: for a test\n' "$1" > "$t/c/control" &&
+   tar --owner=0 --group=0 -czf "$t/control.tar.gz" -C "$t/c" . && tar --owner=0 --group=0 -czf "$t/data.tar.gz" -C "$t/d" . &&
+   tar --owner=0 --group=0 -czf "$2" -C "$t" ./debian-binary ./control.tar.gz ./data.tar.gz && rm -rf "$t"
+}
+
+# known_away <times> <latest second it begins> <least s> <most s>: instance 1's clients without Clash
+known_away() {
+   local w="TXE-13741 plain opkg stops the core, and it starts again" b="from <0-$2> s" e="<1-$(($2 + $4 + 15))>" d="dns answers to the probe dns through AdGuard Home, mosdns and Clash" p
+   known "$d: rcode 2, $b" "$w" "1-$1"
+   known "$d: rcode 0 198.18.<0-1>, from <5-$(($2 + $4))> s" "$w" "0-$1"
+   known "gap udp through Clash: <$3-$4> s without an answer, $b" "$w" "$1"
+   for p in "new connections" tcp "tcp of the static lease"; do
+      known "gap $p through Clash: <$3-$4> s without an answer, $b" "$w" "$1"
+      # two times close together are one line
+      known "broken $p through Clash: <20-700>x $b to $e s: [Errno 101] Network is unreachable" "$w" "1-$1"
+      [ "$p" = "new connections" ] || known "broken $p through Clash: 1x $b to <0-$2> s: closed by the other side" "$w" "$1"
+   done
+}
+# known_plain <one|two> [<times> <latest second>]: what plain opkg does to instance 1, and with "two" to
+# instance 2 as well: it stops the cores, and they start again (docs/multi-instance.md)
+known_plain() {
+   local w="TXE-13741 plain opkg stops the core, and it starts again" a="NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>"
+   known_dnsmasq_restart
+   known_all "$w" <<E
+process openclash/openclash: $REPLACED
+process openclash-watchdog/openclash-watchdog: $REPLACED
+dns laptop whoami.test A: $a
+dns laptop whoami.test A over TCP: $a
+dns printer whoami.test A: $a
+E
+   known_away "${2:-1}" "${3:-8}" 13 30
+   known_after_start 25
+   [ "$1" != two ] || instance2_restart_allow "plain opkg restarts the instances"
+}
+# known_old_postrm <latest second>: the postrm of stock and of v0.48.002_p1 reloads nginx
+known_old_postrm() {
+   local w="TXE-13744 the scripts of the version that is replaced reload nginx"
+   known "process nginx/instance1 workers: 2 -> 2, 2 of them new" "$w"
+   known "broken http to nginx: <1-2>x from <0-$1> s to <0-$1> s: closed by the other side" "$w"
+}
