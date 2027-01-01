@@ -1,0 +1,57 @@
+{
+	"admin/services/openclash-office": {
+		"title": "Office Network",
+		"order": 51,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "openclash-office" ]
+		}
+	},
+
+	"admin/services/openclash-office/engineers": {
+		"title": "Engineers",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "openclash-office/engineers"
+		}
+	},
+
+	"admin/services/openclash-office/control": {
+		"title": "Control",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "openclash-office/control"
+		}
+	},
+
+	"admin/services/openclash-office/company-rules": {
+		"title": "Company rules",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "openclash-office/company-rules"
+		}
+	},
+
+	"admin/services/openclash-office/reload": {
+		"title": "Reload",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "openclash-office/reload"
+		}
+	},
+
+	"admin/services/openclash-office/api": {
+		"action": {
+			"type": "call",
+			"module": "luci.openclash_office",
+			"function": "api",
+			"post": true
+		}
+	}
+}
