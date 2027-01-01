@@ -64,6 +64,8 @@ Three containers, one VM each on a fresh copy of the stock image, in parallel
 | c catchall | hot install over stock, `run-catchall.sh` c01, a client of instance 2 on port 53, then c02-c07: each reported, `DONE failures=0` |
 | apk | `version-scheme.sh` in `alpine:edge` (apk-tools 3) against the package's `openclash_update.sh` |
 
+Part a also runs `release/one-line-fields.sh`: "Read Config" writes each value of a profile as one value.
+
 It prints one line per check and `RUN PASS`, or `RUN FAIL` and exits 1: a FAIL, a check that
 did not report, or a part that exited non-zero. Logs: `$OCVM_DIR/runs/<time>/` (`summary.txt`,
 one log per part, `rollout.log`).
