@@ -447,7 +447,9 @@ class Rules(Case):
                      probes={"tcp past Clash": probe(breaks=[(21, "x"), (22, "x"), (40, "x")])})
 
     def test_end_waits_for_a_silent_probe(self):
-        from probes import may_end
+        from probes import ended, may_end
+        self.assertEqual([ended(e) for e in (ConnectionResetError(104, "x"), OSError("closed by the other side"), TimeoutError("timed out"))],
+                         ["closed by the other side", "closed by the other side", "timed out"])
         self.assertTrue(may_end(100, 100.1, [100, 99.9]))
         self.assertFalse(may_end(100, 100.1, [100, 99.5]))
         self.assertFalse(may_end(100, 109.9, [109.8, 99.5]))

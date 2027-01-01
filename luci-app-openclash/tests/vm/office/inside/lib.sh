@@ -273,12 +273,14 @@ install_stopped() {
    put_package "$1" /tmp/office-pkg.ipk || return
    if [ "${2:-}" = opkg ]; then vm "echo 'exec opkg install --force-reinstall /tmp/office-pkg.ipk' > /tmp/office-cut.sh"
    else hot_helper "$1" /tmp/oc-hot.sh && vm "echo 'exec sh /tmp/oc-hot.sh /tmp/office-pkg.ipk' > /tmp/office-cut.sh"; fi || return
-   on_router 90 "f=/$PKG_FILE; was=\$(ls -i \$f) && record=\$($PKG_RECORD) && sync || exit 1
+   on_router 90 "f=/$PKG_FILE; was=\$(ls -i \$f) && record=\$($PKG_RECORD) && ln \$f /root/office-was && sync || exit 1
       setsid sh /tmp/office-cut.sh > /tmp/office-hot.out 2>&1 < /dev/null &
-      # by the clock, without a pause: the router's sleep takes whole seconds only
-      now() { cut -d. -f1 /proc/uptime; }; end=\$((\$(now) + 60))
-      while [ \"\$(ls -i \$f 2>/dev/null)\" = \"\$was\" ]; do [ \$(now) -lt \$end ] || { echo 'opkg did not begin to replace the files in 60 s'; cat /tmp/office-hot.out; exit 1; }; done
+      # without a pause, because the router's sleep takes whole seconds only, and with built-in commands
+      # only: on a busy host opkg is done before a loop that starts processes sees it
+      read -r now x < /proc/uptime; end=\$((\${now%%.*} + 60))
+      while [ \$f -ef /root/office-was ]; do read -r now x < /proc/uptime; [ \${now%%.*} -lt \$end ] || { echo 'opkg did not begin to replace the files in 60 s'; rm /root/office-was; cat /tmp/office-hot.out; exit 1; }; done
       killall -STOP opkg || { echo 'opkg does not run any more'; exit 1; }
+      rm /root/office-was
       [ \"\$($PKG_RECORD)\" = \"\$record\" ] || { echo 'opkg had finished'; killall -CONT opkg; exit 1; }
       echo \"opkg (pid \$(pidof opkg)) stopped while it replaces the files: \$f was inode \${was%% *}, is \$(ls -i \$f 2>/dev/null || echo gone); opkg still has \$record\""
 }
@@ -395,7 +397,7 @@ known_instance2_stop() { # the office's dnsmasq answers only local names
 }
 # known_clash_away "<ticket> <reason>" <least seconds> <most seconds>
 known_clash_away() {
-   local p l r="<0-5>" e="<$2-$(($3 + 15))>" unreachable="[Errno 101] Network is unreachable"
+   local p r="<0-5>" e="<$2-$(($3 + 15))>" unreachable="[Errno 101] Network is unreachable"
    known_all "$1" <<E2
 process openclash/openclash: $REPLACED
 process openclash-watchdog/openclash-watchdog: $REPLACED
@@ -410,9 +412,9 @@ broken new connections through Clash: <50-300>x from $r s to $e s: $unreachable
 E2
    for p in "tcp through Clash" "tcp of the static lease through Clash"; do known_all "$1" <<E2
 gap $p: <$2-$3> s without an answer, from $r s
+broken $p: 1x from $r s to $r s: closed by the other side
 broken $p: <50-300>x from $r s to $e s: $unreachable
 E2
-   for l in "closed by the other side" "[Errno 104] Connection reset by peer"; do sometimes "broken $p: 1x from $r s to $r s: $l" "$1"; done
    done
    known_after_start "$3"
 }

@@ -65,6 +65,11 @@ def resolve(name, tries=10):
     raise OSError("no address for %s" % name)
 
 
+def ended(e):
+    """what a break is called: a close and a reset are the same event, and which one comes is chance"""
+    return "closed by the other side" if isinstance(e, (ConnectionResetError, BrokenPipeError)) else str(e) or type(e).__name__
+
+
 class Probe(threading.Thread):
     def __init__(self, kind, host, port, detail, stop):
         super().__init__(daemon=True)
@@ -79,7 +84,7 @@ class Probe(threading.Thread):
             except OSError as e:
                 if self.stop():
                     return
-                self.breaks.append((now(), str(e) or type(e).__name__))
+                self.breaks.append((now(), ended(e)))
                 time.sleep(0.1)
                 if not self.name[0].isdigit():
                     try:
