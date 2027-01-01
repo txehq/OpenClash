@@ -47,13 +47,15 @@ oc_put_all() {
 }
 
 #oc_commit <config>: as "uci commit", which ignores write errors: on a full disk it renames a cut file into
-#the place of the live one. So the same content goes to a file beside it, is compared, and then renamed
+#the place of the live one. So the same content goes to a file beside it, is compared, and then renamed.
+#oc_commit <config> <dir>: the content is that of the file in this folder, as with "uci import"
 oc_commit() {
 	local new="/etc/config/.$1.oc_new" rc=1
+	set -- "$1" "${2:-/etc/config}"
 	rm -f "$new"
 	#cp: for the owner and the mode
-	if cp -p "/etc/config/$1" "$new" && uci -q export "$1" | sed 1d > "$new" && [ -s "$new" ] &&
-		[ "$(uci -q export "$1" | sed 1d | md5sum)" = "$(md5sum < "$new")" ]; then
+	if cp -p "/etc/config/$1" "$new" && uci -q -c "$2" export "$1" | sed 1d > "$new" && [ -s "$new" ] &&
+		[ "$(uci -q -c "$2" export "$1" | sed 1d | md5sum)" = "$(md5sum < "$new")" ]; then
 		sync
 		rc=0
 	fi 2>/dev/null
@@ -94,17 +96,20 @@ if [ -f /etc/openclash/uci/openclash ]; then
 	cp -f /etc/config/openclash /tmp/openclash.config.before_merge 2>/dev/null
 	# uci export writes every value between single quotes; a value may span lines, so "config"
 	# starts a section only where no quote is open (TXE-13768)
+	rm -rf /tmp/openclash.merged; mkdir /tmp/openclash.merged
 	/sbin/uci -q export openclash > /tmp/openclash.export 2>/dev/null
 	awk -v keep=1 '
 		!open && /^config /{ keep = ($2 != "groups" && $2 != "proxy-provider" && $2 != "servers") }
 		keep
-		{ gsub(/\047\\\047\047/, ""); if (gsub(/\047/, "") % 2) open = !open }' /tmp/openclash.export > /tmp/openclash.merged 2>/dev/null
-	echo >> /tmp/openclash.merged
-	cat /etc/openclash/uci/openclash >> /tmp/openclash.merged
-	if [ -s /tmp/openclash.export ] && /sbin/uci -q -f /tmp/openclash.merged import openclash && /sbin/uci -q commit openclash; then
+		{ gsub(/\047\\\047\047/, ""); if (gsub(/\047/, "") % 2) open = !open }' /tmp/openclash.export > /tmp/openclash.merged/openclash 2>/dev/null
+	echo >> /tmp/openclash.merged/openclash
+	#the export has the uncommitted changes, the merged file must not get them a second time
+	/sbin/uci -q revert openclash
+	#a cat that fails: /tmp is full
+	if [ -s /tmp/openclash.export ] && cat /etc/openclash/uci/openclash >> /tmp/openclash.merged/openclash && oc_commit openclash /tmp/openclash.merged; then
 		rm -rf /etc/openclash/uci
 	fi
-	rm -f /tmp/openclash.merged /tmp/openclash.export
+	rm -rf /tmp/openclash.merged /tmp/openclash.export
 fi
 
 mkdir -p /lib/upgrade/keep.d

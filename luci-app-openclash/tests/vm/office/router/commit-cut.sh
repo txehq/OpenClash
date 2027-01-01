@@ -47,5 +47,32 @@ rm -f /etc/config/fill; cp -p /tmp/fw.old /etc/config/firewall; echo "config hal
 sh /tmp/commit.sh || fail "it fails with enough space"
 [ "$(sum)" = "$new" ] || fail "not what uci itself writes"
 [ -z "$(uci changes firewall)" ] && [ ! -e /etc/config/.firewall.oc_new ] || fail "something is left over"
+
+# the same for the sections that older builds kept in /etc/openclash/uci, with values of several lines
+{ sed -n '/^oc_commit() {/,/^}/p' /tmp/luci-openclash; sed -n '/^if \[ -f \/etc\/openclash\/uci\/openclash \]/,/^fi/p' /tmp/luci-openclash; } > /tmp/merge.sh
+U=/etc/openclash/uci; [ ! -e $U ] || fail "$U is there already"
+long="$(printf 'one\nconfig groups\n\toption it'\''s "two"')"
+{ i=0; while [ "$i" -lt 120 ]; do i=$((i + 1)); printf "\nconfig office_rule\n\toption name 'office %03d'\n\toption text 'some more text to fill the file'\n" "$i"; done; } >> /etc/config/openclash
+uci set openclash.office_long=office; uci set openclash.office_long.text="$long"; uci commit openclash
+cp -p /etc/config/openclash /tmp/oc.keep
+printf "\nconfig groups\n\toption name 'old'\n" >> /etc/config/openclash; cp -p /etc/config/openclash /tmp/oc.old
+printf "config groups\n\toption name 'moved'\n" > /tmp/oc.moved
+{ cat /tmp/oc.keep; echo; cat /tmp/oc.moved; } > /tmp/oc.both; uci -f /tmp/oc.both import openclash; merged=$(md5sum < /etc/config/openclash) before=$(md5sum < /tmp/oc.old) m=0 bad=0
+for free in 0 1 2 3 4 5 6 7 8 9 10 40; do
+   for moment in 4 9 14 19 24 28 31; do
+      rm -f /etc/config/fill /etc/config/.openclash*; cp -p /tmp/oc.old /etc/config/openclash; mkdir -p $U; cp /tmp/oc.moved $U/openclash
+      dd if=/dev/zero of=/etc/config/fill bs=4096 2>/dev/null
+      dd if=/dev/zero of=/etc/config/fill bs=4096 count=$(($(wc -c < /etc/config/fill) / 4096 - free)) 2>/dev/null
+      setsid sh /tmp/merge.sh >/dev/null 2>&1 &
+      p=$!; j=0
+      while { [ "$j" -lt "$((full * moment / 14))" ] || [ "$moment" = 31 ]; } && kill -0 "$p" 2>/dev/null; do j=$((j + 1)); done
+      kill -9 -"$p" 2>/dev/null; wait "$p" 2>/dev/null; m=$((m + 1))
+      # the old file only goes when its sections have moved
+      case "$(md5sum < /etc/config/openclash)" in "$merged") ;; "$before") [ -f $U/openclash ] || bad=$((bad + 1)) ;; *) bad=$((bad + 1)) ;; esac
+   done
+done
+now=$(md5sum < /etc/config/openclash) text=$(uci -q get openclash.office_long.text)
+[ "$bad" = 0 ] || { rm -rf $U; fail "OpenClash's settings were cut short or lost sections after $bad of $m merges"; }
+[ "$now" = "$merged" ] && [ ! -e $U ] && [ "$text" = "$long" ] || { rm -rf $U; fail "with enough space the sections are not merged"; }
 umount /etc/config; rm -rf /tmp/config.was
-echo "$n runs on a full disk, $killed killed: the live file was never cut, $done times new and whole" > /tmp/office-evidence
+echo "$m merges of old sections: whole each time; $n runs on a full disk, $killed killed: the live file was never cut, $done times new and whole" > /tmp/office-evidence
