@@ -1,0 +1,13 @@
+#!/bin/sh
+# Before removal: take down what the office network made on this router, while the daemon
+# that knows how is still here. A failure keeps the package, so that no network is orphaned.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$PKG_UPGRADE" = "1" ] && exit 0
+/etc/init.d/oc-office stop >/dev/null 2>&1
+i=0
+while pidof oc-officed >/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); done
+/usr/sbin/oc-officed -teardown || {
+	echo "openclash-office: not removed, because an engineer's network could not be taken down." >&2
+	exit 1
+}
+exit 0

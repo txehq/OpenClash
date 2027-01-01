@@ -25,6 +25,7 @@ import subprocess
 import sys
 
 OURS = {
+    "txe_office.yml",
     "txe_package.yml",
     "txe_upstream_sync.yml",
     "txe_workflow_guard.yml",
