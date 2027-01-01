@@ -311,7 +311,9 @@ def files(s):
 def listener(s, watched=None):
     """every listening socket. A UDP socket on a port the kernel hands out may be a query under way
     or a service: sockets.py watched which of them went away by themselves. Without its word (None,
-    between the two snapshots before the operation) they are left out"""
+    between the two snapshots before the operation) they are left out. The program's name is the one of
+    the process: netstat prints its title, which differs between the processes that share a socket"""
+    names = {f[0]: f[3] for f in (l.split(None, 3) for l in section(s, "procs").split("\n")) if len(f) > 3}
     out, high = {}, query_ports(section(s, "listen"), section(s, "ports"))
     for l in section(s, "listen").split("\n"):
         f = l.split()
@@ -325,7 +327,8 @@ def listener(s, watched=None):
                 raise Unread("nobody watched whether UDP port %s is a listener" % port)
             if watched[port] == "passing":
                 continue
-        out["%s %s" % (f[0], f[3])] = l.split("/", 1)[1].split()[0] if re.search(r"\d+/\S", l) else "?"
+        m = re.search(r"\s(\d+)/(\S+)", l)
+        out["%s %s" % (f[0], f[3])] = names.get(m.group(1), m.group(2)) if m else "?"
     return out
 
 

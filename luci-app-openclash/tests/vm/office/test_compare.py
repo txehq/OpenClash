@@ -210,6 +210,12 @@ class Changed(Case):
         k = "exit laptop by name"
         self.differs(k + ": 200 exit=203.0.113.201 -> 200 exit=203.0.113.202", ca=clients(changed={k: "200 exit=203.0.113.202"}))
 
+    def test_listener_shared_by_master_and_worker(self):
+        line = "\ntcp 0 0 0.0.0.0:8088 0.0.0.0:* LISTEN %s"
+        a, b = (router(listen=BASE["listen"] + line % who) for who in ("13/uci.conf", "21/nginx: worker"))
+        self.same(before=a, after=b)
+        self.differs("listener tcp 0.0.0.0:8088: nginx -> mosdns", before=a, after=router(listen=BASE["listen"] + line % "12/mosdns"))
+
     def test_config_file_listener_selection(self):
         self.differs("config network.lan.ipaddr", "file /etc/mosdns/config.yaml", "listener tcp 0.0.0.0:80",
                      "clash openclash selection of PROXY: exit-A -> exit-B",
@@ -333,8 +339,8 @@ class Expectations(Case):
 
     def test_service_on_a_high_udp_port(self):
         # by whatever process: it stays, so it is a service
-        for who in ("uhttpd", "dnsmasq"):
-            more = router(listen=BASE["listen"] + "\nudp 0 0 0.0.0.0:53535 0.0.0.0:* 15/" + who)
+        for pid, who in (("15", "uhttpd"), ("11", "dnsmasq")):
+            more = router(listen=BASE["listen"] + "\nudp 0 0 0.0.0.0:53535 0.0.0.0:* %s/%s" % (pid, who))
             watched = "45001 passing\n53535 stays\n"
             self.differs("listener udp 0.0.0.0:53535: gone", before=more, sockets=watched)
             self.differs("listener udp 0.0.0.0:53535: new: " + who, after=more, sockets=watched)

@@ -7,6 +7,7 @@ known_all "$why" <<'E2'
 304x config openclash.*: gone (was: *
 1x file /etc/init.d/openclash: gone (was: *
 E2
+sometimes "package luci-app-openclash: gone (was: 0.48.002_p1)" "$why"
 # which of its files are gone depends on where opkg was killed
 for f in china_ip6_route.ipset china_ip_route.ipset Country.mmdb GeoSite.dat custom/openclash_custom_chnroute6_pass.list custom/openclash_custom_chnroute_pass.list custom/openclash_custom_domain_dns.list custom/openclash_custom_domain_dns_policy.list \
    custom/openclash_custom_fake_filter.list custom/openclash_custom_fallback_filter.yaml custom/openclash_custom_firewall_rules.sh custom/openclash_custom_hosts.list custom/openclash_custom_localnetwork_ipv4.list custom/openclash_custom_localnetwork_ipv6.list custom/openclash_custom_overwrite.sh custom/openclash_custom_proxy_server_dns_policy.list \
