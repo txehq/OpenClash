@@ -98,14 +98,8 @@ jobs:
             tar xf ${{ matrix.target.sdk_tar }}
             mv openwrt-sdk-* ${{ matrix.target.sdk_dir }}
           else
-            BASE_URL="https://downloads.openwrt.org/snapshots/targets/x86/64/"
-            SDK_NAME=$(curl -sf $BASE_URL | grep -oE 'openwrt-sdk-x86-64[^"]+\.tar\.zst' | head -n 1)
-            # txe: no -k: the certificate is checked
-            if ! curl -SLf --connect-timeout 30 --retry 2 "$BASE_URL/$SDK_NAME" -o "./tmp/${{ matrix.target.sdk_tar }}"; then
-              BASE_URL2="https://mirrors.pku.edu.cn/files/openwrt/snapshots/targets/x86/64/"
-              SDK_NAME=$(curl -sf $BASE_URL2 | grep -oE 'openwrt-sdk-x86-64[^"]+\.tar\.zst' | head -n 1)
-              curl -SLf --connect-timeout 30 --retry 2 "$BASE_URL2/$SDK_NAME" -o "./tmp/${{ matrix.target.sdk_tar }}"
-            fi
+            # txe: the first fast mirror, the sha256 from OpenWrt's signed index (TXE-13745)
+            bash .github/scripts/fetch-snapshot-sdk.sh "./tmp/${{ matrix.target.sdk_tar }}"
             cd tmp
             zstd -d ${{ matrix.target.sdk_tar }}
             tar xf SNAPSDK.tar

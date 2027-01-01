@@ -33,3 +33,6 @@ jobs:
 
       - name: Upstream sync tests
         run: bash .github/scripts/tests/test-upstream-sync.sh
+
+      - name: Snapshot SDK download tests
+        run: bash .github/scripts/tests/test-fetch-snapshot-sdk.sh
