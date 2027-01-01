@@ -1959,15 +1959,14 @@ func TestSuspendBlocksPastAStuckCall(t *testing.T) {
 // Cleanup that waits behind a reload gets the engineer before the suspend that took over the
 // reload. It must not keep the suspend waiting.
 func TestSuspendOvertakesWhoeverWaits(t *testing.T) {
-	r := open(t, t.TempDir(), true)
+	r := open(t, t.TempDir(), false)
 	r.e.RetryEvery, r.e.StepTimeout = 20*time.Millisecond, 1500*time.Millisecond
-	id := r.create("Alex", false)
-	r.fail("Gate.Close", "nft does not answer")
-	r.want(r.do(id, "reload"), store.Failed) // its cleanup is repeated
-	r.fail("Gate.Close", "")
 	stuck, goOn := make(chan struct{}), make(chan struct{})
-	var wifi atomic.Bool
+	var armed, wifi atomic.Bool
 	r.router.Before = func(ctx context.Context, call string, _ int) error {
+		if !armed.Load() {
+			return nil
+		}
 		switch call {
 		case "Profiles.Import":
 			close(stuck)
@@ -1982,6 +1981,14 @@ func TestSuspendOvertakesWhoeverWaits(t *testing.T) {
 		}
 		return nil
 	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	r.fail("Gate.Close", "nft does not answer")
+	r.want(r.do(id, "reload"), store.Failed) // its cleanup is repeated
+	armed.Store(true)
+	r.fail("Gate.Close", "")
 	op, err := r.e.Retry(id, "admin")
 	if err != nil {
 		t.Skip("the cleanup was faster:", err)
