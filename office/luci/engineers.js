@@ -270,7 +270,7 @@ async function manage(root, id) {
 		/* what somebody types into or reads at the moment stays as it is */
 		if (e.state == 'deleting')
 			fill(linkCard);
-		else if (!linkForm.parentNode)
+		else if (office.mayWrite() && !linkForm.parentNode)
 			fill(linkCard, linkForm);
 		if (e.state == 'deleting' || !asking && (!wifi.querySelector('code') || e.wifi_password == 'pending'))
 			drawWifi();

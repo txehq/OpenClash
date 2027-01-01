@@ -216,6 +216,8 @@ Services > Office Network: Engineers, Control, Company rules, Reload.
 - **Who may use them.** The package has an access right of its own, `openclash-office`. `root` and every
   account with all rights have it. In `/etc/config/rpcd` an account can get it as `read`, which shows
   everything but the secrets, or as `write`. Someone with `write` has what the admin socket gives.
+  LuCI itself needs `unauthenticated` and `luci-base` as `read` too, or it says "Session expired" on every
+  page.
 - **How they reach the daemon.** Every request is a POST to one address with LuCI's request token, so
   another site can neither read nor change anything. `/usr/lib/lua/luci/openclash_office.lua` checks
   the right, looks the call up in a fixed list, checks the form of the id, and passes the JSON between

@@ -19,7 +19,7 @@ async function control(root) {
 	}
 
 	async function draw() {
-		fill(status, about.state == 'unhealthy' ? alertBox('error', h('strong', {}, _('Control is not working.')), ' ', office.fault(about.fault), '. ', _('Followers keep their last nodes.')) : null,
+		fill(status, !isSet() && !office.mayWrite() ? h('p', {}, _('Control is not set up.')) : null, about.state == 'unhealthy' ? alertBox('error', h('strong', {}, _('Control is not working.')), ' ', office.fault(about.fault), '. ', _('Followers keep their last nodes.')) : null,
 			about.exit_ip ? h('p', {}, _('Exit IP %s').format(about.exit_ip)) : null);
 		title.data = isSet() ? _('Subscription link') : _('Set up Control');
 		note.data = isSet() ? _('A link is set and is never shown. The new one replaces it only if its profile works.') : _('Control needs a link of its own. It serves nobody itself.');
@@ -104,7 +104,7 @@ async function control(root) {
 		}, { type: 'submit' }));
 
 	fill(root, h('h2', {}, _('Control')), h('p', {}, _('A node chosen here is used by every engineer who follows. The existing office network is not affected.')),
-		errors, status, nodes, result, linkForm);
+		errors, status, nodes, result, office.mayWrite() ? linkForm : null);
 	await draw();
 	if (op?.state == 'running')
 		follow(op.id);
