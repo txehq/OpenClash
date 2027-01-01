@@ -189,7 +189,10 @@ type WiFiUser struct {
 
 // WiFi manages private passwords on the Wi-Fi controller.
 type WiFi interface {
-	Ensure(ctx context.Context, u WiFiUser) error // create or correct, enabled
+	// Ensure creates or corrects the entry, enabled. When it has another password, that one stops
+	// working, and devices that are connected with it are disconnected: it was replaced because
+	// someone else may know it.
+	Ensure(ctx context.Context, u WiFiUser) error
 	Disable(ctx context.Context, u WiFiUser) error
 	Delete(ctx context.Context, u WiFiUser) error
 }
@@ -240,6 +243,9 @@ type Selection struct {
 }
 
 // Follow reads and copies proxy choices.
+//
+// Choices survive a restart of the core and a boot, as far as the profile still has them: the
+// control instance's are an administrator's, and nobody makes them again.
 type Follow interface {
 	Groups(ctx context.Context, a numbering.Alloc) ([]Group, error)
 	Select(ctx context.Context, a numbering.Alloc, s Selection) error

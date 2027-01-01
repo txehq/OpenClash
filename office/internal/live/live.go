@@ -21,6 +21,7 @@ type Net struct {
 type Port struct {
 	Number int
 	Where  string
+	Portal bool // the socket belongs to the user of oc-portal, which nothing else runs as
 }
 
 // Mark is a firewall mark in use. A packet mark m hits it when m&Mask == Value.

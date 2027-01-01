@@ -26,9 +26,14 @@ const usage = `usage: oc-office [-run dir] [-wait] <command>
   add <name> <email> [follow]      the subscription link is read from standard input
   stop|start|suspend|resume|reload|retry <id>
   follow <id> on|off
+  subscription <id>                another link, read from standard input; kept only if it works
+  wifi-password <id>               show it; this works once for each password
+  wifi-password <id> replace       make a new one
   delete-preview <id>
   delete <id> <name>               the name confirms it
   reload-all
+  control-state
+  control-profile                  the control instance's link, read from standard input
   control                          groups and choices of the control instance
   select <group> <node>            choose on the control instance
   company-rules [set]              "set" reads {"rev","rules"} from standard input
@@ -70,7 +75,7 @@ func request(args []string, stdin io.Reader) (method, path string, body any, err
 		return b, err
 	}
 	plain := map[string]string{"engineers": "GET /v1/engineers", "reload-all": "POST /v1/reload-all",
-		"control": "GET /v1/control/selections", "company-rules": "GET /v1/company-rules",
+		"control-state": "GET /v1/control", "control": "GET /v1/control/selections", "company-rules": "GET /v1/company-rules",
 		"office-access": "GET /v1/office-access", "preflight": "GET /v1/preflight", "log": "GET /v1/log"}
 	if p, ok := plain[cmd]; ok && len(args) == 0 {
 		method, path, _ = strings.Cut(p, " ")
@@ -91,6 +96,16 @@ func request(args []string, stdin io.Reader) (method, path string, body any, err
 		return "POST", id + "/" + cmd, nil, nil
 	case cmd == "follow" && len(args) == 2 && (args[1] == "on" || args[1] == "off"):
 		return "PUT", id + "/follow", map[string]any{"follow": args[1] == "on"}, nil
+	case cmd == "subscription" && len(args) == 1:
+		link, err := input("the subscription link")
+		return "PUT", id + "/subscription", map[string]any{"subscription": string(link)}, err
+	case cmd == "control-profile" && len(args) == 0:
+		link, err := input("the subscription link")
+		return "PUT", "/v1/control/profile", map[string]any{"subscription": string(link)}, err
+	case cmd == "wifi-password" && len(args) == 1:
+		return "POST", id + "/wifi-password/show", nil, nil
+	case cmd == "wifi-password" && len(args) == 2 && args[1] == "replace":
+		return "POST", id + "/wifi-password/replace", nil, nil
 	case cmd == "delete" && len(args) == 2:
 		return "DELETE", id, map[string]any{"confirm_name": args[1]}, nil
 	case cmd == "select" && len(args) == 2:

@@ -18,8 +18,14 @@ func TestRequest(t *testing.T) {
 		"delete e1 Alex":            "DELETE /v1/engineers/e1 {\"confirm_name\":\"Alex\"}",
 		"op o1":                     "GET /v1/ops/o1 null",
 		"add Alex alex@example.com": `POST /v1/engineers {"email":"alex@example.com","follow":false,"name":"Alex","subscription":"{\"rev\":1}"}`,
-		"company-rules set":         `PUT /v1/company-rules {"rev":1}`,
-		"":                          "wrong", "stop": "wrong", "stop e1 e2": "wrong", "follow e1 maybe": "wrong", "nonsense e1": "wrong",
+		"subscription e1":           `PUT /v1/engineers/e1/subscription {"subscription":"{\"rev\":1}"}`,
+		"control-profile":           `PUT /v1/control/profile {"subscription":"{\"rev\":1}"}`,
+		"control-state":             "GET /v1/control null",
+		"wifi-password e1":          "POST /v1/engineers/e1/wifi-password/show null",
+		"wifi-password e1 replace":  "POST /v1/engineers/e1/wifi-password/replace null",
+		"wifi-password e1 x":        "wrong", "subscription e1 https": "wrong",
+		"company-rules set": `PUT /v1/company-rules {"rev":1}`,
+		"":                  "wrong", "stop": "wrong", "stop e1 e2": "wrong", "follow e1 maybe": "wrong", "nonsense e1": "wrong",
 		"add Alex alex@example.com https": "wrong",
 	} {
 		method, path, body, err := request(strings.Fields(args), strings.NewReader("{\"rev\":1}\n"))

@@ -47,8 +47,9 @@ type Net struct {
 }
 
 type WiFiUser struct {
-	VLAN    int  `json:"vlan"`
-	Enabled bool `json:"enabled"`
+	VLAN     int    `json:"vlan"`
+	Enabled  bool   `json:"enabled"`
+	Password string `json:"password"` // the one that works, or worked last
 }
 
 type World struct {
@@ -325,6 +326,13 @@ func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
 type gate struct{ *Router }
 
 type accessKey struct{}
+type listKey struct{}
+
+// ListOf is the list of a call of SetOfficeAccess, like AccessOf.
+func ListOf(ctx context.Context) []backend.AccessRule {
+	list, _ := ctx.Value(listKey{}).([]backend.AccessRule)
+	return list
+}
 
 // AccessOf says what a call of Gate.Set is for; ctx is the one that Around or Before got.
 func AccessOf(ctx context.Context) backend.Access {
@@ -406,6 +414,7 @@ func (f network) Remove(ctx context.Context, a numbering.Alloc) error {
 }
 
 func (f network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule) error {
+	ctx = context.WithValue(ctx, listKey{}, list)
 	return f.call(ctx, "Network.SetOfficeAccess", 0, func(w *World) error {
 		w.Access = slices.Clone(list)
 		return nil
@@ -424,7 +433,7 @@ func (f wifi) set(ctx context.Context, call string, u backend.WiFiUser, on bool)
 		if on && u.Password == "" {
 			return bad("the Wi-Fi password is empty")
 		}
-		w.WiFi[u.ID] = &WiFiUser{VLAN: u.VLAN, Enabled: on}
+		w.WiFi[u.ID] = &WiFiUser{VLAN: u.VLAN, Enabled: on, Password: u.Password.Reveal()}
 		return nil
 	})
 }
@@ -573,8 +582,8 @@ func (f follow) Copy(ctx context.Context, from, to numbering.Alloc) ([]string, e
 	return missing, err
 }
 
-// AddControl makes the control instance, running, if there is none. Nothing in the daemon
-// sets it up yet.
+// AddControl makes the control instance, running, if there is none, for whoever needs its groups
+// without setting it up.
 func (r *Router) AddControl() {
 	r.Edit(func(w *World) {
 		if w.Instances[numbering.ControlInstance] == nil {

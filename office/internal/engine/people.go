@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/idtoken"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/officelog"
@@ -57,27 +58,20 @@ func (e *Engine) Create(ctx context.Context, by string, in NewEngineer) (id, op 
 	if len(in.Email) > 254 || !email.MatchString(in.Email) {
 		return "", "", badField("email", "enter a work email address")
 	}
-	// never quote the link, not even a broken one
-	u, err := url.Parse(in.Link.Reveal())
-	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Hostname() == "" || len(in.Link) > 4096 {
-		return "", "", badField("subscription", "enter the subscription link, starting with https://")
+	if err := goodLink(in.Link); err != nil {
+		return "", "", err
 	}
 	if err := e.ready(); err != nil {
 		return "", "", err
 	}
-	if len(e.Problems) > 0 {
-		p := e.Problems[0]
-		return "", "", &Error{http.StatusConflict, p.Code, p.Message, p.Field}
-	}
 	// Before the lock, because it may take long. Who gets a slot meanwhile is in the store, which
 	// is read below. Who loses one may still be in here, and then this is refused once.
-	snap, err := e.snapshot(ctx)
+	take, err := e.slots(ctx)
 	if err != nil {
-		e.Logger.Error("the router's state cannot be read", "error", e.scrub(err.Error()))
-		return "", "", refuse(http.StatusServiceUnavailable, "live_read_failed", "the router's state cannot be read, so clashes cannot be ruled out")
+		return "", "", err
 	}
 	eng := &store.Engineer{ID: newID("eng_"), Name: in.Name, Email: in.Email, State: store.SetupIncomplete,
-		Subscription: in.Link, WiFiPassword: newPassword(), Follow: in.Follow, Created: e.Now().UTC()}
+		Subscription: in.Link, WiFiPassword: newPassword(), WiFiPending: true, Follow: in.Follow, Created: e.Now().UTC()}
 	o := e.newOp("create", eng.ID, by, kinds["create"].steps)
 	err = e.admit(func(s *store.State) error {
 		for _, other := range s.Engineers {
@@ -88,23 +82,15 @@ func (e *Engine) Create(ctx context.Context, by string, in NewEngineer) (id, op 
 		if err := conflict(s, "create"); err != nil {
 			return err
 		}
-		take := func(control bool) (numbering.Alloc, error) {
-			a, problems := numbering.Next(e.Config, snap, s.Allocs(), control)
-			if len(problems) > 0 {
-				p := problems[0]
-				return a, &Error{http.StatusConflict, p.Code, p.Message, p.Field}
-			}
-			return a, nil
-		}
 		if s.Control == nil {
-			a, err := take(true)
+			a, err := take(s, true)
 			if err != nil {
 				return err
 			}
 			s.Control = &a
 		}
 		var err error
-		if eng.Alloc, err = take(false); err != nil {
+		if eng.Alloc, err = take(s, false); err != nil {
 			return err
 		}
 		eng.LastOp = o.ID
@@ -113,6 +99,94 @@ func (e *Engine) Create(ctx context.Context, by string, in NewEngineer) (id, op 
 		return nil
 	}, func() { e.addWorker(eng).start() })
 	return eng.ID, o.ID, err
+}
+
+// slots looks at the router and returns what gives out a slot, or the control instance.
+func (e *Engine) slots(ctx context.Context) (take func(s *store.State, control bool) (numbering.Alloc, error), err error) {
+	problem := func(p config.Problem) error { return &Error{http.StatusConflict, p.Code, p.Message, p.Field} }
+	if len(e.Problems) > 0 {
+		return nil, problem(e.Problems[0])
+	}
+	snap, err := e.snapshot(ctx)
+	if err != nil {
+		e.Logger.Error("the router's state cannot be read", "error", e.scrub(err.Error()))
+		return nil, refuse(http.StatusServiceUnavailable, "live_read_failed", "the router's state cannot be read, so clashes cannot be ruled out")
+	}
+	return func(s *store.State, control bool) (numbering.Alloc, error) {
+		a, problems := numbering.Next(e.Config, snap, s.Allocs(), control)
+		if len(problems) > 0 {
+			return a, problem(problems[0])
+		}
+		return a, nil
+	}, nil
+}
+
+// goodLink never quotes the link, not even a broken one.
+func goodLink(link secret.Text) error {
+	u, err := url.Parse(link.Reveal())
+	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Hostname() == "" || len(link) > 4096 {
+		return badField("subscription", "enter the subscription link, starting with https://")
+	}
+	return nil
+}
+
+// ChangeSubscription gives an engineer another link. It replaces the stored one only once its profile
+// has passed every check; until then, and after a failure, the last working profile stays. Who is
+// stopped or suspended stays so: the profile is tried behind the closed gate. Who was never set up
+// has no working profile, so their set-up is tried again with the new link.
+func (e *Engine) ChangeSubscription(engineer, by string, link secret.Text) (string, error) {
+	if err := goodLink(link); err != nil {
+		return "", err
+	}
+	s := e.Store.Get()
+	kind := changeLink
+	if p := s.Engineers[engineer]; p != nil {
+		switch p.State {
+		case store.Stopped, store.Suspended:
+			kind = changeLinkWhileStopped
+		case store.SetupIncomplete:
+			if last := s.Ops[p.LastOp]; last != nil {
+				return e.rerun(engineer, by, last, func(p *store.Engineer) { p.Subscription = link })
+			}
+		}
+	}
+	return e.begin(engineer, kind, by, link, nil)
+}
+
+// ReplaceWiFiPassword makes a new password. The old one is gone at once, because this is for one that
+// someone else knows.
+func (e *Engine) ReplaceWiFiPassword(engineer, by string) (string, error) {
+	return e.Begin(engineer, replaceWiFi, by, func(p *store.Engineer) error {
+		p.WiFiPassword, p.WiFiPending, p.WiFiShown = newPassword(), true, false
+		return nil
+	})
+}
+
+// ShowWiFiPassword returns the password once. That it was shown is written first: when the answer
+// gets lost, a new password has to be made.
+func (e *Engine) ShowWiFiPassword(engineer, by string) (secret.Text, error) {
+	var p store.Engineer
+	err := e.Store.Update(func(s *store.State) error {
+		now := s.Engineers[engineer]
+		switch {
+		case now == nil:
+			return refuse(http.StatusNotFound, "not_found", "there is no such engineer")
+		case now.State == store.Deleting:
+			return refuse(http.StatusConflict, "wrong_state", "this cannot be done while the state is %s", now.State)
+		case now.WiFiPending:
+			return refuse(http.StatusConflict, "password_pending", "the Wi-Fi controller does not have this password yet")
+		case now.WiFiShown:
+			return refuse(http.StatusConflict, "already_shown", "this password was shown before; replace it to see a new one")
+		}
+		now.WiFiShown = true
+		p = *now
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	e.record(officelog.Entry{Who: p.Name, WhoID: p.ID, By: by, Action: "show_wifi_password", Result: store.Done})
+	return p.WiFiPassword, nil
 }
 
 // newPassword is a Wi-Fi password without letters that look alike.

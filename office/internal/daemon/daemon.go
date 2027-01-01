@@ -297,9 +297,9 @@ func tearDown(ctx context.Context, dir string, parts backend.Set) error {
 	}
 	if s.Control != nil {
 		if err := parts.Instances.Remove(ctx, *s.Control); err != nil {
-			return fmt.Errorf("the control instance could not be removed: %s", secret.Scrub(err.Error()))
+			return fmt.Errorf("the control instance could not be removed: %s", secret.Scrub(err.Error(), s.Profile.Subscription))
 		}
-		return st.Update(func(s *store.State) error { s.Control = nil; return nil })
+		return st.Update(func(s *store.State) error { s.Control, s.Profile = nil, store.ControlProfile{}; return nil })
 	}
 	return nil
 }

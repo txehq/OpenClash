@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
+	"strings"
 
 	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/live"
@@ -136,6 +138,8 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 	for _, t := range taken { // also those above a limit that was lowered
 		out = append(out, checkOwn(t, snap)...)
 	}
+	out = append(out, checkMoved(c, taken)...)
+	out = append(out, checkPortal(c, snap, taken)...)
 	for slot := 0; slot <= c.MaxEngineers; slot++ {
 		if _, ok := bySlot[slot]; ok {
 			continue
@@ -159,6 +163,55 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 		}
 	}
 	return uniq
+}
+
+// checkMoved finds settings that were changed while engineers exist. They keep their numbers, but the
+// portal works out its addresses from the settings.
+func checkMoved(c config.Config, taken []Alloc) []config.Problem {
+	var out []config.Problem
+	var moved []string
+	for _, t := range taken {
+		if t.Slot == 0 {
+			continue
+		}
+		if now := plan(c, t.Slot).CIDR; now != t.CIDR {
+			moved = append(moved, fmt.Sprintf("slot %d has %s, not %s", t.Slot, t.CIDR, now))
+		}
+		if t.Slot > c.MaxEngineers {
+			out = append(out, config.Problem{Code: "config", Field: "max_engineers", Slot: t.Slot,
+				Message: fmt.Sprintf("engineer slot %d is in use and max_engineers is %d: the portal does not listen there", t.Slot, c.MaxEngineers)})
+		}
+	}
+	if len(moved) > 0 {
+		msg := strings.Join(moved[:min(3, len(moved))], ", ")
+		if n := len(moved) - 3; n > 0 {
+			msg += fmt.Sprintf(" and %d more", n)
+		}
+		out = append(out, config.Problem{Code: "config", Field: "cidr_base", Message: "cidr_base was changed while engineers exist. They keep their networks, and the portal does not reach them: " +
+			msg + ". Set it back, or delete and add these engineers again"})
+	}
+	return out
+}
+
+// checkPortal finds what else uses the portal's ports. Its own sockets do not count.
+func checkPortal(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem {
+	var out []config.Problem
+	if !c.Portal.Enabled {
+		return nil
+	}
+	for _, p := range c.Portal.Ports() {
+		for _, q := range snap.Ports {
+			if q.Number == p.Port && !q.Portal {
+				out = append(out, clash(0, p.Field, "port %d is used by %s", p.Port, q.Where))
+			}
+		}
+		for _, t := range taken {
+			if slices.Contains(t.Ports.all(), p.Port) {
+				out = append(out, clash(0, p.Field, "port %d is used by instance %d", p.Port, t.Instance))
+			}
+		}
+	}
+	return out
 }
 
 func clash(slot int, field, format string, a ...any) config.Problem {
@@ -190,9 +243,15 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 			}
 		}
 	}
+	marks := []uint32{a.Mark, a.Mark | config.ConnMark}
+	if a.Slot == 0 {
+		marks = append(marks, a.Mark|config.PassedMark)
+	}
 	for _, m := range snap.Marks {
-		if a.Mark&m.Mask == m.Value {
-			out = append(out, clash(a.Slot, "mark_base", "mark %#x is used by %s", a.Mark, m.Where))
+		for _, mark := range marks {
+			if mark&m.Mask == m.Value {
+				out = append(out, clash(a.Slot, "mark_base", "mark %#x is used by %s", mark, m.Where))
+			}
 		}
 	}
 	for _, t := range snap.Tables {

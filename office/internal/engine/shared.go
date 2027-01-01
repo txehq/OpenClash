@@ -254,6 +254,11 @@ func (e *Engine) selectControl(op *store.Op) error {
 	if control == nil {
 		return noControl()
 	}
+	free, err := e.holdControl()
+	if err != nil {
+		return err
+	}
+	defer free()
 	return do(e, e.ctx, func(ctx context.Context, sel backend.Selection) error {
 		return e.Backends.Follow.Select(ctx, *control, sel)
 	}, *op.Selection)
@@ -265,9 +270,9 @@ func (w *worker) share(ctx context.Context, what string) (string, error) {
 	case "reload":
 		return w.reload(ctx)
 	case "follow":
-		return w.step(ctx, "follow_now")
+		return w.attended(ctx, "follow_now")
 	}
-	return w.step(ctx, "apply_rules") // companyFor knows which
+	return w.attended(ctx, "apply_rules") // companyFor knows which
 }
 
 func (e *Engine) applyRules(ctx context.Context, p *store.Engineer, company, personal []rules.Rule) error {
@@ -330,14 +335,21 @@ func (e *Engine) takeBack(id string) {
 // ---- the office allow-list ----
 
 // access is the one thing all engineers share on the router. One goroutine sets it, and tries
-// until the stored list is in force. No gate is opened before that is known. Gates that are open
-// stay open while an administrator's new list is set, which is one step for the router.
+// until the stored list is in force. Gates that are open stay open while an administrator's new list
+// is set, which is one step for the router.
+//
+// No gate is opened before it is known that the router has no entry the stored list lacks: a list
+// that was withdrawn may still be there. When the stored list cannot be set, an empty one will do.
+// Nobody reaches the office then, and everyone keeps their internet. That is safe, because
+// SetOfficeAccess succeeds only when the list was read back, an empty list allows less than any
+// other, and a later try for the stored one leaves one of these two, because it is one step.
 type access struct {
 	wake chan struct{}
 
 	mu      sync.Mutex
-	known   bool  // the stored list is in force
-	err     error // why it is not
+	known   bool  // the stored list is in force, or an empty one
+	limited bool  // as far as is known it is the empty one
+	err     error // why neither is
 	changed chan struct{}
 }
 
@@ -348,10 +360,10 @@ func (a *access) again() {
 	}
 }
 
-func (a *access) set(known bool, err error) {
+func (a *access) set(known, limited bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.known, a.err = known, err
+	a.known, a.limited, a.err = known, limited, err
 	if a.changed != nil {
 		close(a.changed)
 		a.changed = nil
@@ -364,7 +376,14 @@ func (a *access) inForce() bool {
 	return a.known
 }
 
-// waitFor returns nil once the stored list is in force, and an error when the last try has failed.
+// AccessInForce says whether the stored office allow-list is in force.
+func (e *Engine) AccessInForce() bool {
+	e.access.mu.Lock()
+	defer e.access.mu.Unlock()
+	return e.access.known && !e.access.limited
+}
+
+// waitFor returns nil once gates may open, and an error when the last try has failed.
 func waitFor(ctx context.Context, a *access) error {
 	for {
 		a.mu.Lock()
@@ -401,18 +420,26 @@ func (e *Engine) keepAccess() time.Duration {
 	set := func(list []backend.AccessRule) error {
 		return do(e, e.ctx, e.Backends.Network.SetOfficeAccess, list)
 	}
-	stored := func() error {
-		e.access.set(false, nil)
+	stored := func() {
 		err := set(e.Store.Get().Access.Rules)
-		if err != nil {
-			e.Logger.Error("the stored office allow-list could not be set", "error", e.scrub(err.Error()))
+		if err == nil {
+			e.access.set(true, false, nil)
+			return
 		}
-		e.access.set(err == nil, err)
-		return err
+		e.Logger.Error("the stored office allow-list could not be set", "error", e.scrub(err.Error()))
+		if e.access.inForce() || e.ctx.Err() != nil { // it is empty, or it is the stored one after all
+			return
+		}
+		if no := set(nil); no != nil {
+			e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(no.Error()))
+			e.access.set(false, false, err)
+			return
+		}
+		e.Logger.Warn("nobody reaches the office until the stored allow-list can be set; the internet is not affected")
+		e.access.set(true, true, nil)
 	}
-	known := e.access.inForce()
-	if !known {
-		known = stored() == nil
+	if !e.AccessInForce() {
+		stored()
 	}
 	for _, op := range running(e.Store.Get(), "") {
 		if op.Kind != officeAccess || e.ctx.Err() != nil {
@@ -421,14 +448,11 @@ func (e *Engine) keepAccess() time.Duration {
 		e.Hook("run " + op.Kind)
 		text := ""
 		giveUp := func(why string) {
-			// The stored list again. When that fails too nobody knows which one is in force, so it
-			// tries to have none. When not even that works, every gate closes.
+			// Nobody knows which list is in force. The stored one again, or none. When not even that
+			// works, every gate closes.
 			text = why
-			if known = stored() == nil; known || e.ctx.Err() != nil {
-				return
-			}
-			if err := set(nil); err != nil {
-				e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(err.Error()))
+			e.access.set(false, false, nil)
+			if stored(); !e.access.inForce() && e.ctx.Err() == nil {
 				e.closeAll()
 			}
 		}
@@ -454,11 +478,13 @@ func (e *Engine) keepAccess() time.Duration {
 			})
 			if err != nil && text == "" {
 				giveUp("the state could not be written")
+			} else if err == nil && text == "" {
+				e.access.set(true, false, nil)
 			}
 			return err
 		})
 	}
-	if !known {
+	if !e.AccessInForce() {
 		return e.RetryEvery
 	}
 	return -1

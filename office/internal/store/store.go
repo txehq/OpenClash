@@ -45,6 +45,8 @@ type Engineer struct {
 	Alloc         numbering.Alloc `json:"alloc"`
 	Subscription  secret.Text     `json:"subscription"`
 	WiFiPassword  secret.Text     `json:"wifi_password"`
+	WiFiPending   bool            `json:"wifi_pending,omitempty"` // the controller does not have this password yet
+	WiFiShown     bool            `json:"wifi_shown,omitempty"`   // an administrator has seen it
 	Follow        bool            `json:"follow"`
 	FollowMissing []string        `json:"follow_missing,omitempty"`
 	ExitIP        string          `json:"exit_ip,omitempty"`
@@ -94,6 +96,15 @@ type Op struct {
 	Company   *CompanyRules      `json:"company,omitempty"`
 	Access    *OfficeAccess      `json:"access,omitempty"`
 	Selection *backend.Selection `json:"selection,omitempty"`
+	Link      secret.Text        `json:"link,omitempty"` // a new subscription link, until it has passed its checks
+}
+
+// ControlProfile is what the control instance runs on. Subscription is empty until the first one
+// has passed its checks.
+type ControlProfile struct {
+	Subscription secret.Text `json:"subscription,omitempty"`
+	ExitIP       string      `json:"exit_ip,omitempty"`
+	Fault        string      `json:"fault,omitempty"`
 }
 
 type CompanyRules struct {
@@ -125,6 +136,7 @@ type State struct {
 	Version   int                  `json:"version"`
 	Engineers map[string]*Engineer `json:"engineers"`
 	Control   *numbering.Alloc     `json:"control,omitempty"`
+	Profile   ControlProfile       `json:"control_profile,omitzero"`
 	Ops       map[string]*Op       `json:"ops"`
 	Company   CompanyRules         `json:"company"`
 	Access    OfficeAccess         `json:"access"`
@@ -144,9 +156,12 @@ func (s *State) Allocs() []numbering.Alloc {
 
 // Secrets is every stored secret, for secret.Scrub.
 func (s *State) Secrets() []secret.Text {
-	var out []secret.Text
+	out := []secret.Text{s.Profile.Subscription}
 	for _, e := range s.Engineers {
 		out = append(out, e.Subscription, e.WiFiPassword)
+	}
+	for _, o := range s.Ops {
+		out = append(out, o.Link)
 	}
 	return out
 }

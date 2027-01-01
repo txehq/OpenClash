@@ -48,6 +48,7 @@ type worker struct {
 	conf  string       // what it had loaded when it was last found good
 	next  time.Time    // when to look at the core again
 	doubt bool         // it did not answer the last time
+	wifi  time.Time    // when to try again to give the controller a new password
 	found string       // the operation the last process left running
 	mine  string       // the operation and attempt this process has begun
 	owed  func() error // a write that the disk did not take
@@ -174,7 +175,7 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	}
 	_, shut := w.gate.now()
 	// a reload begins with an engineer for whom all is well, or who is cut off anyway
-	first := op == nil || kinds[op.Kind].light || op.Kind == "reload" && !shut
+	first := op == nil || kinds[op.Kind].light || kinds[op.Kind].gentle && !shut
 	if w.calm != w.at && late <= 0 && first && (j == nil || !j.whole || !shut) {
 		if err := w.upkeep(ctx, p); err == nil {
 			w.rested()
@@ -191,7 +192,7 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	}
 	// before the next job, so that many of them cannot keep it waiting
 	watched := w.calm == w.at && p.State == store.Online
-	if watched && time.Until(w.next) <= 0 && (op == nil || kinds[op.Kind].light || op.Kind == "reload") {
+	if watched && time.Until(w.next) <= 0 && (op == nil || kinds[op.Kind].light || kinds[op.Kind].gentle) {
 		w.watch(ctx, p)
 		return 0, false
 	}
@@ -201,12 +202,35 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	case j != nil:
 		w.runJob(ctx, j, p)
 		return 0, false
-	case watched:
-		return max(time.Until(w.next), 1), false
-	case w.calm == w.at:
-		return -1, false
 	}
-	return max(late, 1), false
+	pause = max(late, 1)
+	switch {
+	case watched:
+		pause = max(time.Until(w.next), 1)
+	case w.calm == w.at:
+		pause = -1
+	}
+	if p.WiFiPending && (p.State == store.Online || p.State == store.Stopped) {
+		if time.Until(w.wifi) <= 0 {
+			w.lateWiFi(ctx, p)
+			return 0, false
+		}
+		if wait := max(time.Until(w.wifi), 1); pause < 0 || wait < pause {
+			pause = wait
+		}
+	}
+	return pause, false
+}
+
+// lateWiFi tries once more to give the controller a new password: until it has it, the one that was
+// replaced still works. The limit is short, because nothing else is done for the engineer meanwhile.
+func (w *worker) lateWiFi(ctx context.Context, p *store.Engineer) {
+	w.wifi = time.Now().Add(w.e.RetryEvery)
+	short, cancel := context.WithTimeout(ctx, readLimit)
+	defer cancel()
+	if err := w.ensureWiFi(short, p); err != nil && context.Cause(ctx) == nil {
+		w.e.Logger.Warn("the Wi-Fi controller does not have the new password yet", "engineer", w.id, "error", w.e.scrub(err.Error()))
+	}
 }
 
 func (w *worker) later() { w.tried, w.due = w.at, time.Now().Add(w.e.RetryEvery) }
@@ -411,7 +435,7 @@ func (w *worker) alive(ctx context.Context, p *store.Engineer, core string) (run
 	return run, err
 }
 
-// attended is a step of a reload. The network is open, and the step may take long or wait for its
+// attended is a step that leaves the network open, such as those of a reload. The network is open, and the step may take long or wait for its
 // turn, so the core is watched meanwhile. One that is gone closes the gate at once, and the step
 // has failed.
 func (w *worker) attended(ctx context.Context, name string) (string, error) {
@@ -504,8 +528,10 @@ func (w *worker) back(ctx context.Context, name, text string, why error) (string
 		return "", errors.Join(context.Cause(ctx), errNewer)
 	}
 	w.e.Logger.Warn("reload failed", "engineer", w.id, "step", name, "reason", text)
-	if err := w.change(func(p *store.Engineer) { p.Warning = "profile_refresh_failed" }); err != nil {
-		w.e.Logger.Warn("the warning could not be written", "engineer", w.id, "error", w.e.scrub(err.Error()))
+	if _, link := w.newLink(); link == "" { // or the profile in use is no older than before
+		if err := w.change(func(p *store.Engineer) { p.Warning = "profile_refresh_failed" }); err != nil {
+			w.e.Logger.Warn("the warning could not be written", "engineer", w.id, "error", w.e.scrub(err.Error()))
+		}
 	}
 	stayed := "; the network stayed open, but new connections may have failed for a moment"
 	if name == "prepare_profile" {
@@ -684,7 +710,7 @@ func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
 		}
 		w.mine = attempt
 	}
-	if !k.light && op.Kind != "reload" {
+	if !k.light && !k.gentle {
 		w.calm, w.tried = -1, -1
 	}
 	const unwritten = "the state could not be written"
@@ -697,7 +723,7 @@ func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
 			return 0
 		}
 		step := w.step
-		if op.Kind == "reload" {
+		if k.gentle || k.light {
 			step = w.attended
 		}
 		msg, err := step(ctx, st.Name)
@@ -736,7 +762,7 @@ func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
 			return 0
 		}
 	}
-	if !k.light {
+	if !k.light && !k.trial { // after a trial the next turn cuts off by every means again
 		w.settle()
 	}
 	return 0
@@ -753,7 +779,7 @@ func (w *worker) end(ctx context.Context, op *store.Op, i int, text string, why 
 		return
 	}
 	var left error
-	gentle := op.Kind == "reload" // it cuts off, reports and repeats by itself
+	gentle := k.gentle // it cuts off, reports and repeats by itself
 	if gentle {
 		var err error
 		if text, err = w.back(ctx, op.Steps[i].Name, text, why); err != nil {
@@ -762,7 +788,11 @@ func (w *worker) end(ctx context.Context, op *store.Op, i int, text string, why 
 	} else if k.serves {
 		w.shutOff(ctx)
 	}
-	if k.during != "" {
+	if op.Kind == replaceWiFi {
+		text += "; the old password still works, and this is repeated until the new one does"
+		w.wifi = time.Now().Add(w.e.RetryEvery)
+	}
+	if k.during != "" || k.trial {
 		var note string
 		note, left = w.cutOff(ctx, p)
 		text += note
@@ -785,9 +815,9 @@ func (w *worker) end(ctx context.Context, op *store.Op, i int, text string, why 
 		w.owe(write, err)
 	}
 	switch {
-	case k.during != "" && left == nil:
+	case (k.during != "" || k.trial) && left == nil:
 		w.settle()
-	case k.during != "" || k.serves && !gentle && p.State == store.Online:
+	case k.during != "" || k.trial || k.serves && !gentle && p.State == store.Online:
 		w.later()
 	}
 }
@@ -822,7 +852,11 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		return "", do(e, ctx, b.Profiles.Keep, a)
 	case "prepare_profile":
-		return "", e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, fetch, p.Subscription) })
+		_, link := w.newLink()
+		if link == "" {
+			link = p.Subscription
+		}
+		return "", e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, fetch, link) })
 	case "load_profile":
 		return w.load(ctx, p)
 	case "restore_profile":
@@ -833,14 +867,35 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		if err := do(e, ctx, b.Profiles.Keep, a); err != nil {
 			return "", err
 		}
-		if err := w.change(func(p *store.Engineer) { p.Warning = "" }); err != nil {
-			e.Logger.Warn("the warning could not be taken back", "engineer", w.id, "error", e.scrub(err.Error()))
+		// the link belongs to the profile, so from here on it is the new one
+		op, link := w.newLink()
+		write := func() error {
+			return e.Store.Update(func(s *store.State) error {
+				if p := s.Engineers[w.id]; p != nil {
+					p.Warning = ""
+					if link != "" {
+						p.Subscription = link
+					}
+				}
+				if o := s.Ops[op]; o != nil {
+					o.Link = ""
+				}
+				return nil
+			})
+		}
+		if err := write(); err != nil {
+			w.owe(write, err)
 		}
 		return "", nil
 	case "create_network":
 		return "", w.network(ctx, p)
 	case "create_wifi":
-		return "", do(e, ctx, b.WiFi.Ensure, wifiUser(p))
+		return "", w.ensureWiFi(ctx, p)
+	case "replace_wifi":
+		if p.State == store.Suspended {
+			return "the new password works once the person is resumed", nil
+		}
+		return "", w.ensureWiFi(ctx, p)
 	case "disable_wifi":
 		return "", do(e, ctx, b.WiFi.Disable, wifiUser(p))
 	case "delete_wifi":
@@ -908,7 +963,8 @@ func (w *worker) startOn(ctx context.Context, p *store.Engineer, start func(cont
 // load puts the new profile into the running core. When the core has to restart for it, or the
 // engineer is cut off anyway, the gate closes first.
 func (w *worker) load(ctx context.Context, p *store.Engineer) (string, error) {
-	if _, shut := w.gate.now(); !shut {
+	_, shut := w.gate.now()
+	if !shut {
 		if err := w.loadInto(ctx, p, backend.New); !errors.Is(err, backend.ErrRestart) {
 			return "", err
 		}
@@ -919,7 +975,32 @@ func (w *worker) load(ctx context.Context, p *store.Engineer) (string, error) {
 		return note, err
 	}
 	_, err := w.step(ctx, "apply_rules")
+	if shut {
+		return "", err
+	}
 	return "the core was started again, so the network was interrupted", err
+}
+
+// newLink is the link that a running change of the subscription brings, with its operation.
+func (w *worker) newLink() (op string, link secret.Text) {
+	for _, o := range running(w.e.Store.Get(), w.id) {
+		if o.Link != "" {
+			return o.ID, o.Link
+		}
+	}
+	return "", ""
+}
+
+// ensureWiFi gives the controller the stored password. Only then can it be shown.
+func (w *worker) ensureWiFi(ctx context.Context, p *store.Engineer) error {
+	if err := do(w.e, ctx, w.e.Backends.WiFi.Ensure, wifiUser(p)); err != nil || !p.WiFiPending {
+		return err
+	}
+	return w.change(func(now *store.Engineer) {
+		if now.WiFiPassword == p.WiFiPassword {
+			now.WiFiPending = false
+		}
+	})
 }
 
 // loadInto changes the profile of the running core. The rules go in with it.
@@ -936,19 +1017,19 @@ func (w *worker) loadInto(ctx context.Context, p *store.Engineer, v backend.Vers
 	}); err != nil {
 		return err
 	}
-	return w.patient(ctx, func() error { return w.e.healthy(ctx, readLimit, p) })
+	return w.e.patient(ctx, func() error { return w.e.healthy(ctx, readLimit, p) })
 }
 
 // patient repeats a look that failed, for a short time: a core refuses new connections while it
 // applies a profile, and that says nothing about the profile.
-func (w *worker) patient(ctx context.Context, look func() error) error {
-	for end := time.Now().Add(w.e.PauseLimit); ; {
+func (e *Engine) patient(ctx context.Context, look func() error) error {
+	for end := time.Now().Add(e.PauseLimit); ; {
 		err := look()
 		if err == nil || !time.Now().Before(end) {
 			return err
 		}
 		select {
-		case <-time.After(w.e.PauseLimit / 10):
+		case <-time.After(e.PauseLimit / 10):
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		}
@@ -966,13 +1047,13 @@ func (w *worker) checkProfile(ctx context.Context, p *store.Engineer) error {
 	if run.Config == "" {
 		return refuse(http.StatusInternalServerError, "failed", "it is not known what the core has loaded")
 	}
-	if err := w.patient(ctx, func() error { return e.healthy(ctx, readLimit, p) }); err != nil {
+	if err := e.patient(ctx, func() error { return e.healthy(ctx, readLimit, p) }); err != nil {
 		return err
 	}
 	if err := w.inForce(ctx, p); err != nil {
 		return err
 	}
-	if err := w.patient(ctx, func() error { return w.exit(ctx, p) }); err != nil {
+	if err := e.patient(ctx, func() error { return w.exit(ctx, p) }); err != nil {
 		return err
 	}
 	// it may have been replaced meanwhile, and the answers were those of another
@@ -990,7 +1071,7 @@ func (w *worker) inForce(ctx context.Context, p *store.Engineer) error {
 	if err != nil {
 		return err
 	}
-	return w.patient(ctx, func() error {
+	return e.patient(ctx, func() error {
 		same, err := look(e, ctx, readLimit, "InForce", p.Alloc.Instance, func(ctx context.Context, want rules.Set) (bool, error) {
 			return e.Backends.Rules.InForce(ctx, p.Alloc, want)
 		}, ruleSet(e.companyFor(w.id), personal.Rules))
