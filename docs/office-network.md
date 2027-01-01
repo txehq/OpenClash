@@ -191,11 +191,24 @@ internet: give the router a route to it.
 What this refuses that somebody could miss, for engineers only, and for proxy servers as well as Direct:
 
 - The provider's own segment: its gateway, and a DNS or proxy server there.
+- A DNS server of the provider with a route of its own, which some providers and WAN set-ups add. The router
+  itself can still ask it, so names work everywhere but in the cores that use it.
 - A server that a VPN client made a host route for, such as the VPN's own endpoint.
 - Everything in a list of networks that is kept as routes, such as the Chinese networks sent to a second WAN.
   Such lists as firewall sets or policy rules do no harm.
 - Nearly everything, when a VPN takes all traffic by many routes smaller than halves. Then the cores cannot
-  connect and nobody is let out some other way.
+  connect and nobody is let out some other way. Let such a VPN set a default route or its two halves, or keep
+  its list as a firewall set.
+
+Neither the check nor the log names the route that keeps a core from one of its servers. To see it, ask the router
+about the server's address:
+
+```sh
+ip route show table all match 192.0.2.53
+```
+
+Any line but those that begin with `default`, `local default`, `throw`, `0.0.0.0/1` or `128.0.0.0/1` (IPv6: a
+range of /3 or wider) is a route that keeps cores away. Use another DNS server for the cores, or remove the route if nothing needs it.
 
 The daemon follows changes of the routes within about 0.2 seconds, and looks every minute besides. A connection that is open
 is refused as well from then on. Routes within others are left out and neighbours put together. 10,000 routes took
@@ -245,11 +258,13 @@ minute, and then nobody gets a new one. So engineers have limits, in a table of 
 Nothing that the feature did not make is changed or deleted, whatever it is called. What it makes carries a
 mark from the first moment: interfaces the link group 28515, routes and policy rules the protocol
 204 and the exact form of one of ours (priority, mark and route table from `mark_base`, interface or engineer
-network), firewall tables a comment (`made by openclash-office`), its files their first line, a directory it
+network, and nothing else, such as a metric), firewall tables a comment (`made by openclash-office`), its files their first line, a directory it
 made a file `.made-by-openclash-office`. DHCP servers are its own procd service. If something without the mark has
 a name or number it needs, the network is refused with a message that says what it is, it stays as it
 is, and the check reports it. Turning off and removing leave it alone too, and no set in a table of someone else
-is read to end connections. A policy rule that only has the number 204 gets a note.
+is read to end connections. A policy rule that only has the number 204 gets a note. When a route of someone
+else comes before one of ours and the kernel cannot tell the two apart in a delete command, nothing is deleted
+and the message names it.
 
 No network is made while an interface of someone else has a name that begins with `oceng`, on whatever slot. If
 one comes later it keeps working: the firewall knows engineer interfaces by their group, which the kernel

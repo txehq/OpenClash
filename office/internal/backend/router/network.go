@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -1156,7 +1157,7 @@ func (n *Network) foreign(ctx context.Context, a alloc) (string, error) {
 	}
 	for _, r := range routes[fmt.Sprint(a.Table)] {
 		if !r.ours(own, a.Table) {
-			return notOurs(fmt.Sprintf("route %s in route table %d", r.Dst, a.Table)), nil
+			return notOurs(r.where(fmt.Sprint(a.Table))), nil
 		}
 	}
 	for _, c := range fw4Chains(0) {
@@ -1168,16 +1169,52 @@ func (n *Network) foreign(ctx context.Context, a alloc) (string, error) {
 }
 
 type route struct {
-	Type string `json:"type"`
-	Dst  string `json:"dst"`
-	Dev  string `json:"dev"`
+	Type, Dst, Dev, Protocol, Scope string
 
-	Protocol string `json:"protocol"`
+	TOS  string
+	More string // everything else it has, such as a metric: ours have nothing
+}
+
+// readRoute reads a route as ip lists it, with its table. Nothing it has is left out, so two routes
+// that differ are never the same.
+func readRoute(m map[string]any) (r route, table string) {
+	known := map[string]*string{"type": &r.Type, "dst": &r.Dst, "dev": &r.Dev, "protocol": &r.Protocol, "scope": &r.Scope, "tos": &r.TOS, "table": &table}
+	var more []string
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		v := m[k]
+		if to, s := known[k], fmt.Sprint(v); to != nil {
+			*to = s
+			continue
+		}
+		if l, ok := v.([]any); ok && k == "flags" { // the state of the link is not part of the route
+			if l = slices.DeleteFunc(l, func(x any) bool { return x == "linkdown" || x == "dead" }); len(l) == 0 {
+				continue
+			}
+			v = l
+		}
+		more = append(more, fmt.Sprintf("%s %v", k, v))
+	}
+	r.More = strings.Join(more, " ")
+	return r, table
 }
 
 func (r route) ours(own live.OfficeNumbers, table uint32) bool {
 	p, err := netip.ParsePrefix(r.Dst)
-	return r.Protocol == madeProtocol && (err == nil || r.Dst == "default") && own.Route(table, r.Type, r.Dev, p)
+	scope := map[string]string{"local": "host"}[r.Type]
+	return r.Protocol == madeProtocol && (err == nil || r.Dst == "default") && own.Route(table, r.Type, r.Dev, p, r.Scope != scope || r.TOS != "" || r.More != "")
+}
+
+// where names a route for a message, with what makes it differ from one of ours.
+func (r route) where(table string) string {
+	s := fmt.Sprintf("route %s in route table %s", r.Dst, table)
+	more := r.More
+	if r.TOS != "" {
+		more = strings.TrimSpace("tos " + r.TOS + " " + more)
+	}
+	if more != "" {
+		s += " (" + more + ")"
+	}
+	return s
 }
 
 func (r route) args(table uint32) []string {
@@ -1185,13 +1222,34 @@ func (r route) args(table uint32) []string {
 	if r.Dev != "" {
 		args = append(args, "dev", r.Dev)
 	}
+	if r.Scope != "" {
+		args = append(args, "scope", r.Scope)
+	}
 	return append(args, "table", fmt.Sprint(table), "proto", madeProtocol)
+}
+
+// deleteRoute deletes a route of ours, r, out of the routes of its table. The kernel deletes the first one
+// that has what the command names, and no command can say that a route has no metric or no source
+// address. So nothing is deleted while one of someone else that would fit as well comes first.
+func (n *Network) deleteRoute(ctx context.Context, routes []route, r route, table uint32) error {
+	for _, first := range routes {
+		if first == r {
+			break
+		}
+		if first.Type == r.Type && first.Dst == r.Dst && first.TOS == r.TOS && first.Protocol == r.Protocol {
+			return errors.New(notOurs(first.where(fmt.Sprint(table))))
+		}
+	}
+	if _, err := n.run(ctx, "", "ip", append([]string{"-4", "route", "del"}, r.args(table)...)...); err != nil && !isAbsent(err) {
+		return err
+	}
+	return nil
 }
 
 func wantRoutes(a alloc) []route {
 	// The engineer's own range is not in this table, for source checks that look here
 	// (net.ipv4.conf.*.src_valid_mark).
-	return []route{{"local", "default", "lo", madeProtocol}, {"throw", a.CIDR.String(), "", madeProtocol}}
+	return []route{{Type: "local", Dst: "default", Dev: "lo", Protocol: madeProtocol, Scope: "host"}, {Type: "throw", Dst: a.CIDR.String(), Protocol: madeProtocol}}
 }
 
 // routes lists the routes by route table, of one table or of "all". The main one is "".
@@ -1203,19 +1261,17 @@ func (n *Network) routes(ctx context.Context, which string) (map[string][]route,
 	if err != nil {
 		return nil, err
 	}
-	var all []struct {
-		route
-		Table string `json:"table"`
-	}
+	var all []map[string]any
 	if err := json.Unmarshal(out, &all); err != nil {
 		return nil, fmt.Errorf("read the routes: %w", err)
 	}
 	by := map[string][]route{}
-	for _, r := range all {
-		if r.Table == "" && which != "all" { // ip names it only in a list of all
-			r.Table = which
+	for _, m := range all {
+		r, table := readRoute(m)
+		if table == "" && which != "all" { // ip names it only in a list of all
+			table = which
 		}
-		by[r.Table] = append(by[r.Table], r.route)
+		by[table] = append(by[table], r)
 	}
 	return by, nil
 }
@@ -1251,7 +1307,7 @@ func (n *Network) ensureRoutes(ctx context.Context, a alloc) error {
 	routes := tables[fmt.Sprint(a.Table)]
 	for _, r := range routes {
 		if r.ours(own, a.Table) && !slices.Contains(wantRoutes(a), r) {
-			if _, err := n.run(ctx, "", "ip", append([]string{"-4", "route", "del"}, r.args(a.Table)...)...); err != nil && !isAbsent(err) {
+			if err := n.deleteRoute(ctx, routes, r, a.Table); err != nil {
 				return err
 			}
 		}
@@ -1298,7 +1354,7 @@ func (n *Network) removeRoutes(ctx context.Context, own live.OfficeNumbers, tab 
 			if !r.ours(own, tab) {
 				continue
 			}
-			if _, err := n.run(ctx, "", "ip", append([]string{"-4", "route", "del"}, r.args(tab)...)...); err != nil && !isAbsent(err) {
+			if err := n.deleteRoute(ctx, routes[fmt.Sprint(tab)], r, tab); err != nil {
 				return err
 			}
 		}
