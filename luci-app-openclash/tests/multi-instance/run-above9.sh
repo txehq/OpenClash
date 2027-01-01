@@ -42,6 +42,9 @@ numbers() {
 
 pids() { local n; for n in $(existing); do core_pid "$n"; done; }
 
+# the lines only one of two files has (the VM has no diff)
+changed() { { grep -vxFf "$2" "$1" | sed 's/^/- /'; grep -vxFf "$1" "$2" | sed 's/^/+ /'; } | head -6 | tr '\n' ' '; }
+
 # what removing another instance must not change of instance n: process, files, rules, route
 fingerprint() {
    local n="$1" m t
@@ -54,7 +57,9 @@ fingerprint() {
    ls -i "/tmp/openclash_$n.log"
    grep -c "#openclash_$n-" /etc/crontabs/root
    nft -a list table inet fw4 | awk -v p="oc${n}_" -v q="[oc$n]" '
-      /^\t(chain|set) / { on = (index($2, p) == 1) } on || index($0, q) || index($0, p)' | \
+      /^\t(chain|set) / { on = (index($2, p) == 1) } on || index($0, q) || index($0, p)
+      # what follows the last chain is the table's, not the instance's
+      /^\t}/ { on = 0 }' | \
       sed 's/counter packets [0-9]* bytes [0-9]*/counter/' | md5sum
    ip rule show | grep "fwmark $m " | sed 's/^[0-9]*://'
    ip route show table "$t"
@@ -116,7 +121,7 @@ a03_numbers() {
 	EOW
    numbers | grep -E '^[129]:' | sed 's/ fakeip=[^ ]*//; s/ src=.*//' > /tmp/a03.have
    if cmp -s /tmp/a03.want /tmp/a03.have && [ "$(opt 2 fakeip_range) $(opt 9 fakeip_range)" = "198.19.0.1/19 198.19.224.1/19" ]; then pass "instances 1, 2 and 9 keep their ports, marks, tables and ranges"
-   else fail "numbers of 1, 2, 9 changed: $(diff /tmp/a03.want /tmp/a03.have | grep '^>' | head -2)"; fi
+   else fail "numbers of 1, 2, 9 changed: $(changed /tmp/a03.want /tmp/a03.have)"; fi
    out=$(lua -e '
       package.path = "/usr/lib/lua/?.lua;" .. package.path
       local I, u = require "luci.openclash_instance", require("uci").cursor()
@@ -272,7 +277,7 @@ a08_remove_two() {
    for n in 9 10 13 20 21; do
       fingerprint "$n" > "/tmp/a08.$n.after" 2>&1
       if cmp -s "/tmp/a08.$n.before" "/tmp/a08.$n.after"; then pass "instance $n untouched: $(head -1 "/tmp/a08.$n.after"), files, rules and routes"
-      else fail "instance $n changed: $(diff "/tmp/a08.$n.before" "/tmp/a08.$n.after" | head -3 | tr '\n' ' ')"; fi
+      else fail "instance $n changed: $(changed "/tmp/a08.$n.before" "/tmp/a08.$n.after")"; fi
    done
    [ "pid1 $(core_pid 1)" = "$(cat /tmp/a08.1)" ] && pass "instance 1 kept $(cat /tmp/a08.1)" || fail "instance 1 core changed"
    sh "$RS" check-ranges >/dev/null 2>&1 && pass "check-ranges matches" || fail "check-ranges: $(sh "$RS" check-ranges 2>&1 | head -2)"
