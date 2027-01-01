@@ -180,7 +180,7 @@ func readRoutes(snap *Snapshot, names map[int]string, own OfficeNumbers) error {
 		if a, ok := netip.AddrFromSlice(attrs[syscall.RTA_DST]); ok {
 			dst = netip.PrefixFrom(a, bits).Masked()
 		}
-		if m.Data[5] == OfficeRuleProtocol && own.Route(table, map[byte]string{syscall.RTN_LOCAL: "local", syscall.RTN_THROW: "throw"}[kind], dev, dst) {
+		if m.Data[5] == OfficeRuleProtocol && own.Route(table, map[byte]string{syscall.RTN_LOCAL: "local", syscall.RTN_THROW: "throw"}[kind], dev, dst, moreRoute(m.Data, attrs)) {
 			continue // ours
 		}
 		if table != syscall.RT_TABLE_MAIN && table != syscall.RT_TABLE_LOCAL {
@@ -196,6 +196,19 @@ func readRoutes(snap *Snapshot, names map[int]string, own OfficeNumbers) error {
 		}
 	}
 	return nil
+}
+
+// moreRoute says whether a route (struct rtmsg and RTA_*) has anything that the two of an engineer's table never have.
+func moreRoute(data []byte, attrs map[int][]byte) bool {
+	scope := byte(syscall.RT_SCOPE_UNIVERSE)
+	if data[7] == syscall.RTN_LOCAL {
+		scope = syscall.RT_SCOPE_HOST
+	}
+	more := data[2] != 0 || data[3] != 0 || data[6] != scope // a source, a TOS
+	for k := range attrs {
+		more = more || !slices.Contains([]int{syscall.RTA_TABLE, syscall.RTA_DST, syscall.RTA_OIF}, k)
+	}
+	return more
 }
 
 const iflaGroup = 27 // IFLA_GROUP

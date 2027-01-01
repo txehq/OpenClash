@@ -54,6 +54,14 @@ r "$P ensure 1" 2>/dev/null; want "a network beside them" 'complete: true' "$(r 
 cmp -s /tmp/a /tmp/b && ok "they are as they were" || bad "changed: $(diff /tmp/a /tmp/b | head -6)"
 r 'ip rule del pref 7000; ip rule del pref 406; ip rule del pref 404; ip route flush table 77; ip route add 172.27.0.0/16 dev br-lan table 16385 proto 204'
 want "a route in an engineer's table" '^error: the route 172.27.0.0/16 in route table 16385' "$(r "$P ensure 1" 2>/dev/null)"; r "$P remove 1; $P off" 2>/dev/null; want "it stays" '172.27' "$(r 'ip route show table 16385')"; r 'ip route flush table 16385'
+echo "== routes that differ from ours in one thing only"
+r "$P ensure 1" 2>/dev/null; r 'for w in "metric 100" "tos 0x10" "mtu 1400"; do ip route append local default dev lo table 16385 proto 204 $w; done; ip route append throw 10.40.1.0/24 table 16385 proto 204 metric 100'
+want "the check says so" 'route table 16385' "$(r "$P clashes" 2>/dev/null | tr '\n' ' ')"
+want "and the network" '^error: the route default in route table 16385 \((metric 100|tos 0x10|metrics )' "$(r "$P ensure 1" 2>/dev/null)"
+r "$P remove 1" 2>/dev/null; O=$(r 'ip route show table 16385'); want "ours are gone, the four stay" '^4$' "$(grep -c . <<<"$O")"; want "none without a difference" '^4$' "$(grep -c 'metric 100\|tos 0x10\|mtu 1400' <<<"$O")"
+r 'ip route flush table 16385'; r "$P ensure 1" 2>/dev/null; r 'ip route prepend local default dev lo table 16385 proto 204 src 10.0.0.1'
+want "one before ours that no command can leave out: nothing is deleted" '^error: .*route default .*prefsrc 10.0.0.1' "$(r "$P remove 1" 2>/dev/null)"; want "it is there" 'src 10.0.0.1' "$(r 'ip route show table 16385')"
+r 'ip route del local default dev lo table 16385 proto 204 src 10.0.0.1'; r "$P remove 1; $P off" 2>/dev/null; want "without it ours go too" '^$' "$(r 'ip route show table 16385')"
 F=/usr/share/nftables.d/chain-pre/input/zz-oc-office.nft
 r "mkdir -p ${F%/*}; echo '# mine' > $F"; want "a file" '^error: the file .* was not made' "$(r "$P ensure 1" 2>/dev/null)"; r "$P off" 2>/dev/null; want "a file: it is still there" '# mine' "$(r "cat $F")"
 r "rm $F"; r "$P ensure 1; $P off" 2>/dev/null; want "an empty directory that was there stays" 'input$' "$(r "ls -d ${F%/*}")"

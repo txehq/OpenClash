@@ -196,15 +196,68 @@ func TestOfficeAccessAgain(t *testing.T) {
 	}
 }
 
+// As ip lists them on OpenWrt 24.10.
+const (
+	ourDefault = `{"type":"local","dst":"default","dev":"lo","protocol":"204","scope":"host","flags":[]}`
+	ourThrow   = `{"type":"throw","dst":"10.40.1.0/24","protocol":"204","flags":[]}`
+)
+
+// A route that differs from ours in anything is someone else's, and stays when ours go.
+func TestOfficeRoutes(t *testing.T) {
+	listed := ""
+	var deleted []string
+	n := &Network{run: func(_ context.Context, _, _ string, args ...string) ([]byte, error) {
+		switch line := strings.Join(args, " "); {
+		case strings.Contains(line, "route show"):
+			return []byte("[" + listed + "]"), nil
+		case strings.Contains(line, "route del"):
+			deleted = append(deleted, line)
+		case strings.Contains(line, "rule show"):
+			return []byte("[]"), nil
+		}
+		return nil, nil
+	}}
+	remove := func(list ...string) error {
+		listed, deleted = strings.Join(list, ","), nil
+		return n.removeRoutes(context.Background(), oneNumbers, one.Table)
+	}
+	if err := remove(ourDefault, ourThrow); err != nil || len(deleted) != 2 {
+		t.Fatalf("our own: %v %q", err, deleted)
+	}
+	if routes, _ := n.routes(context.Background(), fmt.Sprint(one.Table)); !sameSet(routes[fmt.Sprint(one.Table)], wantRoutes(one)) {
+		t.Errorf("our own are not what we want: %v", routes)
+	}
+	for _, more := range []string{`"metric":100`, `"tos":"0x10"`, `"prefsrc":"10.0.0.1"`, `"metrics":[{"mtu":1400}]`, `"scope":"link"`, `"gateway":"10.0.0.1"`} {
+		for _, r := range []string{ourDefault, ourThrow} {
+			other := strings.Replace(r, `"flags"`, more+`,"flags"`, 1)
+			if more == `"scope":"link"` {
+				other = strings.Replace(strings.Replace(r, `"scope":"host",`, "", 1), `"flags"`, more+`,"flags"`, 1)
+			}
+			if err := remove(other); err != nil || len(deleted) != 0 {
+				t.Errorf("deleted for %s: %q %v", other, deleted, err)
+			}
+			if err := remove(r, other); err != nil || len(deleted) != 1 {
+				t.Errorf("ours and then %s: %q %v", other, deleted, err)
+			}
+			// The kernel deletes the first that fits, and no command can say "without a source address".
+			err := remove(other, r)
+			if tos := strings.HasPrefix(more, `"tos"`); tos && (err != nil || len(deleted) != 1) || !tos && (err == nil || len(deleted) != 0) {
+				t.Errorf("%s before ours: %q %v", other, deleted, err)
+			}
+		}
+	}
+}
+
 // What has our name but not our mark is someone else's.
 func TestForeign(t *testing.T) {
 	for what, c := range map[string]struct{ when, out string }{
-		"interface oceng1":                       {"-j -d addr show", `[{"ifindex":9,"ifname":"oceng1","group":"default"}]`},
-		"interface oceng99 ":                     {"-j -d addr show", `[{"ifindex":9,"ifname":"oceng99","group":"default"}]`},
-		"policy rule with priority 399":          {"-4 -j rule show", `[{"priority":399,"src":"all","table":"7","protocol":"204"}]`},
-		"firewall table inet oc_office ":         {"-s -t list table inet oc_office", "table inet oc_office {\n}\n"},
-		"firewall table inet oc_office_limits ":  {"-s -t list table inet oc_office_limits", "table inet oc_office_limits {\n}\n"},
-		"route 172.27.0.0/16 in route table 163": {"-4 -j route show table 16385", `[{"dst":"172.27.0.0/16","dev":"br-lan","protocol":"static"}]`},
+		"interface oceng1":                                {"-j -d addr show", `[{"ifindex":9,"ifname":"oceng1","group":"default"}]`},
+		"interface oceng99 ":                              {"-j -d addr show", `[{"ifindex":9,"ifname":"oceng99","group":"default"}]`},
+		"policy rule with priority 399":                   {"-4 -j rule show", `[{"priority":399,"src":"all","table":"7","protocol":"204"}]`},
+		"firewall table inet oc_office ":                  {"-s -t list table inet oc_office", "table inet oc_office {\n}\n"},
+		"firewall table inet oc_office_limits ":           {"-s -t list table inet oc_office_limits", "table inet oc_office_limits {\n}\n"},
+		"route 172.27.0.0/16 in route table 163":          {"-4 -j route show table 16385", `[{"dst":"172.27.0.0/16","dev":"br-lan","protocol":"static"}]`},
+		"route default in route table 16385 (metric 100)": {"-4 -j route show table 16385", `[` + ourDefault + `,{"type":"local","dst":"default","dev":"lo","protocol":"204","scope":"host","metric":100,"flags":[]}]`},
 	} {
 		n := onDisk(t, nil)
 		n.run = func(_ context.Context, _, _ string, args ...string) ([]byte, error) {

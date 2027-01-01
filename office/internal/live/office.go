@@ -80,9 +80,9 @@ func (o OfficeNumbers) Rule(r OfficeRule) bool {
 }
 
 // Route says whether a route with protocol 204 is one of the two of an engineer's route table.
-// A dst that is not valid is the default route.
-func (o OfficeNumbers) Route(table uint32, kind, dev string, dst netip.Prefix) bool {
-	return slices.ContainsFunc(o.Marks, func(b uint32) bool { return table > b && table <= b+officeSlots }) &&
+// A dst that is not valid is the default route; more: it has anything else, such as a metric.
+func (o OfficeNumbers) Route(table uint32, kind, dev string, dst netip.Prefix, more bool) bool {
+	return !more && slices.ContainsFunc(o.Marks, func(b uint32) bool { return table > b && table <= b+officeSlots }) &&
 		(kind == "local" && dev == "lo" && !dst.IsValid() || kind == "throw" && dst.IsValid() && o.net(dst))
 }
 
