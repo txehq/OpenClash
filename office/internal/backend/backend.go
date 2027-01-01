@@ -54,6 +54,7 @@ type Network interface {
 	Block(ctx context.Context, a numbering.Alloc) error
 	// Open lets the network reach its own instance and the office allow-list.
 	Open(ctx context.Context, a numbering.Alloc) error
+	// Remove also removes what all networks share, such as the table, with the last of them.
 	Remove(ctx context.Context, a numbering.Alloc) error
 	// SetOfficeAccess replaces the allow-list for every engineer network.
 	SetOfficeAccess(ctx context.Context, list []AccessRule) error
