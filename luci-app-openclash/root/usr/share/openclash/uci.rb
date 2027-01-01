@@ -704,8 +704,7 @@ module UCI
     servers = nil
     log_line("Proxies, Proxy-providers, Groups Edited Successful, Updating Config File【#{config_name}】...")
     GC.start
-    merge_fragments(config_file)
-    log_line("Config File【#{config_name}】Write Successful!")
+    log_line("Config File【#{config_name}】Write Successful!") unless merge_fragments(config_file) == :refused
   end
 
   # Option hashes of every section of the storage package, grouped by section type, read in
@@ -730,7 +729,8 @@ module UCI
 
   # The fragments replace the matching keys of the target file, a key without fragment is
   # dropped. `failed` picks the fallback of the caller, so an unparsable fragment ends up
-  # here instead of aborting the run.
+  # here instead of aborting the run. A file with a tag that is not allowed is left as it is,
+  # the result is :refused then (TXE-13767).
   def merge_fragments(config_file)
     failed = false
     begin
@@ -742,12 +742,17 @@ module UCI
           else
             value.delete(key)
           end
+        rescue YAML::TagNotAllowed
+          raise
         rescue ::Exception => error
           failed = true
           YAML.LOG_ERROR('Merge Failed,【' + key + ' - ' + error.message + '】')
         end
       end
       YAML.dump(value, config_file)
+    rescue YAML::TagNotAllowed => error
+      YAML.LOG_ERROR('Update Config File Failed,【' + error.message + '】')
+      return :refused
     rescue ::Exception => error
       failed = true
       YAML.LOG_ERROR('Update Config File Failed,【' + error.message + '】')
