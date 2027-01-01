@@ -137,6 +137,9 @@ func (e *Engine) Start() error {
 		for id, eng := range e.Store.Get().Engineers {
 			kind := map[string]string{store.Online: "reconcile", store.Stopped: "keep_blocked", store.Suspended: "keep_blocked"}[eng.State]
 			if kind == "" {
+				if eng.State == store.Deleting { // its deletion failed and waits for a retry
+					e.blockLater(id, 0)
+				}
 				continue
 			}
 			if _, err := e.Begin(id, kind, "system", nil); err != nil {
@@ -618,6 +621,9 @@ func (e *Engine) run(id string) {
 			if op.Kind == "reconcile" {
 				e.reconcileLater(op.Engineer)
 			}
+			if op.Kind == "keep_blocked" {
+				e.blockLater(op.Engineer, e.RetryEvery)
+			}
 			return
 		}
 		if i == len(op.Steps)-1 {
@@ -674,7 +680,7 @@ func (e *Engine) cutOff(eng *store.Engineer, wifi bool) string {
 	if blocked != nil {
 		// the office allow-list does not go through the core
 		note = "; the network may still be open: this is repeated until it works"
-		e.blockLater(eng.ID)
+		e.blockLater(eng.ID, e.RetryEvery)
 	}
 	if off != nil {
 		note += "; the Wi-Fi password may still work"
@@ -683,14 +689,14 @@ func (e *Engine) cutOff(eng *store.Engineer, wifi bool) string {
 }
 
 // blockLater repeats a block that failed until it works or the person is not to be blocked
-// any more. An operation that runs meanwhile does its own block.
-func (e *Engine) blockLater(engineer string) {
+// any more, the first time after the given pause. An operation that runs meanwhile does its own block.
+func (e *Engine) blockLater(engineer string, pause time.Duration) {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
-		for {
+		for ; ; pause = e.RetryEvery {
 			select {
-			case <-time.After(e.RetryEvery):
+			case <-time.After(pause):
 			case <-e.ctx.Done():
 				return
 			}

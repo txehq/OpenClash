@@ -1069,3 +1069,31 @@ func TestLookalikeEmailBindsNobody(t *testing.T) {
 		t.Error("the account was bound")
 	}
 }
+
+// A restart does not forget a block that failed.
+func TestFailedBlockIsRepeatedAfterARestart(t *testing.T) {
+	for _, kind := range []string{"stop", "suspend", "delete"} {
+		dir := t.TempDir()
+		r := open(t, dir, true)
+		id := r.create("Alex", false)
+		r.fail("Network.Block", "nft does not answer")
+		r.wait(r.do(id, kind))
+		r.close()
+		r = open(t, dir, false)
+		r.e.RetryEvery = 20 * time.Millisecond
+		if err := r.e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		r.idle()
+		if !r.openNet(id) {
+			t.Fatalf("%s: the test needs a network that is still open", kind)
+		}
+		r.fail("Network.Block", "")
+		for end := time.Now().Add(3 * time.Second); r.openNet(id); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Errorf("%s: the block is not repeated", kind)
+				break
+			}
+		}
+	}
+}
