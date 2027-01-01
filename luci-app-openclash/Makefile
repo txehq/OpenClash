@@ -79,11 +79,15 @@ define Package/$(PKG_NAME)/preinst
 	# TXE-13744: openclash_hot_install.sh has checked the space and kept the settings
 	[ "$$OC_HOT_INSTALL" = 1 ] && exit 0
 	# refuse <reason>: an upgrade with plain opkg stops here, before the installed version's postrm
-	# deletes the settings. Its prerm may have stopped OpenClash already: start it again after opkg
+	# deletes the settings. Its prerm may have stopped OpenClash already: start it again after opkg.
+	# opkg takes the files that both versions have out of the installed one's list, and leaves it so
+	list=/usr/lib/opkg/info/luci-app-openclash.list
+	files=$$(cat $$list 2>/dev/null)
 	refuse() {
 		echo "luci-app-openclash: upgrade refused, nothing was deleted: $$1" >&2
 		rm -rf /tmp/openclash.bak /tmp/openclash /tmp/openclash_ui /tmp/pac /tmp/openclash_instances.bak
 		(while pidof opkg >/dev/null; do sleep 1; done
+		echo "$$files" > $$list.oc_new && [ "$$(cat $$list.oc_new)" = "$$files" ] && mv -f $$list.oc_new $$list || rm -f $$list.oc_new
 		for s in /etc/init.d/openclash /etc/init.d/openclash_[1-9]*; do [ -x "$$s" ] && "$$s" enabled && "$$s" start; done) </dev/null >/dev/null 2>&1 &
 		exit 1
 	}
@@ -138,7 +142,11 @@ define Package/$(PKG_NAME)/prerm
 	# nothing. Without room for that it is refused
 	if [ "$$PKG_UPGRADE" = 1 ] && [ -f /usr/share/openclash/openclash_hot_install.sh ]; then
 		sh /usr/share/openclash/openclash_hot_install.sh --keep && exit 0
-		(while pidof opkg >/dev/null; do sleep 1; done; /etc/init.d/openclash enabled && /etc/init.d/openclash start) </dev/null >/dev/null 2>&1 &
+		list=/usr/lib/opkg/info/luci-app-openclash.list
+		files=$$(cat $$list 2>/dev/null)
+		(while pidof opkg >/dev/null; do sleep 1; done
+		echo "$$files" > $$list.oc_new && [ "$$(cat $$list.oc_new)" = "$$files" ] && mv -f $$list.oc_new $$list || rm -f $$list.oc_new
+		/etc/init.d/openclash enabled && /etc/init.d/openclash start) </dev/null >/dev/null 2>&1 &
 		exit 1
 	fi
 #!/bin/sh

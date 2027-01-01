@@ -8,6 +8,7 @@ state() {
    # every setting, every file of the user, the links of the boot and the running cores
    (cd /etc && find config openclash openclash_2 -type f ! -name 'cache.db*' ! -path '*/history/*' -exec sha256sum {} + | sort -k 2
       ls -l rc.d | awk '/openclash/ { print $9, $10, $11 }'
+      for p in $(pidof openclash_watchdog.sh); do sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | grep '^T' > /dev/null && echo "a watchdog is paused"; done
       echo "opkg knows: $(grep -c '^Package:' /usr/lib/opkg/status)"
       ls -id openclash/cache.db openclash_2/cache.db
       echo "cores: $(pidof clash | tr ' ' '\n' | sort | tr '\n' ' ')"

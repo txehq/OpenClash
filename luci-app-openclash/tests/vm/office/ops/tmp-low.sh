@@ -1,6 +1,7 @@
 # 30 installs with /tmp as full as the installer accepts, and 30 with a little less room, which it
 # refuses: the router must not restart (a full /tmp kills procd), and nothing may change (TXE-13744)
 allow_package_files
+allow "file /etc/nginx/conf.d/openclash.*: new: *" "the first install over stock adds the dashboard to nginx"
 ROUTER_TMP=/root
 prepare() { put_package "$PACKAGE" /root/office-pkg.ipk && vm "tar -xzOf /root/office-pkg.ipk ./data.tar.gz | tar -xzO ./usr/share/openclash/openclash_hot_install.sh > /root/oc-hot.sh"; }
 op() {

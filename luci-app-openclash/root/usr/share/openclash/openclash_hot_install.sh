@@ -373,6 +373,11 @@ stamps() {
    done
 }
 
+# Between opkg's new files and the user's copies the package's default settings are in place. An
+# instance's watchdog that wakes up then (every 60 s) acts on them: it makes Clash the DNS server of
+# the whole router. So it is paused; after a kill it stays so until the next run has put them back
+watchdogs() { local p; p=$(pidof openclash_watchdog.sh); [ -z "$p" ] || kill "-$1" $p 2>/dev/null; }
+
 read_package() {
    local control
    [ -n "$IPK" ] && [ -f "$IPK" ] || die "usage: $0 [--check] <$PKG .ipk>"
@@ -413,6 +418,8 @@ install() {
    keep || { rm -rf "$KEEP.new" "$KEEP_TMP.new"; die "refused, nothing was changed: the settings could not be copied to $KEEP"; }
 
    trap '' INT TERM
+   trap 'watchdogs CONT' EXIT
+   watchdogs STOP
    if [ -f "$INFO/$PKG.control" ]; then
       for f in prerm postrm; do
          printf '#!/bin/sh\n# replaced by openclash_hot_install.sh\nexit 0\n' > "$INFO/$PKG.$f.oc_new" && chmod 0755 "$INFO/$PKG.$f.oc_new" && mv -f "$INFO/$PKG.$f.oc_new" "$INFO/$PKG.$f" || {
@@ -442,11 +449,11 @@ install() {
       for f in firewall dhcp uhttpd ucitrack; do
          [ -f "$KEEP/etc/$f" ] && { put "$KEEP/etc/$f" "/etc/config/$f" || say "/etc/config/$f could not be put back, its copy is $KEEP/etc/$f"; }
       done
-      restore failed || die "FAILED, and the settings could not be put back: they are in $KEEP. Free some space and run this again"
+      restore failed || { trap - EXIT; die "FAILED, and the settings could not be put back: they are in $KEEP, and OpenClash's watchdogs are paused. Free some space and run this again"; }
       [ -n "$wrong" ] && say "not installed as the package has them: $(echo "$wrong" | wc -l) files, such as $(echo "$wrong" | head -n 3 | tr '\n' ' ')"
       die "FAILED (opkg: $rc, see $LOG). The settings are as before, but files of the package are missing: free some space and run this again, before the next reboot"
    fi
-   restore || die "FAILED: the package is installed, but the settings could not all be put back: they are in $KEEP. Free some space and run this again"
+   restore || { trap - EXIT; die "FAILED: the package is installed, but the settings could not all be put back: they are in $KEEP, and OpenClash's watchdogs are paused. Free some space and run this again"; }
 
    after=$(running) files_after=$(stamps)
    say "running cores after (instance:pid):${after:- none}"

@@ -1,6 +1,7 @@
 # the disk fills up while opkg writes our package: the install must fail and put the settings back,
 # and the same install must succeed once there is space (TXE-13744)
 allow_package_files
+allow "file /etc/nginx/conf.d/openclash.*: new: *" "the first install over stock adds the dashboard to nginx"
 for c in firewall openclash; do allow "config $c.*office_note*" "what the user changes after the failed install"; done
 op() {
    put_package "$PACKAGE" /tmp/office-pkg.ipk

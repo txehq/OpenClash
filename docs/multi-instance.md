@@ -285,7 +285,9 @@ The same command upgrades and rolls back. In order:
    and opkg's list of installed packages (which opkg cuts off when the disk fills up) are copied or linked to `/etc/openclash.keep`, on the disk.
 3. **Install.** The installed package's `prerm` and `postrm` are replaced with ones that do
    nothing, and `opkg install --force-reinstall` runs with `OC_HOT_INSTALL=1`, which makes the
-   new `uci-defaults` restart nothing. opkg ignores write errors and reports success, so the
+   new `uci-defaults` restart nothing. OpenClash's watchdogs are paused meanwhile: for a moment
+   the package's default settings are in place, and a watchdog that read them would make Clash
+   the DNS server of the router. opkg ignores write errors and reports success, so the
    helper compares every installed file with the package itself.
 4. **Put back.** Each kept file that differs is written beside the live one, synced, compared
    and renamed. Homes of other instances and every file the package does not bring stay as
