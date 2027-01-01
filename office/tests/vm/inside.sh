@@ -6,6 +6,7 @@
 #            ids, and a TCP and a UDP flow through instance 1 that runs the whole time
 #   on       the shipped daemon answers, refuses to set anyone up, and the sockets are closed
 #            to everyone but root and ocportal
+#   portal   off until its own switch; then a client reaches it, as a user that has nothing
 #   fake     the same package with the pretend router: live clash checks, a kill -9 during an
 #            operation, an upgrade that keeps the state
 #   remove   the router is byte for byte as before the install
@@ -44,7 +45,7 @@ snapshot() {
 same() { diff "$1" "$2"; }
 # after the install: only the package's own files, user, service and configuration are new
 only_ours() {
-   diff "$1" "$2" | grep '^[<>]' | grep -vE '^> (ocportal:|oc-office(\.office.*)?$|S95oc-office$|K10oc-office$|[0-9a-f]{32}  /(usr/sbin/oc-(office|officed|portal)|etc/init.d/oc-office|etc/config/oc-office|lib/upgrade/keep.d/openclash-office)$)' |
+   diff "$1" "$2" | grep '^[<>]' | grep -vE '^> (ocportal:|oc-office(\.(office|portal).*)?$|S95oc-office$|K10oc-office$|[0-9a-f]{32}  /(usr/sbin/oc-(office|officed|portal)|etc/init.d/oc-office|etc/config/oc-office|lib/upgrade/keep.d/openclash-office)$)' |
       grep -vE '^[<>] [0-9a-f]{32}  /etc/(passwd|group|shadow)-?$' > /work/unexpected
    [ ! -s /work/unexpected ] || { cat /work/unexpected; return 1; }
 }
@@ -95,12 +96,58 @@ check "the flows through instance 1 never broke" flows
 
 echo "== on: the shipped daemon"
 vm "uci set oc-office.office.enabled=1; uci commit oc-office; /etc/init.d/oc-office restart"
-check "the daemon and the portal start" until_ok 15 "pidof oc-officed && pidof oc-portal && oc-office engineers"
+check "the daemon starts" until_ok 15 "pidof oc-officed && oc-office engineers"
+check "the portal does not: it has a switch of its own" refused "pidof oc-portal"
 check "it says that its parts are not built yet" has not_ready "oc-office preflight"
 check "it refuses to set anyone up" has '"not_ready"' "echo https://sub.example.net/x | oc-office add Alex alex@example.com"
 check "admin.sock is root's, 0600" has "srw------- root root" "ls -l /var/run/oc-office/admin.sock | awk '{print \$1, \$3, \$4}'"
 check "portal.sock is ocportal's group, 0660" has "srw-rw---- root ocportal" "ls -l /var/run/oc-office/portal.sock | awk '{print \$1, \$3, \$4}'"
 check "the state directory is 0700" has "drwx------ root root" "ls -ld /etc/oc-office | awk '{print \$1, \$3, \$4}'"
+echo "== portal"
+portal_cert() { # a new certificate for network.example.com, as the files an administrator puts there
+   rm -rf /work/cert && mkdir /work/cert
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=$1" \
+      -addext subjectAltName=DNS:network.example.com -keyout /work/cert/key.pem -out /work/cert/cert.pem 2>/dev/null
+   tar -C /work/cert -cf - cert.pem key.pem | vm "mkdir -p /tmp/portal-cert/new && cd /tmp/portal-cert/new && tar -xf - && chown root:ocportal *.pem && chmod 640 *.pem && mv -f *.pem .."
+}
+portal_cert first
+vm "uci batch >/dev/null" <<'EOU'
+set oc-office.office.portal_host=network.example.com
+set oc-office.portal.enabled=1
+set oc-office.portal.certificate=/tmp/portal-cert/cert.pem
+set oc-office.portal.key=/tmp/portal-cert/key.pem
+commit oc-office
+EOU
+vm "/etc/init.d/oc-office restart"
+check "the portal starts" until_ok 15 "pidof oc-portal && logread | grep 'oc-portal.*msg=ready'"
+# what the network part will do: the address of an engineer's network comes after the portal has
+# started, and 443 and 80 there lead to the portal's own ports
+check "the engineer's address and its redirect are set" vm "ip addr add 10.40.1.1/32 dev br-lan && nft add table ip octest &&
+   nft add chain ip octest pre '{ type nat hook prerouting priority -110; }' &&
+   nft add rule ip octest pre ip daddr 10.40.1.1 tcp dport 443 dnat to 10.40.1.1:19443 &&
+   nft add rule ip octest pre ip daddr 10.40.1.1 tcp dport 80 dnat to 10.40.1.1:19080"
+ip netns exec ocA ip route replace 10.40.1.1/32 via 10.0.0.1
+web() { ip netns exec ocA curl -sk --max-time 10 --resolve network.example.com:443:10.40.1.1 --resolve network.example.com:80:10.40.1.1 "$@"; }
+pages() { # pages <text> <curl arguments>: the answer holds the text
+   local want=$1 out; shift; out=$(web -i "$@"); grep -qF -- "$want" <<< "$out" || { echo "no '$want' in: $out"; return 1; }
+}
+check "a client gets its first page on 443, at an address that came later" pages "Sign in</a>" https://network.example.com/
+check "with the strict policy" pages "frame-ancestors 'none'" https://network.example.com/
+check "plain HTTP only redirects" pages "ocation: https://network.example.com/" http://network.example.com/callback?code=x
+check "another name is refused" pages "421" -H "Host: router.lan" https://network.example.com/
+check "a change from another site is refused" pages "403" -X POST -H "Origin: https://evil.example.org" https://network.example.com/rules
+check "without a sign-in service it says so" pages "Sign-in is unavailable" -H "Sec-Fetch-Site: same-origin" https://network.example.com/signin
+vm "pidof oc-portal" > /work/portal.pid
+portal_cert second
+sleep 6
+check "a replaced certificate is used" bash -c "ip netns exec ocA openssl s_client -connect 10.40.1.1:443 -servername network.example.com </dev/null 2>/dev/null | grep -i 'subject.*second'"
+check "without a restart" has "$(cat /work/portal.pid)" "pidof oc-portal"
+check "it listens on the engineers' addresses only" vm "netstat -lntp | grep oc-portal | awk '{print \$4}' | grep -vE '^10\.40\.([1-9]|[12][0-9]|3[01])\.1:(19443|19080)\$' | { ! grep .; } && [ \$(netstat -lntp | grep -c oc-portal) = 62 ]"
+check "it has no capability" has "CapEff:	0000000000000000" "cat /proc/\$(pidof oc-portal)/status"
+check "and can get none back" has "CapPrm:	0000000000000000" "cat /proc/\$(pidof oc-portal)/status"
+vm "cd /proc/\$(pidof oc-portal)/root && find . -xdev | sort; echo; find . -type f -o -type s | sort" > /work/sees 2>&1
+check "it sees nothing of the router's disk but what it needs" bash -c "sed '1,/^\$/d' /work/sees | grep -vxE './(oc-portal|etc/(hosts|resolv.conf|ssl/certs/ca-certificates.crt)|tmp/portal-cert/(cert|key).pem|var/run/oc-office/(admin|portal).sock)' | { ! grep .; } && grep -qx './var/run/oc-office/portal.sock' /work/sees"
+check "the router does not see its mounts" refused "grep oc-portal /proc/mounts"
 check "the portal runs as ocportal" has "ocportal ocportal" "ls -ld /proc/\$(pidof oc-portal) | awk '{print \$3, \$4}'"
 check "the portal cannot gain privileges" has "NoNewPrivs:	1" "cat /proc/\$(pidof oc-portal)/status"
 # BusyBox has no su for a user without a shell. start-stop-daemon can change the user, but does
@@ -118,6 +165,7 @@ check "ocportal cannot read the state" has "Permission denied" "$(as ocportal:oc
 check "ocportal cannot read the office settings" has "Permission denied" "$(as ocportal:ocportal busybox 'cat /etc/config/oc-office') 2>&1"
 check "nobody else can open the portal socket" has 000 "$(as nobody:nogroup curl "$me")"
 check "the portal check refuses to run as root" refused "oc-portal -check"
+vm "nft delete table ip octest; ip addr del 10.40.1.1/32 dev br-lan"
 snapshot /work/on
 check "turning it on changes nothing else" bash -c "diff <(sed '/^== uci/,/^== users/d' /work/installed) <(sed '/^== uci/,/^== users/d' /work/on) | grep '^[<>]' | grep -vE '/etc/(config/oc-office|oc-office/)' | { ! grep .; }"
 
@@ -171,6 +219,7 @@ vm "/etc/init.d/oc-office start; sleep 1; opkg install /tmp/next.ipk" > /work/up
 check "an upgrade is installed" has 99.0.0-r1 "opkg status openclash-office"
 check "it keeps the state, the settings and the user" vm "[ \"\$(uci get oc-office.office.enabled)\" = 1 ] && grep -q blake /etc/oc-office/state.json && grep -q ^ocportal: /etc/passwd && [ \"\$(md5sum /etc/oc-office/state.json | cut -c1-32)\" = \"\$(cat /tmp/state.md5)\" ]"
 check "the new version runs" until_ok 15 "oc-office engineers | grep -q blake"
+check "and so does its portal" until_ok 15 "[ \$(netstat -lntp | grep -c oc-portal) = 62 ]"
 check "and the portal's user can still reach its socket" until_ok 15 "$(as ocportal:ocportal oc-portal -check)"
 
 echo "== remove"

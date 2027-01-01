@@ -1,14 +1,20 @@
 //go:build linux
 
-// oc-portal will be the HTTPS portal. This is a stub: it listens nowhere. It proves, as the
-// user ocportal, what the portal may and may not reach, and then waits to be stopped.
+// oc-portal is the engineers' website (package portal). procd starts it as root. It then reads
+// its settings, opens its ports, shuts itself into a directory with the few files it needs,
+// becomes the user ocportal and starts itself again in there. From then on no part of it is root.
+//
+// Started by another user it skips all that, for work on the pages.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,49 +22,130 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/txehq/OpenClash/office/internal/portal"
 )
 
-const prSetNoNewPrivs = 38 // linux/prctl.h
+const handedOver = "OC_PORTAL_HANDED_OVER"
 
-func main() {
-	run := flag.String("run", "/var/run/oc-office", "directory of the sockets")
-	state := flag.String("state", "/etc/oc-office", "state directory, which must be out of reach")
-	once := flag.Bool("check", false, "check the boundary and exit")
-	flag.Parse()
-	// procd sets this only for services in a jail. The process can set it for itself, for good.
-	if _, _, e := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); e != 0 {
-		fmt.Fprintln(os.Stderr, "oc-portal: no_new_privs:", e)
-		os.Exit(1)
-	}
-	err := check(*run, *state)
-	for i := 0; err != nil && !*once && i < 20; i++ { // the daemon may still be starting
-		time.Sleep(500 * time.Millisecond)
-		err = check(*run, *state)
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "oc-portal:", err)
-		os.Exit(1)
-	}
-	fmt.Fprintln(os.Stderr, "oc-portal: the boundary is right; the portal is not built yet")
-	if *once {
-		return
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	<-ctx.Done()
+// handover is what the root part gives the part that serves.
+type handover struct {
+	Settings      portal.Settings
+	Secure, Plain []int // open ports, as file descriptors
 }
 
-func check(run, state string) error {
-	if os.Geteuid() == 0 {
-		return fmt.Errorf("it must not run as root")
+func main() {
+	config := flag.String("config", "/etc/config/oc-office", "configuration file")
+	run := flag.String("run", "/var/run/oc-office", "directory of the sockets")
+	state := flag.String("state", "/etc/oc-office", "state directory, which must be out of reach")
+	once := flag.Bool("check", false, "check what this user can reach, and exit")
+	origin := flag.String("origin", "", "for tests, when not started by root: https://<name>:<port> in place of portal_host")
+	flag.Parse()
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey { // the system log has its own
+				return slog.Attr{}
+			}
+			return a
+		}}))
+	var err error
+	handed := os.Getenv(handedOver)
+	switch {
+	case *once:
+		if err = boundary(*run, *state); err == nil {
+			err = answers(*run)
+		}
+	case handed != "":
+		if err = boundary(*run, *state); err == nil {
+			err = serveHanded(handed, *run, log)
+		}
+	default:
+		var set portal.Settings
+		var on bool
+		if set, on, err = portal.Load(*config); err != nil {
+			break
+		} else if !on {
+			log.Info("the portal is turned off")
+		} else if os.Geteuid() == 0 {
+			err = launch(set, *run) // does not return when it works
+		} else {
+			log.Warn("not started by root, so not shut in: for tests only")
+			if *origin != "" {
+				set.Origin = *origin
+			}
+			err = serveHere(set, *run, log)
+		}
+	}
+	if err != nil {
+		log.Error("stopped", "error", err.Error())
+		os.Exit(1)
+	}
+}
+
+func serve(set portal.Settings, run string, secure, plain []net.Listener, log *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return portal.Serve(ctx, set, filepath.Join(run, "portal.sock"), secure, plain, log)
+}
+
+func serveHere(set portal.Settings, run string, log *slog.Logger) error {
+	secure, err := listen(set.Listen)
+	if err != nil {
+		return err
+	}
+	plain, err := listen(set.ListenHTTP)
+	if err != nil {
+		return err
+	}
+	return serve(set, run, secure, plain, log)
+}
+
+func serveHanded(handed, run string, log *slog.Logger) error {
+	os.Clearenv()
+	var h handover
+	if err := json.Unmarshal([]byte(handed), &h); err != nil {
+		return err
+	}
+	open := func(fds []int) (out []net.Listener, err error) {
+		for _, fd := range fds {
+			f := os.NewFile(uintptr(fd), "port")
+			l, err := net.FileListener(f) // a copy, closed on exec
+			f.Close()
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, l)
+		}
+		return out, nil
+	}
+	secure, err := open(h.Secure)
+	if err != nil {
+		return err
+	}
+	plain, err := open(h.Plain)
+	if err != nil {
+		return err
+	}
+	return serve(h.Settings, run, secure, plain, log)
+}
+
+// boundary refuses to go on when this user can reach what the portal must not.
+func boundary(run, state string) error {
+	if os.Geteuid() == 0 || os.Getegid() == 0 {
+		return errors.New("it must not run as root")
 	}
 	if c, err := net.Dial("unix", filepath.Join(run, "admin.sock")); err == nil {
 		c.Close()
-		return fmt.Errorf("it can open the admin socket")
+		return errors.New("it can open the admin socket")
 	}
 	if _, err := os.ReadDir(state); err == nil {
-		return fmt.Errorf("it can read the state directory")
+		return errors.New("it can read the state directory")
 	}
+	return nil
+}
+
+// answers checks that the portal socket is there and knows nobody without a session.
+func answers(run string) error {
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(run, "portal.sock"))
@@ -73,7 +160,7 @@ func check(run, state string) error {
 			Code string `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Error.Code != "session_expired" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&body); err != nil || body.Error.Code != "session_expired" {
 		return fmt.Errorf("the portal socket gave an unexpected answer (status %d)", resp.StatusCode)
 	}
 	return nil
