@@ -84,6 +84,29 @@ class Happened(Case):
     def test_reboot(self):
         self.fails("vm() { case \"$*\" in *reboot*) echo started ;; *) sh -c \"$*\" ;; esac; }\nreboot_router")
 
+    def test_reboot_dispatch_fails(self):
+        """ssh says "started" and then ends with an error, and the router restarts"""
+        self.fails("""n=0; vm() { case "$*" in *"sleep 1; reboot"*) echo started; echo 1 > $T/up; return 255 ;;
+            *boot_id*) if [ -f $T/up ]; then echo b; else echo a; fi ;; esac; }; reboot_router""", "not started")
+
+    def test_router_restarts_twice(self):
+        """boot b answers, and while the office comes back the router restarts again"""
+        self.fails("""echo b > $T/id; vm() { cat $T/id; }; office_ready() { echo c > $T/id; }; router_back a 0""", "once more")
+
+    def test_removed_with_a_core_left(self):
+        """the settings are gone and the cores cannot be looked at, or one of them still runs"""
+        for cores in ("return 255", "echo pid 7 started 9; echo pid 8 started 9"):
+            self.fails("""core_of() { [ ! -f $T/asked ] && touch $T/asked && echo pid 7 started 9; }; rm -f $T/asked; on_router() { :; }
+                cores_of() { %s; }; vm() { case "$*" in *openclash_2*gone*) echo "all is gone" ;; *pidof*) %s ;; *) sh -c "$*" ;; esac; }; instance2_remove""" % (cores, cores))
+
+    def test_disk_still_full(self):
+        """another process holds the file open; or df fails"""
+        head = "head -c 100000 /dev/zero > $T/fill; "
+        for df in ("echo h; echo d 1 1 0 x", "exit 1"):
+            self.fails(head + "df() { %s; }; export -f df; vm() { bash -c \"$*\"; }; free_disk / $T/fill" % df)
+        rc, out = self.sh(head + "df() { echo h; if [ -e $T/fill ]; then echo d 1 1 0 x; else echo d 1 1 97 x; fi; }; export -f df; vm() { bash -c \"$*\"; }; free_disk / $T/fill")
+        self.assertEqual(rc, 0, out)
+
     def test_power_cut_without_the_interruption_point(self):
         """the installer never gets to replacing the files"""
         self.fails("""setsid /bin/sleep 60 < /dev/null > /dev/null 2>&1 & echo $! > $IMG.pid
@@ -129,6 +152,12 @@ class Excuses(Case):
     def test_rollback_hides_a_timeout(self):
         for op in ("rollback-hot", "roundtrip"):
             self.assertRegex(self.verdict(op, rc=124), r"CHANGED    operation status: it failed \(rc=124\)")
+
+    def test_configure_hides_a_policy_rule(self):
+        rule = {"priority": 1234, "src": "203.0.113.64/27", "table": "200"}
+        self.assertIn("CHANGED    policy-rule IPv4 priority 1234: new", self.verdict("configure", after=tc.router(rule4=tc.BASE["rule4"] + [rule])))
+        rule = {"priority": 998, "src": "all", "fwmark": "0x163", "table": "355"}
+        self.assertIn("expected   policy-rule IPv4 priority 998: new", self.verdict("configure", after=tc.router(rule4=tc.BASE["rule4"] + [rule])))
 
     def test_every_operation_has_a_proof(self):
         for n in sorted(os.listdir(os.path.join(HERE, "ops"))):

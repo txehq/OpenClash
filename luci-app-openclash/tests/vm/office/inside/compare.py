@@ -57,7 +57,7 @@ SECTIONS = ("boot", "link", "addr", "route4", "route6", "rule4", "rule6", "nft",
 MAY_BE_EMPTY = ("leases",)
 # a probe notices a dead connection after 15 s of silence and then connects again: an interruption
 # that began while the router was away may show this much later
-AWAY_TAIL = 20
+AWAY_TAIL = {"tcp": 20}   # seconds: an open connection sends again later and later; the others 3
 BURST = 10
 # what the office must look like before an operation: a broken office compares equal to itself
 SHAPE = {
@@ -474,7 +474,12 @@ def bursts(ts):
     return out
 
 
-def probe_report(probes, marks, limit):
+def began(t, why):
+    """when the interruption behind a break began: probes.py reports these two only after waiting"""
+    return t - (15 if why.startswith("silent for") else 2 if why == "timed out" else 0)
+
+
+def probe_report(probes, marks, limit, away=()):
     """-> ([(category, name, what, first moment, last moment)], [table line]); moments in seconds from
     the start of the operation. Every silence above the limit is one line, and so is every kind of
     broken connection. A probe without answers at its end is "lost", which nothing excuses."""
@@ -495,22 +500,27 @@ def probe_report(probes, marks, limit):
         points = [max([t for t in rx if t <= op] or [op])] + [t for t in rx if t > op]
         for a, b in zip(points, points[1:]):
             if b - a > limit:
-                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, a - op), a - op, b - op))
+                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, a - op), a - op, b - op - AWAY_TAIL.get(p["kind"], 3)))
         if end - points[-1] > limit:
             out.append(("lost", name, "no answer from %+.1f s until the end, %.1f s later" % (points[-1] - op, end - points[-1]), 0, 0))
         for why in sorted({w for _, w in breaks}):
-            for ts in bursts([t for t, w in breaks if w == why]):
-                out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why), ts[0], ts[-1]))
+            mine = [t for t, w in breaks if w == why]
+            # what began while the router was away for a proven restart is told from what came later
+            for inside in (True, False):
+                for ts in bursts([t for t in mine if any(a - 0.5 <= began(t, why) <= b for a, b, _ in away) == inside]):
+                    if ts:
+                        out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why),
+                                    began(ts[0], why), began(ts[-1], why)))
         for t, a in p["answers"]:
             if t >= op and a not in usual:
-                out.append(("dns", "answers to the probe " + name, "%s, first at %+.1f s" % (a, t - op), t - op, t - op))
+                out.append(("dns", "answers to the probe " + name, "%s, from %+.1f s" % (a, t - op), t - op, t - op))
     return out, table
 
 
 def while_away(event, away):
-    """the reason when an interruption began while the router was away for a proven restart"""
+    """the reason when an interruption began, and ended, while the router was away for a proven restart"""
     _, _, _, first, last = event
-    return next((why for a, b, why in away if a - 0.5 <= first <= b + AWAY_TAIL and last <= b + 2 * AWAY_TAIL), None)
+    return next((why for a, b, why in away if a - 0.5 <= first <= b and last <= b), None)
 
 
 # --- verdict -----------------------------------------------------------------------------------
@@ -698,8 +708,12 @@ def main(d, steady_only=False):
         found += check_proof(text("proves").split(), given, want)
         restarted = [e for n, e in given if n == "rebooted"]
         if restarted:
-            if a["boot"] == b["boot"]:
-                found.append(("proof", "rebooted", "both snapshots are from the same boot"))
+            # each restart from the boot before it, the first from that of one snapshot, the last to that of the other
+            boots = [re.match(r"boot id (\S+) -> (\S+)\s*$", e) for e in restarted]
+            ids = [m.groups() for m in boots if m]
+            chain = [a["boot"]["router"]] + [new for _, new in ids]
+            if len(ids) != len(boots) or [old for old, _ in ids] != chain[:-1] or chain[-1] != b["boot"]["router"] or len(set(chain)) != len(chain):
+                found.append(("proof", "rebooted", "proven: %s; the snapshots: %s -> %s" % ("; ".join(restarted), a["boot"]["router"], b["boot"]["router"])))
             found = [f for f in found if f[0] != "boot"]
             lines.append("expected   boot router: %s   [the operation restarts it]" % restarted[-1])
         for l in text("reported").split("\n"):
@@ -717,7 +731,7 @@ def main(d, steady_only=False):
             for n in PROBES:
                 if n not in probes:
                     unread["probe " + n] = "it left no result"
-            more, table = probe_report(probes, marks, GAP_LIMIT)
+            more, table = probe_report(probes, marks, GAP_LIMIT, away)
             for e in more:
                 why = while_away(e, away) if e[0] not in ("lost", "unread") else None
                 if why:

@@ -153,8 +153,10 @@ package_remove() {
 }
 
 # fill_disk <mount point> <file> <KiB to leave>: proves "disk-full"; free_disk <mount point> <file>:
-# proves "disk-freed": it was still that full
-disk_free() { vm "df -k $1 | awk 'NR == 2 { print \$4 }'"; }
+# proves "disk-freed": the file was there until then, and its space is free again
+disk_free() {
+   local got; got=$(vm "got=\$(df -k $1) && echo \"\$got\" | awk 'NR == 2 { print \$4 }'") && [[ "$got" =~ ^[0-9]+$ ]] && echo "$got" || { echo "cannot read the free space of $1" >&2; return 125; }
+}
 fill_disk() {
    local count="" free
    [ "$3" = 0 ] || { free=$(disk_free "$1") && count="count=$((free - $3))"; } || return 125
@@ -165,17 +167,24 @@ fill_disk() {
    proven disk-full "$1 has $free KiB free"
 }
 free_disk() {
-   prove disk-freed vm "[ -s $2 ] && was=\$(df -k $1 | awk 'NR == 2 { print \$4 }') && rm -f $2 && sync && echo \"$1 had \$was KiB free until now, has \$(df -k $1 | awk 'NR == 2 { print \$4 }')\""
+   local was size now
+   was=$(disk_free "$1") && size=$(vm "[ -s $2 ] && ls -l $2 | awk '{ print int(\$5 / 1024) }'") && [[ "$size" =~ ^[1-9][0-9]*$ ]] || { echo "$2 is not there any more"; return 1; }
+   vm "rm $2 && sync" && now=$(disk_free "$1") || return 125
+   [ "$now" -ge $((was + size * 9 / 10)) ] || { echo "$1 is still full: $was KiB free before $size KiB were removed, $now after"; return 1; }
+   proven disk-freed "$1 had $was KiB free until now, has $now"
 }
 
 # --- instances
-# core_of <instance>: "pid <pid> started <time>" of its core; fails when there is not exactly one
-core_of() {
-   local home=/etc/openclash got; [ "$1" = 1 ] || home=/etc/openclash_$1
+# cores_of <instance>: "pid <pid> started <time>" of each of its cores; fails only when it cannot look
+cores_of() {
+   local home=/etc/openclash; [ "$1" = 1 ] || home=/etc/openclash_$1
    # not "pgrep -f", which finds the shell that runs it too
-   got=$(vm "for p in \$(pidof clash); do
-      case \"\$(tr '\\0' ' ' < /proc/\$p/cmdline)\" in *\" -d $home \"*) read -r s < /proc/\$p/stat; set -- \${s##*) }; shift 19; echo \"pid \$p started \$1\" ;; esac; done") &&
-   [[ "$got" =~ ^pid\ [0-9]+\ started\ [0-9]+$ ]] && echo "$got"
+   vm "for p in \$(pidof clash); do
+      case \"\$(tr '\\0' ' ' < /proc/\$p/cmdline)\" in *\" -d $home \"*) read -r s < /proc/\$p/stat; set -- \${s##*) }; shift 19; echo \"pid \$p started \$1\" ;; esac; done"
+}
+# core_of <instance>: the same; fails when there is not exactly one
+core_of() {
+   local got; got=$(cores_of "$1") && [[ "$got" =~ ^pid\ [0-9]+\ started\ [0-9]+$ ]] && echo "$got"
 }
 # core_answers <instance>: its API does
 core_answers() {
@@ -213,17 +222,19 @@ instance2_restart() {
 }
 # instance2_remove: proves "instance-removed"
 instance2_remove() {
-   local was; was=$(core_of 2) &&
-   on_router 120 "/etc/init.d/openclash_2 stop && sh /usr/share/openclash/openclash_instance.sh remove 2" &&
-   ! core_of 2 && prove instance-removed vm "[ ! -e /etc/config/openclash_2 ] && [ ! -e /etc/openclash_2 ] && echo 'the core ($was), the settings and the files are gone'"
+   local was left; was=$(core_of 2) &&
+   on_router 120 "/etc/init.d/openclash_2 stop && sh /usr/share/openclash/openclash_instance.sh remove 2" || return
+   left=$(cores_of 2) || return 125
+   [ -z "$left" ] || { echo "a core of instance 2 still runs: $left"; return 1; }
+   prove instance-removed vm "[ ! -e /etc/config/openclash_2 ] && [ ! -e /etc/openclash_2 ] && echo 'the core ($was), the settings and the files are gone'"
 }
 
 # --- the router restarts
 # reboot_router: proves "rebooted"
 reboot_router() {
-   local was from; was=$(boot_id) && [ -n "$was" ] || { echo "no boot id before the reboot"; return 1; }
+   local was from got; was=$(boot_id) && [ -n "$was" ] || { echo "no boot id before the reboot"; return 1; }
    from=$(mono)
-   [ "$(vm "{ setsid sh -c 'sleep 1; reboot' < /dev/null > /dev/null 2>&1 & echo started; }")" = started ] || { echo "the reboot was not started"; return 125; }
+   got=$(vm "{ setsid sh -c 'sleep 1; reboot' < /dev/null > /dev/null 2>&1 & echo started; }") && [ "$got" = started ] || { echo "the reboot was not started: $got"; return 125; }
    router_back "$was" "$from"
 }
 # router_back <boot id before> <since when it is away>: wait for another boot of the router, and for
@@ -236,6 +247,7 @@ router_back() {
    done
    [ -n "$now" ] || { echo "the router did not restart: no boot id other than $1"; return 1; }
    office_ready 240 && core_ready 1 || return 1
+   [ "$(boot_id)" = "$now" ] || { echo "the router restarted once more after boot $now"; return 1; }
    away "$2" "the router restarted: boot $1 -> $now" && proven rebooted "boot id $1 -> $now"
 }
 # what every reboot does, with or without us. All else has to be back as it was; the interruption of
@@ -310,14 +322,15 @@ allow_package_files() {
 # instance 2's own, by what happens to it: "new" when it is added, "gone" when it is removed. Instance
 # 1 leaves its range alone meanwhile (docs/multi-instance.md)
 instance2_allow() {
-   local p what="new: *" rule=added guard=now why="instance 2's own"
-   [ "${1:-new}" = gone ] && { what="gone (was: *"; rule=removed; guard="no longer"; }
+   local p what="new: *" rule=added guard=now end="" why="instance 2's own"
+   [ "${1:-new}" = gone ] && { what="gone (was: *"; rule=removed; guard="no longer"; end=")"; }
    for p in "config openclash_2.*" "config openclash_2" "config firewall.openclash_2*" "file /etc/openclash_2/*" "file /etc/init.d/openclash_2" "file /etc/rc.d/*openclash_2" \
       "process openclash_2/*" "process openclash_2-watchdog/*" "nft inet fw4 * oc2_*" "nft inet fw4 set openclash_excl*" "clash openclash_2 *" "listener *:7974" "listener *:7990" \
-      "listener *:7991" "listener *:7992" "listener *:7993" "listener *:7995" "listener *:9190" "policy-rule IPv4 priority *" "route IPv4 table 355 *"; do
+      "listener *:7991" "listener *:7992" "listener *:7993" "listener *:7995" "listener *:9190" "route IPv4 table 355 *"; do
       allow "$p: $what" "$why"
    done
    allow "nft inet fw4 chain *: $rule: *oc2*" "$why"
+   allow "policy-rule IPv4 priority <n>: ${what%\*}{\"fwmark\": \"0x163\", \"src\": \"all\", \"table\": \"355\"}$end" "$why"
    why="instance 1 leaves instance 2's range alone (docs/multi-instance.md)"
    allow "nft inet fw4 chain *: $guard leaves out the other instances' sources: *" "$why"
    allow "nft inet fw4 chain *: $rule: ip* saddr @openclash_excl* counter return comment \"OpenClash Instance Exclusion\"" "$why"
@@ -382,15 +395,15 @@ known_instance2_stop() { # the office's dnsmasq answers only local names
 }
 # known_clash_away "<ticket> <reason>" <least seconds> <most seconds>
 known_clash_away() {
-   local p l r="<0-5>" e="<$2-$(($3 + 8))>" unreachable="[Errno 101] Network is unreachable"
+   local p l r="<0-5>" e="<$2-$(($3 + 15))>" unreachable="[Errno 101] Network is unreachable"
    known_all "$1" <<E2
 process openclash/openclash: $REPLACED
 process openclash-watchdog/openclash-watchdog: $REPLACED
 dns laptop whoami.test A: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
 dns laptop whoami.test A over TCP: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
 dns printer whoami.test A: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
-dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 2, first at $r s
-dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 0 198.18.<0-1>, first at <5-$3> s
+dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 2, from $r s
+dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 0 198.18.<0-1>, from <5-$3> s
 gap udp through Clash: <$2-$3> s without an answer, from $r s
 gap new connections through Clash: <$2-$3> s without an answer, from $r s
 broken new connections through Clash: <50-300>x from $r s to $e s: $unreachable

@@ -130,10 +130,10 @@ command that did the work is not evidence. These helpers of `inside/lib.sh` give
 | `hot_install <ipk>`, `opkg_install <ipk> [option]`, `hot_rollback`, `install_with <ipk> <command...>` | `installed` | a new record of opkg with this version, and the package's file on the router |
 | `package_remove` | `removed` | opkg's record and the files are gone |
 | `instance2_add`, `instance2_restart`, `instance2_remove` | `instance-added`, `-restarted`, `-removed` | the core's process, and that its API answers |
-| `reboot_router` | `rebooted` | another boot id, then the office and instance 1 work |
+| `reboot_router` | `rebooted` | another boot id, the same one after the office and instance 1 work again; the snapshots have to be from these two boots |
 | `install_killed <ipk> [opkg]` | `install-cut` | opkg stopped while it replaces files, its record still the old one, then killed |
 | `install_power_cut <ipk>` | `install-cut` `rebooted` | the same, then the power cut and another boot id |
-| `fill_disk <mount> <file> <KiB left>`, `free_disk <mount> <file>` | `disk-full`, `disk-freed` | the free space, and that the file was there until then |
+| `fill_disk <mount> <file> <KiB left>`, `free_disk <mount> <file>` | `disk-full`, `disk-freed` | the free space; that the file was there until then, and that its space came back |
 
 **Commands on the router.** `on_router <seconds> <command>` runs one detached from ssh and returns its
 status; 124 is a timeout, 125 a command that could not be started, 126 a router that restarted, 127 a command the router does not have (its busybox has no `pkill`, `stat` or `usleep`, and `sleep` takes whole seconds only). `vm
@@ -145,7 +145,7 @@ for.
   - It never covers a loss: that something is gone or does not run has to be in the pattern (`...: gone*`).
     So an allowance for a restarted service (`allow_replaced "<service>/*" "<reason>"`) requires that it runs again.
   - It cannot cover an interruption or a broken connection. Only `reboot_router` and
-    `install_power_cut` excuse one, for as long as the router was proven to be away.
+    `install_power_cut` excuse one, if it began and ended while the router was proven to be away.
 
 **Known failures.** `known "<category> <item>: <what changed>" "<ticket> <reason>" [<count>|<least>-<most>]` records a failure
 that has a ticket. The run then ends with `KNOWN` instead of `FAIL`, as long as it is there, exactly as

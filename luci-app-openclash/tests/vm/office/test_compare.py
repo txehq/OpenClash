@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "inside"))
@@ -272,7 +273,7 @@ class Traffic(Case):
         self.differs("lost udp past Clash: no answer from +2.0 s until the end", probes=lost)
         # nothing excuses it
         for kw in ({"allow": "lost *\tx"}, {"known": "lost udp past Clash: *\tTXE-1 x\t1"}, {"known": "gap udp past Clash: <0-99> s*\tTXE-1 x\t1"},
-                   {"proves": "rebooted", "proof": "rebooted\ta -> b", "away": "20\t30\trestart", "after": router(boot="b")}):
+                   {"proves": "rebooted", "proof": "rebooted\tboot id %s -> b" % BASE["boot"], "away": "20\t30\trestart", "after": router(boot="b")}):
             rc, out = self.compare(probes=lost, **kw)
             self.assertEqual(rc, 1, out)
             self.assertIn("CHANGED    lost udp past Clash", out)
@@ -400,15 +401,15 @@ class Rules(Case):
     def test_an_operation_without_proof(self):
         self.refused(proves="", proof="")
         self.differs("proof missing: the operation has to prove \"rebooted\", and proved \"\"", proves="rebooted", proof="")
-        self.differs("proof missing", proves="installed rebooted", proof="rebooted\tx\ninstalled\tx", after=router(boot="b"))
+        self.differs("proof missing", proves="installed rebooted", proof="rebooted\tboot id " + BASE["boot"] + " -> b\ninstalled\tx", after=router(boot="b"))
         self.differs("proof waited: the operation gave no evidence", proof="waited\t")
         # what it says is not what the snapshots show
-        self.differs("proof rebooted: both snapshots are from the same boot", proves="rebooted", proof="rebooted\ta -> b")
+        self.differs("proof rebooted: proven: ", proves="rebooted", proof="rebooted\tboot id %s -> b" % BASE["boot"])
 
     def test_a_restart_nobody_meant(self):
         self.differs("boot router", after=router(boot="b"))
         self.differs("boot router", "pattern", after=router(boot="b"), allow="boot router: *\tx")
-        self.same(after=router(boot="b"), proves="rebooted", proof="rebooted\ta -> b")
+        self.same(after=router(boot="b"), proves="rebooted", proof="rebooted\tboot id %s -> b" % BASE["boot"])
 
     def test_status_of_the_operation(self):
         for rc, text in ((1, "it failed (rc=1)"), (124, "it did not end in time"), (125, "did not take a command"), (126, "restarted under it")):
@@ -456,11 +457,43 @@ class Rules(Case):
         self.differs("gap tcp past Clash: 2.0", "gap tcp past Clash: 3.0", probes={"tcp past Clash": probe(gaps=[(22, 24), (30, 33)])})
 
     def test_interruption_by_a_restart(self):
-        kw = {"proves": "rebooted", "proof": "rebooted\ta -> b", "after": router(boot="b"), "away": "21\t30\tthe router restarted"}
-        self.same(probes={"tcp past Clash": probe(gaps=[(22, 32)], breaks=[(33, "silent")])}, **kw)
+        kw = {"proves": "rebooted", "proof": "rebooted\tboot id %s -> b" % BASE["boot"], "after": router(boot="b"), "away": "21\t30\tthe router restarted"}
+        self.same(probes={"tcp past Clash": probe(gaps=[(22, 38)], breaks=[(37.1, "silent for 15 s")])}, **kw)
         # one that began later is not the restart's, and without the proof nothing is
         self.differs("gap tcp past Clash", probes={"tcp past Clash": probe(gaps=[(55, 57)])}, **kw)
         self.differs("gap tcp past Clash", probes={"tcp past Clash": probe(gaps=[(22, 32)])}, away=kw["away"])
+
+    def test_a_failure_after_the_restart(self):
+        """the router was back at +10 s; what begins later is not the restart's"""
+        kw = {"proves": "rebooted", "proof": "rebooted\tboot id %s -> b" % BASE["boot"], "after": router(boot="b"), "away": "21\t30\tthe router restarted"}
+        self.differs("gap tcp over the VPN: 2.0", probes={"tcp over the VPN": probe(gaps=[(40, 42)])}, **kw)
+        self.differs("broken tcp over the VPN: 1x from +20.0 s", probes={"tcp over the VPN": probe(breaks=[(40, "closed")])}, **kw)
+        self.differs("dns answers to the probe dns past Clash: b, from +12.0 s",
+                     probes={"dns past Clash": probe(kind="dns", answers=[[1, "a"], [32, "b"], [33, "a"]])}, **kw)
+
+    def test_one_more_restart_than_proven(self):
+        for proof in ("boot id %s -> b" % BASE["boot"], "boot id x -> c", "somehow"):
+            rc, out = self.compare(proves="rebooted", proof="rebooted\t" + proof, after=router(boot="c"), away="21\t30\tx")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("CHANGED    proof rebooted", out)
+
+    def test_an_answer_that_fails_twice(self):
+        """rcode 2 for a moment is known; the second time is not"""
+        known = "dns answers to the probe dns past Clash: rcode 2, from <0-3> s\tTXE-1 x"
+        answers = lambda *l: {"dns past Clash": probe(kind="dns", answers=[[1, "a"]] + [list(x) for x in l])}
+        rc, out = self.compare(known=known, probes=answers((21, "rcode 2"), (22, "a")))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(known=known, probes=answers((21, "rcode 2"), (22, "a"), (50, "rcode 2"), (51, "a")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("rcode 2, from +30.0 s", out)
+        # and the probe keeps each change
+        import probes
+        p = probes.Probe("dns", "192.0.2.1", 53, "x", lambda: False)
+        said = iter("aabbab")
+        p.datagrams = lambda make, take: [take(d) for d in said]
+        with mock.patch.object(probes, "answer", lambda d: d):
+            p.dns()
+        self.assertEqual([a for _, a in p.answers], ["a", "b", "a", "b"])
 
     def test_a_star_needs_a_count(self):
         self.refused(known="policy-rule *\tTXE-1 x", **Expectations.gone)

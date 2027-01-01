@@ -154,7 +154,7 @@ class Probe(threading.Thread):
     def dns(self):
         def take(d):
             a = answer(d)
-            if all(a != b for _, b in self.answers):
+            if not self.answers or self.answers[-1][1] != a:
                 self.answers.append((now(), a))
         self.datagrams(lambda: query(self.detail, self.sent & 0xFFFF), take)
 
