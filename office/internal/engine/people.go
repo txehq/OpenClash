@@ -31,6 +31,7 @@ type NewEngineer struct {
 	Name, Email string
 	Link        secret.Text
 	Follow      bool
+	NoWiFi      bool // only wired or tagged devices: there is no password and nothing to do in the controller
 }
 
 var email = regexp.MustCompile(`^[a-z0-9.!#$%&'*+/=?^_{|}~-]{1,64}@[a-z0-9-]+(\.[a-z0-9-]+)+$`)
@@ -65,6 +66,9 @@ func (e *Engine) Create(ctx context.Context, by string, in NewEngineer) (id, op 
 	if err := e.ready(); err != nil {
 		return "", "", err
 	}
+	if e.Config.WiFiByHand && e.Config.WiFiName == "" && !in.NoWiFi {
+		return "", "", &Error{http.StatusConflict, "config", noName, "wifi_name"}
+	}
 	// Before the lock, because it may take long. Who gets a slot meanwhile is in the store, which
 	// is read below. Who loses one may still be in here, and then this is refused once.
 	take, err := e.slots(ctx)
@@ -72,7 +76,10 @@ func (e *Engine) Create(ctx context.Context, by string, in NewEngineer) (id, op 
 		return "", "", err
 	}
 	eng := &store.Engineer{ID: newID("eng_"), Name: in.Name, Email: in.Email, State: store.SetupIncomplete,
-		Subscription: in.Link, WiFiPassword: newPassword(), WiFiPending: true, Follow: in.Follow, Created: e.Now().UTC()}
+		Subscription: in.Link, NoWiFi: in.NoWiFi, WiFiByHand: !in.NoWiFi && e.Config.WiFiByHand, Follow: in.Follow, Created: e.Now().UTC()}
+	if !in.NoWiFi {
+		eng.WiFiPassword, eng.WiFiPending = newPassword(), true
+	}
 	o := e.newOp("create", eng.ID, by, kinds["create"].steps)
 	err = e.admit(func(s *store.State) error {
 		for _, other := range s.Engineers {
@@ -191,39 +198,9 @@ func (e *Engine) ChangeSubscription(engineer, by string, link secret.Text) (stri
 }
 
 // ReplaceWiFiPassword makes a new password. The old one is gone at once, because this is for one that
-// someone else knows.
+// someone else knows; by hand it works until a person has replaced it. Who had none gets one.
 func (e *Engine) ReplaceWiFiPassword(engineer, by string) (string, error) {
-	return e.Begin(engineer, replaceWiFi, by, func(p *store.Engineer) error {
-		p.WiFiPassword, p.WiFiPending, p.WiFiShown = newPassword(), true, false
-		return nil
-	})
-}
-
-// ShowWiFiPassword returns the password once. That it was shown is written first: when the answer
-// gets lost, a new password has to be made.
-func (e *Engine) ShowWiFiPassword(engineer, by string) (secret.Text, error) {
-	var p store.Engineer
-	err := e.Store.Update(func(s *store.State) error {
-		now := s.Engineers[engineer]
-		switch {
-		case now == nil:
-			return refuse(http.StatusNotFound, "not_found", "there is no such engineer")
-		case now.State == store.Deleting:
-			return refuse(http.StatusConflict, "wrong_state", "this cannot be done while the state is %s", now.State)
-		case now.WiFiPending:
-			return refuse(http.StatusConflict, "password_pending", "the Wi-Fi controller does not have this password yet")
-		case now.WiFiShown:
-			return refuse(http.StatusConflict, "already_shown", "this password was shown before; replace it to see a new one")
-		}
-		now.WiFiShown = true
-		p = *now
-		// before the state is written, so that no password is ever seen without an entry
-		return e.Log.Append(officelog.Entry{Who: p.Name, WhoID: p.ID, By: by, Action: "show_wifi_password", Result: store.Done})
-	})
-	if err != nil {
-		return "", err
-	}
-	return p.WiFiPassword, nil
+	return e.Begin(engineer, replaceWiFi, by, e.renew)
 }
 
 // newPassword is a Wi-Fi password without letters that look alike.

@@ -339,3 +339,30 @@ func TestConfigFile(t *testing.T) {
 		}
 	}
 }
+
+func TestWiFiSettings(t *testing.T) {
+	load := func(text string) (config.Config, []config.Problem) {
+		t.Helper()
+		f := filepath.Join(t.TempDir(), "oc-office")
+		if err := os.WriteFile(f, []byte("config office 'office'\n"+text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, p, err := config.Load(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, p
+	}
+	if c, p := load(""); !c.WiFiByHand || len(p) > 0 {
+		t.Errorf("without a setting: %v %v", c.WiFiByHand, p)
+	}
+	if c, p := load("\toption wifi_passwords 'automatic'\n\toption wifi_name 'Büro Eng'\n"); c.WiFiByHand || c.WiFiName != "Büro Eng" || len(p) > 0 {
+		t.Errorf("automatic: %+v %v", c, p)
+	}
+	if c, p := load("\toption wifi_passwords 'api'\n"); !c.WiFiByHand || len(p) != 1 || p[0].Field != "wifi_passwords" {
+		t.Errorf("an unknown way: %v %v", c.WiFiByHand, p)
+	}
+	if c, p := load("\toption wifi_name '" + strings.Repeat("x", 33) + "'\n"); c.WiFiName != "" || len(p) != 1 || p[0].Field != "wifi_name" {
+		t.Errorf("a name that is too long: %q %v", c.WiFiName, p)
+	}
+}

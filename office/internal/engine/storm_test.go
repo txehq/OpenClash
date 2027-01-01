@@ -22,7 +22,6 @@ import (
 
 	"github.com/txehq/OpenClash/office/internal/backend"
 	"github.com/txehq/OpenClash/office/internal/backend/fake"
-	"github.com/txehq/OpenClash/office/internal/config"
 	"github.com/txehq/OpenClash/office/internal/engine"
 	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
@@ -69,7 +68,7 @@ func TestStorm(t *testing.T) {
 			})
 			defer stuck.Stop()
 			synctest.Test(t, func(t *testing.T) {
-				s := &storm{t: t, seed: uint64(seed), dir: dir, router: fake.New(""), rng: rand.New(rand.NewPCG(uint64(seed), 1)),
+				s := &storm{person: make(chan struct{}, 1), t: t, seed: uint64(seed), dir: dir, router: fake.New(""), rng: rand.New(rand.NewPCG(uint64(seed), 1)),
 					healed: make(chan struct{}), begun: time.Now(), people: map[string]*person{}, count: map[string]int{}, inflight: map[int]string{}}
 				s.run()
 			})
@@ -97,8 +96,10 @@ type storm struct {
 	healed chan struct{} // closed when the faults stop
 	wg     sync.WaitGroup
 	lives  int
-	shared bool // what concerns everyone has faults too
-	disk   bool // the disk is full at times
+	shared bool          // what concerns everyone has faults too
+	byHand bool          // how the daemon that runs now wants the Wi-Fi passwords; it changes at a restart
+	person chan struct{} // one person works in the controller at a time
+	disk   bool          // the disk is full at times
 
 	slowest time.Duration // operation of an engineer without faults
 
@@ -497,10 +498,15 @@ func (s *storm) start(dir, boot string) {
 	if s.rng.IntN(3) == 0 { // soon, such as while it starts
 		d.kill = 1 + s.rng.IntN(150)
 	}
+	cfg := automatic()
+	if s.rng.IntN(4) == 0 {
+		s.byHand = !s.byHand
+	}
+	cfg.WiFiByHand = s.byHand
 	router := s.router.Again()
 	router.Around = d.around
 	d.e = engine.New(engine.Options{BootID: boot, Store: st, Log: officelog.Open(filepath.Join(dir, "state", "log.jsonl"), time.Now),
-		Config: config.Default(), Backends: router.Backends(), Live: slowReader{d}, Now: time.Now, Logger: slog.New(slog.DiscardHandler)})
+		Config: cfg, Backends: router.Backends(), Live: slowReader{d}, Now: time.Now, Logger: slog.New(slog.DiscardHandler)})
 	d.st.Hook, d.e.Hook, d.e.Log.Hook = d.point, d.point, d.point
 	s.mu.Lock()
 	s.d = d
@@ -584,7 +590,7 @@ func (s *storm) request() {
 	n := s.rng.IntN(100)
 	if len(ids) == 0 || n < 12 && len(ids) < 5 {
 		name := fmt.Sprintf("Eng%d", s.rng.IntN(1e6))
-		link := engine.NewEngineer{Name: name, Email: strings.ToLower(name) + "@example.com", Link: link, Follow: s.rng.IntN(2) == 0}
+		link := engine.NewEngineer{Name: name, Email: strings.ToLower(name) + "@example.com", Link: link, Follow: s.rng.IntN(2) == 0, NoWiFi: s.rng.IntN(6) == 0}
 		s.wg.Add(1)
 		go func() { // it may wait for the router's state, and others must not wait for it
 			defer s.wg.Done()
@@ -661,7 +667,7 @@ func (s *storm) request() {
 		case "link":
 			op, err = d.e.ChangeSubscription(id, "admin", secret.Text(fmt.Sprintf("%s&n=%d", newLink, len(state.Ops))))
 		case "wifi":
-			if _, err = d.e.ShowWiFiPassword(id, "admin"); err != nil {
+			if _, _, err = d.e.ShowWiFiPassword(id, "admin"); err != nil {
 				op, err = d.e.ReplaceWiFiPassword(id, "admin")
 			} else {
 				err = errors.New("it was shown")
@@ -692,6 +698,46 @@ func (s *storm) request() {
 		s.mu.Unlock()
 		s.watch(op, id, err)
 	})
+}
+
+// hands is a person who works in the Wi-Fi controller for a random engineer. They only look (0), or
+// forget to confirm (1), or confirm after a while, when something else may have come.
+func (s *storm) hands(what int, later time.Duration) {
+	d := s.life()
+	var who []*store.Engineer
+	for _, p := range d.st.Get().Engineers {
+		if d.e.ByHand(p) != nil {
+			who = append(who, p)
+		}
+	}
+	if len(who) == 0 {
+		return
+	}
+	slices.SortFunc(who, func(a, b *store.Engineer) int { return a.Alloc.Slot - b.Alloc.Slot })
+	p := who[s.rng.IntN(len(who))]
+	select {
+	case s.person <- struct{}{}:
+	default:
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() { <-s.person }()
+		step := ""
+		if !s.ask(d, time.Second, "by hand", func() { step = workInOmada(d.e, s.router, p.ID, what > 0) }) || what < 2 || step == "" {
+			return
+		}
+		select {
+		case <-time.After(later):
+		case <-d.dead:
+			return
+		}
+		s.ask(d, time.Second, "confirm", func() {
+			_, err := d.e.ConfirmWiFi(p.ID, "admin", step)
+			s.say("%s by hand for %s: %v", step, p.Name, err)
+		})
+	}()
 }
 
 // nextProfile decides what is wrong with the profile that is prepared next, if anything.
@@ -887,6 +933,13 @@ func (s *storm) check() {
 		}
 	}
 	s.router.Edit(func(w *fake.World) {
+		for id, u := range w.WiFi { // as far as people said, which is stored later than it is so
+			for _, eng := range state.Engineers {
+				if eng.ID != id && eng.Alloc.VLAN == u.VLAN {
+					s.wrong("another's password", "the password of %s leads into the network of %s", id, eng.Name)
+				}
+			}
+		}
 		for _, p := range people {
 			eng := state.Engineers[p.id]
 			since := p.crashed
@@ -905,6 +958,9 @@ func (s *storm) check() {
 			}
 		}
 	})
+	for id := range state.Engineers {
+		s.honest(d, id)
+	}
 	for _, w := range ops {
 		o := state.Ops[w.op]
 		if w.over || o == nil || s.shared {
@@ -933,6 +989,40 @@ func (s *storm) check() {
 	}
 }
 
+// honest compares what the daemon says may still work with what the router and the controller allow.
+// It must never leave out what works. Every call takes time on this clock, so when it says the same
+// before and after the look, it said so during it.
+func (s *storm) honest(d *life, id string) {
+	say := func() (p *store.Engineer, still []string, known bool) {
+		if p = d.st.Get().Engineers[id]; p != nil {
+			still, known = d.e.MayStillWork(p)
+		}
+		return p, still, known
+	}
+	p, still, known := say()
+	if p == nil || !known {
+		return
+	}
+	network, wifi := false, false
+	s.router.Edit(func(w *fake.World) {
+		if n := w.Nets[p.Alloc.CIDR.String()]; n != nil {
+			network = n.Open || n.Portal && p.State != store.Stopped && p.State != store.Online
+		}
+		u := w.WiFi[id]
+		wifi = u != nil && u.Enabled && (p.State == store.Suspended || p.State == store.Deleting)
+	})
+	again, after, sure := say()
+	if again == nil || !sure || again.State != p.State || again.LastOp != p.LastOp || fmt.Sprint(after) != fmt.Sprint(still) {
+		return
+	}
+	s.mu.Lock()
+	s.count["honest "+fmt.Sprint(still)]++
+	s.mu.Unlock()
+	if network && !slices.Contains(still, "network") || wifi && !slices.Contains(still, "wifi_password") {
+		s.wrong("said too early", "%s is %s: network %v, Wi-Fi password %v, and only %v may still work", p.Name, p.State, network, wifi, still)
+	}
+}
+
 // settled says what is not as it should be when nothing goes wrong any more.
 func (s *storm) settled() (left []string) {
 	d := s.life()
@@ -941,6 +1031,14 @@ func (s *storm) settled() (left []string) {
 	for _, o := range state.Ops {
 		if o.State == store.Running {
 			no("%s still runs: %+v", o.Kind, o.Steps)
+		}
+		if p := state.Engineers[o.Engineer]; o.State == store.Waiting && (p == nil || d.e.ByHand(p) == nil) {
+			no("%s waits for nothing: %+v", o.Kind, o.Steps)
+		}
+	}
+	for _, p := range state.Engineers {
+		if step := d.e.ByHand(p); step != nil {
+			no("%s waits for a person: %s", p.Name, step.ID)
 		}
 	}
 	s.router.Edit(func(w *fake.World) {
@@ -954,13 +1052,16 @@ func (s *storm) settled() (left []string) {
 				}
 				continue
 			}
-			net, inst, wifi := w.Nets[eng.Alloc.CIDR.String()], w.Instances[eng.Alloc.Instance], w.WiFi[id]
-			if net == nil || inst == nil || wifi == nil {
-				no("%s (%s) lacks a part: %v %v %v", eng.Name, eng.State, net, inst, wifi)
+			net, inst := w.Nets[eng.Alloc.CIDR.String()], w.Instances[eng.Alloc.Instance]
+			if net == nil || inst == nil {
+				no("%s (%s) lacks a part: %v %v", eng.Name, eng.State, net, inst)
 				continue
 			}
-			if wifi.Enabled && (wifi.Password != eng.WiFiPassword.Reveal() || eng.WiFiPending) {
-				no("%s has another Wi-Fi password than stored, pending %v", eng.Name, eng.WiFiPending)
+			if wrong := wifiWrong(w, eng); wrong != "" {
+				no("%s: %s", eng.Name, wrong)
+			}
+			if still, known := d.e.MayStillWork(eng); eng.State != store.Online && (!known || len(still) > 0) {
+				no("%s is %s, and %v may still work, known %v", eng.Name, eng.State, still, known)
 			}
 			up := eng.State == store.Online
 			if net.VLAN != eng.Alloc.VLAN {
@@ -969,8 +1070,8 @@ func (s *storm) settled() (left []string) {
 			if net.Portal != (eng.State != store.Suspended) {
 				no("%s is %s, but portal=%v", eng.Name, eng.State, net.Portal)
 			}
-			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) || eng.Fault != "" && up {
-				no("%s is %s, fault %q, but open=%v running=%v wifi=%v", eng.Name, eng.State, eng.Fault, net.Open, inst.Running, wifi.Enabled)
+			if net.Open != up || inst.Running != up || eng.Fault != "" && up {
+				no("%s is %s, fault %q, but open=%v running=%v", eng.Name, eng.State, eng.Fault, net.Open, inst.Running)
 			}
 			if from := inst.Links[inst.Working]; from != eng.Subscription.Reveal() || eng.Keeping != "" {
 				no("%s has the profile of %q and the link %q", eng.Name, from, eng.Subscription.Reveal())
@@ -1026,6 +1127,11 @@ func (s *storm) run() {
 	defer func() {
 		if os.Getenv("OC_STORM_TRACE") != "" {
 			s.t.Logf("the slowest operation of an engineer without faults took %v", s.slowest)
+			for k, n := range s.count {
+				if strings.HasPrefix(k, "honest") {
+					s.t.Logf("%s: %d", k, n)
+				}
+			}
 			s.t.Logf("every event:\n%s", strings.Join(s.trace, "\n"))
 		}
 	}()
@@ -1092,6 +1198,9 @@ func (s *storm) run() {
 			s.crash()
 		}
 		s.request()
+		if s.rng.IntN(2) == 0 {
+			s.hands(s.rng.IntN(5), time.Duration(s.rng.IntN(60))*time.Second)
+		}
 		switch {
 		case !s.disk:
 		case s.rng.IntN(3) == 0:
@@ -1120,6 +1229,7 @@ func (s *storm) run() {
 		s.mu.Unlock()
 	}
 	for end := time.Now().Add(calmBound); ; time.Sleep(time.Second) {
+		s.hands(4, 0)
 		left := s.settled()
 		if len(left) == 0 {
 			break
@@ -1129,7 +1239,10 @@ func (s *storm) run() {
 			break
 		}
 	}
-	time.Sleep(2 * time.Minute) // and it stays so
+	for range 120 { // and it stays so; who was being added until now may still need a person
+		time.Sleep(time.Second)
+		s.hands(4, 0)
+	}
 	if left := s.settled(); len(left) > 0 {
 		s.wrong("unsettled again", "%s", strings.Join(left, "; "))
 	}

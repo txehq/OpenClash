@@ -5,6 +5,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -40,14 +41,25 @@ func get(t *testing.T, sock, path string) (int, string) {
 
 func start(t *testing.T, enabled string, parts backend.Set) (paths, func() error) {
 	t.Helper()
+	return startWith(t, enabled, "automatic", parts)
+}
+
+func startWith(t *testing.T, enabled, wifi string, parts backend.Set) (paths, func() error) {
+	t.Helper()
 	if os.Getuid() == 0 {
 		t.Skip("as root the daemon needs the group ocportal; tests/vm covers that")
 	}
 	dir := t.TempDir()
 	p := paths{filepath.Join(dir, "config"), filepath.Join(dir, "state"), filepath.Join(dir, "run")}
-	if err := os.WriteFile(p.config, []byte("config office 'office'\n\toption enabled '"+enabled+"'\n"), 0o600); err != nil {
+	if err := os.WriteFile(p.config, []byte("config office 'office'\n\toption enabled '"+enabled+"'\n\toption wifi_name 'Office-Eng'\n\toption wifi_passwords '"+wifi+"'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return p, again(t, p, enabled == "1", parts)
+}
+
+// again runs the daemon on what is there already.
+func again(t *testing.T, p paths, answers bool, parts backend.Set) func() error {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, p, parts, &live.Static{}, slog.New(slog.DiscardHandler)) }()
@@ -63,7 +75,7 @@ func start(t *testing.T, enabled string, parts backend.Set) (paths, func() error
 		}
 	}
 	t.Cleanup(func() { _ = stop() })
-	if enabled == "1" {
+	if answers {
 		for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 			if code, _ := get(t, filepath.Join(p.run, "admin.sock"), "/v1/engineers"); code == 200 {
 				break
@@ -73,7 +85,7 @@ func start(t *testing.T, enabled string, parts backend.Set) (paths, func() error
 			}
 		}
 	}
-	return p, stop
+	return stop
 }
 
 func TestTurnedOffDoesNothing(t *testing.T) {
@@ -217,22 +229,22 @@ func TestTeardown(t *testing.T) {
 			t.Fatal("not online")
 		}
 	}
-	if err := tearDown(context.Background(), p.state, router.Backends()); err == nil {
+	if err := tearDown(context.Background(), p, router.Backends()); err == nil {
 		t.Error("it ran beside the daemon")
 	}
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
-	if err := tearDown(context.Background(), p.state, backend.Set{}); err == nil {
+	if err := tearDown(context.Background(), p, backend.Set{}); err == nil {
 		t.Error("a version without parts said it removed an engineer")
 	}
 	router.Edit(func(w *fake.World) { w.Instances[numbering.ControlInstance] = &fake.Instance{Running: true} })
 	router.Edit(func(w *fake.World) { w.Fail["Network.Remove"] = "no https://sub.example.net/tok3n-Alpha" })
-	if err := tearDown(context.Background(), p.state, router.Backends()); err == nil || strings.Contains(err.Error(), "tok3n") {
+	if err := tearDown(context.Background(), p, router.Backends()); err == nil || strings.Contains(err.Error(), "tok3n") {
 		t.Errorf("a failure: %v", err)
 	}
 	router.Edit(func(w *fake.World) { delete(w.Fail, "Network.Remove") })
-	if err := tearDown(context.Background(), p.state, router.Backends()); err != nil {
+	if err := tearDown(context.Background(), p, router.Backends()); err != nil {
 		t.Error(err)
 	}
 	router.Edit(func(w *fake.World) {
@@ -252,5 +264,81 @@ func TestTeardown(t *testing.T) {
 	defer st.Close()
 	if len(st.Get().Engineers) != 0 {
 		t.Error("engineers are left in the state")
+	}
+}
+
+// A password that was entered by hand is not forgotten with the package: after another installation its
+// VLAN could be somebody else's. The router is taken down all the same.
+func TestTeardownByHand(t *testing.T) {
+	router := fake.New("")
+	p, stop := startWith(t, "1", "manual", router.Backends())
+	sock := filepath.Join(p.run, "admin.sock")
+	post := func(path, body string) (int, string) {
+		t.Helper()
+		c := http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		}}}
+		resp, err := c.Post("http://x/v1/engineers"+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	until := func(what string, ok func(list string) bool) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if _, b := get(t, sock, "/v1/engineers"); ok(b) {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatal("not " + what)
+			}
+		}
+	}
+	var ids []string
+	for _, name := range []string{"alex", "blake"} {
+		code, b := post("", `{"name":"`+name+`","email":"`+name+`@example.com","subscription":"https://sub.example.net/tok3n-Alpha"}`)
+		var in struct{ ID string }
+		if code != 202 || json.Unmarshal([]byte(b), &in) != nil {
+			t.Fatal(code, b)
+		}
+		ids = append(ids, in.ID)
+	}
+	until("online", func(b string) bool { return strings.Count(b, `"online"`) == 2 })
+	if code, b := post("/"+ids[0]+"/wifi-password/show", ""); code != 200 {
+		t.Fatal(b)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		err := tearDown(context.Background(), p, router.Backends())
+		if err == nil || strings.Count(err.Error(), "VLAN 40") != 1 || !strings.Contains(err.Error(), "still work on the Wi-Fi") {
+			t.Fatalf("the password is not named: %v", err)
+		}
+	}
+	router.Edit(func(w *fake.World) {
+		if len(w.Nets) != 0 || len(w.Instances) != 0 {
+			t.Errorf("left on the router: %+v", w)
+		}
+	})
+	b, err := os.ReadFile(filepath.Join(p.state, "state.json"))
+	if err != nil || strings.Contains(string(b), "tok3n") || strings.Contains(string(b), "alex@") {
+		t.Errorf("more than the entry is kept: %v", err)
+	}
+
+	stop = again(t, p, true, router.Backends())
+	until("there", func(b string) bool { return strings.Contains(b, `"remove"`) && strings.Count(b, `"id":"eng_`) == 1 })
+	if code, b := post("/"+ids[0]+"/wifi-step/confirm", `{"step":"0-remove"}`); code != 202 {
+		t.Fatal(code, b)
+	}
+	until("gone", func(b string) bool { return strings.Contains(b, `"engineers":[]`) })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tearDown(context.Background(), p, router.Backends()); err != nil {
+		t.Error(err)
 	}
 }

@@ -21,7 +21,7 @@ type Entry struct {
 	WhoID  string    `json:"who_id,omitempty"` // and permanent id
 	By     string    `json:"by"`
 	Action string    `json:"action"`
-	Result string    `json:"result"` // done, failed or blocked
+	Result string    `json:"result"` // done, failed, blocked, or waiting for a person
 	Key    string    `json:"key,omitempty"`
 }
 

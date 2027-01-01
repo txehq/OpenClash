@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/txehq/OpenClash/office/internal/uci"
 )
@@ -33,6 +35,8 @@ type Config struct {
 	FakeIPPrefix int
 	Issuer       string
 	ClientID     string
+	WiFiByHand   bool   // a person enters the Wi-Fi passwords in the controller
+	WiFiName     string // the network name they are for
 	Portal       Portal
 }
 
@@ -77,6 +81,7 @@ func Default() Config {
 		MarkBase:     0x4000,
 		FakeIPPools:  []netip.Prefix{netip.MustParsePrefix("198.19.0.0/16")},
 		FakeIPPrefix: 21,
+		WiFiByHand:   true,
 		Portal:       Portal{Port: 19443, HTTPPort: 19080, DNSPort: 19053},
 	}
 }
@@ -161,6 +166,16 @@ func Load(path string) (Config, []Problem, error) {
 				}
 				c.FakeIPPools = append(c.FakeIPPools, p)
 			}
+		}
+		switch v := s.Get("wifi_passwords", "manual"); v {
+		case "manual", "automatic":
+			c.WiFiByHand = v == "manual"
+		default:
+			bad("wifi_passwords", "wifi_passwords must be manual or automatic")
+		}
+		if c.WiFiName = s.Get("wifi_name", ""); len(c.WiFiName) > 32 || strings.IndexFunc(c.WiFiName, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+			bad("wifi_name", "wifi_name must be the name of a Wi-Fi network, at most 32 bytes")
+			c.WiFiName = ""
 		}
 		c.Issuer, c.ClientID = s.Get("issuer", ""), s.Get("client_id", "")
 		if c.Issuer != "" && !goodIssuer(c.Issuer) {

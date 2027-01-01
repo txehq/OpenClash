@@ -48,6 +48,10 @@ type Engineer struct {
 	WiFiPassword  secret.Text     `json:"wifi_password"`
 	WiFiPending   bool            `json:"wifi_pending,omitempty"` // the controller does not have this password yet
 	WiFiShown     bool            `json:"wifi_shown,omitempty"`   // an administrator has seen it
+	NoWiFi        bool            `json:"no_wifi,omitempty"`      // only wired or tagged devices
+	WiFiByHand    bool            `json:"wifi_by_hand,omitempty"` // a person enters the password in the controller
+	WiFiEntry     string          `json:"wifi_entry,omitempty"`   // by hand: what the controller has, see EntryNone
+	WiFiStep      int             `json:"wifi_step,omitempty"`    // by hand: counts what a person was asked to do
 	Follow        bool            `json:"follow"`
 	FollowMissing []string        `json:"follow_missing,omitempty"`
 	ExitIP        string          `json:"exit_ip,omitempty"`
@@ -57,6 +61,14 @@ type Engineer struct {
 	Opened        *Opened         `json:"opened,omitempty"`
 	Created       time.Time       `json:"created"`
 }
+
+// What the controller has of an engineer whose password is entered by hand, as far as is known.
+const (
+	EntryNone  = ""      // nothing: nobody has seen the password, or its removal was confirmed
+	EntryMaybe = "maybe" // perhaps this password: somebody has seen it
+	EntryGood  = "good"  // this password: confirmed
+	EntryOld   = "old"   // perhaps an earlier password
+)
 
 // Opened is what an engineer's network was opened on. A daemon that starts compares it with
 // what it finds.
@@ -73,6 +85,9 @@ const (
 	Done    = "done"
 	Failed  = "failed"
 	Blocked = "blocked" // failed, and the person stays cut off until a retry succeeds
+	// Waiting is neither running nor failed: the router's part is done, and a person has to do theirs.
+	// Nothing runs meanwhile, and nobody else waits.
+	Waiting = "waiting"
 )
 
 type Step struct {

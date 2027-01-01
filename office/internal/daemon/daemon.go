@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -62,7 +63,7 @@ func Main(parts backend.Set, reader live.Reader) int {
 	var err error
 	switch {
 	case *teardown:
-		err = tearDown(ctx, p.state, parts)
+		err = tearDown(ctx, p, parts)
 	case *preflight:
 		err = check(ctx, os.Stdout, p, parts, reader)
 	default:
@@ -279,8 +280,11 @@ func (c *limitedConn) Close() error {
 }
 
 // tearDown removes what the feature made for every engineer. It stops at the first
-// failure, so that the package is not removed while a network it made is still there.
-func tearDown(ctx context.Context, dir string, parts backend.Set) error {
+// failure, so that the package is not removed while a network it made is still there. Nor is it while
+// a Wi-Fi password that was entered by hand may still work: after another installation its VLAN could
+// belong to somebody else.
+func tearDown(ctx context.Context, p paths, parts backend.Set) error {
+	dir := p.state
 	if _, err := os.Stat(filepath.Join(dir, "state.json")); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -296,12 +300,22 @@ func tearDown(ctx context.Context, dir string, parts backend.Set) error {
 	if m := parts.Missing(); len(m) > 0 {
 		return fmt.Errorf("there are engineers, and this version cannot remove them: it has no %v", m)
 	}
+	cfg, _, err := config.Load(p.config)
+	byHand := parts.WiFi == nil || err == nil && cfg.WiFiByHand
+	var left []string
 	for id, eng := range s.Engineers {
 		a := eng.Alloc
+		stays := *eng
+		if byHand && !eng.WiFiByHand {
+			engine.KeepByHand(&stays)
+		}
 		steps := []func() error{
 			func() error { return parts.Gate.Set(ctx, a, backend.Blocked, func() bool { return true }) },
 			func() error {
-				return parts.WiFi.Delete(ctx, backend.WiFiUser{ID: id, Name: eng.Name, VLAN: a.VLAN, Password: eng.WiFiPassword})
+				if stays.WiFiByHand || eng.NoWiFi {
+					return nil
+				}
+				return parts.WiFi.Delete(ctx, backend.WiFiUser{ID: id, Name: eng.Name, Entry: engine.EntryName(eng), VLAN: a.VLAN, Password: eng.WiFiPassword})
 			},
 			func() error {
 				if a.Reserved { // nothing was made
@@ -317,7 +331,17 @@ func tearDown(ctx context.Context, dir string, parts backend.Set) error {
 			},
 			func() error { return st.DeleteRules(id) },
 			func() error {
-				return st.Update(func(s *store.State) error { delete(s.Engineers, id); return nil })
+				return st.Update(func(s *store.State) error {
+					if stays.WiFiEntry == store.EntryNone {
+						delete(s.Engineers, id)
+						return nil
+					}
+					left = append(left, fmt.Sprintf("%s (VLAN %d)", engine.EntryName(eng), a.VLAN))
+					stays.State, stays.Fault = store.Deleting, ""
+					engine.Erase(&stays)
+					s.Engineers[id] = &stays
+					return nil
+				})
 			},
 		}
 		for _, step := range steps {
@@ -332,7 +356,14 @@ func tearDown(ctx context.Context, dir string, parts backend.Set) error {
 				return fmt.Errorf("the control instance could not be removed: %s", secret.Scrub(err.Error(), s.Profile.Subscription))
 			}
 		}
-		return st.Update(func(s *store.State) error { s.Control, s.Profile = nil, store.ControlProfile{}; return nil })
+		if err := st.Update(func(s *store.State) error { s.Control, s.Profile = nil, store.ControlProfile{}; return nil }); err != nil {
+			return err
+		}
+	}
+	if len(left) > 0 {
+		slices.Sort(left)
+		return fmt.Errorf("everything on this router was taken down, but these passwords still work on the Wi-Fi until their entries are removed in Omada: %s. "+
+			"Start the office network, remove and confirm each, then remove the package again", strings.Join(left, ", "))
 	}
 	return nil
 }

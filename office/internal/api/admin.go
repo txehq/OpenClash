@@ -44,10 +44,13 @@ type engineerView struct {
 	Bound         bool      `json:"bound"` // has signed in to the portal
 	Fault         string    `json:"fault,omitempty"`
 	Warning       string    `json:"warning,omitempty"`
-	WiFiPassword  string    `json:"wifi_password"`     // pending, ready to be shown, or shown
+	WiFiPassword  string    `json:"wifi_password"`     // none, pending, ready to be shown, or shown
 	Devices       *int      `json:"devices,omitempty"` // connected now; absent when that is not known
 	LastOp        string    `json:"last_op"`
 	Created       time.Time `json:"created"`
+
+	WiFiStep     *engine.WiFiStep `json:"wifi_step,omitempty"`      // what a person has to do in the Wi-Fi controller
+	MayStillWork *[]string        `json:"may_still_work,omitempty"` // absent when that is not known, or all is meant to work
 }
 
 func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerView {
@@ -56,14 +59,20 @@ func view(ctx context.Context, e *engine.Engine, eng *store.Engineer) engineerVi
 		missing = []string{}
 	}
 	password := "ready"
-	if eng.WiFiPending {
+	if eng.NoWiFi {
+		password = "none"
+	} else if eng.WiFiPending {
 		password = "pending"
 	} else if eng.WiFiShown {
 		password = "shown"
 	}
+	var still *[]string
+	if list, known := e.MayStillWork(eng); known {
+		still = &list
+	}
 	return engineerView{eng.ID, eng.Name, eng.Email, e.Health(ctx, eng), eng.Alloc.Slot, eng.Alloc.Instance,
 		eng.Alloc.VLAN, eng.Alloc.CIDR.String(), eng.ExitIP, e.SameExit(eng), eng.Follow, missing, eng.Subject != "",
-		eng.Fault, eng.Warning, password, e.Devices(ctx, eng), eng.LastOp, eng.Created}
+		eng.Fault, eng.Warning, password, e.Devices(ctx, eng), eng.LastOp, eng.Created, e.ByHand(eng), still}
 }
 
 // Preflight is the answer of the check, which the daemon also prints on its own.
@@ -133,12 +142,13 @@ func Admin(e *engine.Engine) http.Handler {
 				Email        string `json:"email"`
 				Subscription string `json:"subscription"`
 				Follow       bool   `json:"follow"`
+				WiFi         *bool  `json:"wifi"` // absent is true
 			}
 			if err := read(r, &in); err != nil {
 				return nil, err
 			}
 			id, o, err := e.Create(r.Context(), actor(r), engine.NewEngineer{
-				Name: in.Name, Email: in.Email, Link: secret.Text(in.Subscription), Follow: in.Follow})
+				Name: in.Name, Email: in.Email, Link: secret.Text(in.Subscription), Follow: in.Follow, NoWiFi: in.WiFi != nil && !*in.WiFi})
 			if err != nil {
 				return nil, err
 			}
@@ -181,14 +191,31 @@ func Admin(e *engine.Engine) http.Handler {
 			return started(e.ChangeSubscription(r.PathValue("id"), actor(r), link))
 		},
 		"POST /v1/engineers/{id}/wifi-password/show": func(r *http.Request) (any, error) {
-			password, err := e.ShowWiFiPassword(r.PathValue("id"), actor(r))
+			password, step, err := e.ShowWiFiPassword(r.PathValue("id"), actor(r))
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"password": password.Reveal()}, nil
+			out := map[string]any{"password": password.Reveal()}
+			if step != "" {
+				out["step"] = step
+			}
+			return out, nil
 		},
 		"POST /v1/engineers/{id}/wifi-password/replace": func(r *http.Request) (any, error) {
 			return started(e.ReplaceWiFiPassword(r.PathValue("id"), actor(r)))
+		},
+		"POST /v1/engineers/{id}/wifi-step/confirm": func(r *http.Request) (any, error) {
+			var in struct {
+				Step string `json:"step"`
+			}
+			if err := read(r, &in); err != nil {
+				return nil, err
+			}
+			id, err := e.ConfirmWiFi(r.PathValue("id"), actor(r), in.Step)
+			if err != nil || id != "" {
+				return started(id, err)
+			}
+			return map[string]any{}, nil // no operation waited for it
 		},
 		"GET /v1/engineers/{id}/delete-preview": func(r *http.Request) (any, error) {
 			eng, err := find(r)

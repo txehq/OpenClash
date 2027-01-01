@@ -184,11 +184,13 @@ type AccessRule struct {
 	Port     int    `json:"port"`
 }
 
-// WiFiUser is one private Wi-Fi password and the VLAN it leads to. ID is the engineer's
-// permanent id: find the controller's entry by it, not by the name.
+// WiFiUser is one private Wi-Fi password and the VLAN it leads to. Entry is what its entry in the
+// controller is called, which is permanent and belongs to this engineer only. Find it by that: when
+// the passwords are entered by hand later, people look for the same name.
 type WiFiUser struct {
 	ID       string
 	Name     string
+	Entry    string
 	VLAN     int
 	Password secret.Text
 }
@@ -199,6 +201,7 @@ type WiFi interface {
 	// working, and devices that are connected with it are disconnected: it was replaced because
 	// someone else may know it.
 	Ensure(ctx context.Context, u WiFiUser) error
+	// Disable and Delete succeed when there is no entry.
 	Disable(ctx context.Context, u WiFiUser) error
 	Delete(ctx context.Context, u WiFiUser) error
 }
@@ -261,7 +264,7 @@ type Follow interface {
 	Copy(ctx context.Context, from, to numbering.Alloc) (missing []string, err error)
 }
 
-// Set is every part. A nil part is not built yet.
+// Set is every part. A nil part is not built yet. Without WiFi the passwords are entered by hand.
 type Set struct {
 	Instances Instances
 	Gate      Gate
@@ -280,7 +283,7 @@ func (s Set) Missing() []string {
 		nil  bool
 	}{
 		{"instance control", s.Instances == nil}, {"engineer networks", s.Network == nil || s.Gate == nil},
-		{"Wi-Fi passwords", s.WiFi == nil}, {"profile import", s.Profiles == nil},
+		{"profile import", s.Profiles == nil},
 		{"rules", s.Rules == nil}, {"selection follow", s.Follow == nil},
 	} {
 		if p.nil {

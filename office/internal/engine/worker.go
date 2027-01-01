@@ -37,6 +37,7 @@ type worker struct {
 	cancel context.CancelCauseFunc // of what is being done; nil while it waits
 	jobs   []*job
 	gone   bool
+	off    wifiOff
 
 	// only its own goroutine uses these
 	at    int          // the gate's epoch when the turn began, or that of its own last decision
@@ -160,6 +161,9 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 		w.leave()
 		return 0, true
 	}
+	if w.handOver(p) {
+		return 0, false
+	}
 	if p.Keeping != "" && p.State != store.Deleting && w.settleLink(ctx, p) == nil {
 		return 0, false
 	}
@@ -214,7 +218,7 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	case w.calm == w.at:
 		pause = -1
 	}
-	if p.WiFiPending && (p.State == store.Online || p.State == store.Stopped) {
+	if p.WiFiPending && !p.WiFiByHand && (p.State == store.Online || p.State == store.Stopped) {
 		if time.Until(w.wifi) <= 0 {
 			w.lateWiFi(ctx, p)
 			return 0, false
@@ -636,12 +640,15 @@ func (w *worker) cutOff(ctx context.Context, p *store.Engineer) (note string, er
 	var wifi error
 	switch p.State {
 	case store.Suspended:
-		wifi = do(w.e, ctx, w.e.Backends.WiFi.Disable, wifiUser(p))
+		wifi = w.endWiFi(ctx, p, backend.WiFi.Disable)
 	case store.Deleting:
-		wifi = do(w.e, ctx, w.e.Backends.WiFi.Delete, wifiUser(p))
+		wifi = w.endWiFi(ctx, p, backend.WiFi.Delete)
 	}
-	if wifi != nil {
+	switch {
+	case wifi != nil:
 		note += "; the Wi-Fi password may still work"
+	case wifiTask(p) == removeWiFi:
+		note += "; the Wi-Fi password still works until its entry is removed in Omada"
 	}
 	if err = errors.Join(err, stopped, wifi); err != nil && context.Cause(ctx) == nil {
 		w.e.Logger.Error("not cut off completely", "engineer", w.id, "error", w.e.scrub(err.Error()))
@@ -750,11 +757,19 @@ func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
 			return 0
 		}
 		if i < len(op.Steps)-1 {
-			err = e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = store.Done, msg })
+			err = e.updateOp(op.ID, func(s *store.State, o *store.Op) { o.Steps[i] = stepEnd(s.Engineers[w.id], st.Name, msg) })
 		} else {
 			err = e.finish(op.ID, func(s *store.State, o *store.Op) {
-				o.Steps[i].State, o.Steps[i].Message, o.State = store.Done, msg, store.Done
+				p := s.Engineers[w.id]
+				o.Steps[i], o.State = stepEnd(p, st.Name, msg), store.Done
+				if waits(o) {
+					o.State = store.Waiting
+				}
 				if op.Kind == "delete" { // the slot is free in the same write that says so
+					if wifiTask(p) != "" { // or the password would lead into the next person's network
+						o.Steps[i] = store.Step{Name: st.Name, State: store.Pending}
+						return
+					}
 					delete(s.Engineers, w.id)
 					for id, other := range s.Ops {
 						if other.Engineer == w.id && id != op.ID {
@@ -763,9 +778,11 @@ func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
 					}
 					return
 				}
-				p := s.Engineers[w.id]
 				if k.after != "" {
 					p.State = k.after
+				}
+				if op.Kind == "resume" { // what the suspend waited for is not wanted any more
+					e.settleWaiting(s, w.id, op.ID, "", store.Failed, "nobody confirmed this before resume took over")
 				}
 				if k.serves {
 					p.Fault = ""
@@ -837,10 +854,6 @@ func (w *worker) end(ctx context.Context, op *store.Op, i int, text string, why 
 	}
 }
 
-func wifiUser(p *store.Engineer) backend.WiFiUser {
-	return backend.WiFiUser{ID: p.ID, Name: p.Name, VLAN: p.Alloc.VLAN, Password: p.WiFiPassword}
-}
-
 // step takes one step. The engineer is read again each time: the record may have changed since
 // the last one.
 func (w *worker) step(ctx context.Context, name string) (msg string, err error) {
@@ -890,6 +903,9 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	case "create_network":
 		return "", w.network(ctx, p)
 	case "create_wifi":
+		if p.NoWiFi {
+			return "only wired or tagged devices: there is no Wi-Fi password", nil
+		}
 		return "", w.ensureWiFi(ctx, p)
 	case "replace_wifi":
 		if p.State == store.Suspended {
@@ -897,9 +913,9 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		return "", w.ensureWiFi(ctx, p)
 	case "disable_wifi":
-		return "", do(e, ctx, b.WiFi.Disable, wifiUser(p))
+		return "", w.endWiFi(ctx, p, backend.WiFi.Disable)
 	case "delete_wifi":
-		return "", do(e, ctx, b.WiFi.Delete, wifiUser(p))
+		return "", w.endWiFi(ctx, p, backend.WiFi.Delete)
 	case "start_instance":
 		return w.startOn(ctx, p, b.Instances.Start)
 	case "stop_instance":
@@ -937,10 +953,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		if err := e.Store.DeleteRules(w.id); err != nil {
 			return "", err
 		}
-		// the name stays until the slot is free, for the log and the page
-		return "", w.change(func(p *store.Engineer) {
-			p.Email, p.Issuer, p.Subject, p.Subscription, p.Keeping, p.WiFiPassword, p.ExitIP = "", "", "", "", "", "", ""
-		})
+		return "", w.change(Erase)
 	case "release_slot":
 		return fmt.Sprintf("slot %d is free", a.Slot), nil
 	}
@@ -1030,18 +1043,6 @@ func (w *worker) settleLink(ctx context.Context, p *store.Engineer) error {
 		return w.change(func(p *store.Engineer) { p.Keeping = "" })
 	}
 	return w.change(func(p *store.Engineer) { kept(p, link) })
-}
-
-// ensureWiFi gives the controller the stored password. Only then can it be shown.
-func (w *worker) ensureWiFi(ctx context.Context, p *store.Engineer) error {
-	if err := do(w.e, ctx, w.e.Backends.WiFi.Ensure, wifiUser(p)); err != nil || !p.WiFiPending {
-		return err
-	}
-	return w.change(func(now *store.Engineer) {
-		if now.WiFiPassword == p.WiFiPassword {
-			now.WiFiPending = false
-		}
-	})
 }
 
 // loadInto changes the profile of the running core. The rules go in with it.

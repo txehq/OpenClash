@@ -51,7 +51,9 @@ type rig struct {
 	everything    bytes.Buffer // every answer, for the secrets check
 }
 
-func newRig(t *testing.T) *rig {
+func newRig(t *testing.T) *rig { return newRigWith(t, false) }
+
+func newRigWith(t *testing.T, byHand bool) *rig {
 	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -59,6 +61,7 @@ func newRig(t *testing.T) *rig {
 	}
 	cfg := config.Default()
 	cfg.Issuer, cfg.ClientID = "https://id.example.com", "office"
+	cfg.WiFiByHand, cfg.WiFiName = byHand, "Office-Eng"
 	router := fake.New("")
 	router.AddControl()
 	e := engine.New(engine.Options{Store: st, Log: officelog.Open(filepath.Join(st.Dir(), "log.jsonl"), time.Now), Config: cfg,
@@ -484,4 +487,71 @@ func TestHostilePortal(t *testing.T) {
 		t.Error(got.raw)
 	}
 	r.noSecrets()
+}
+
+// The whole way by hand over HTTP. The password is in the answer of one route only.
+func TestByHandOverHTTP(t *testing.T) {
+	r := newRigWith(t, true)
+	a := func(method, target, body string) reply { return r.send(r.admin, method, target, body) }
+	settled := func(p string, want string) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			got := a("GET", p, "")
+			if got.body["state"] == want {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatalf("not %s: %s", want, got.raw)
+			}
+		}
+	}
+	got := r.want(a("POST", "/v1/engineers", `{"name":"Alex","email":"alex@example.com","subscription":"`+link+`"}`), 202, "")
+	p := "/v1/engineers/" + got.body["id"].(string)
+	op := "/v1/ops/" + got.body["op"].(string)
+	settled(op, "waiting")
+	got = r.want(a("GET", p, ""), 200, "")
+	step, _ := got.body["wifi_step"].(map[string]any)
+	if got.body["wifi_password"] != "pending" || got.body["state"] != "online" || step["do"] != "add" || step["wifi_name"] != "Office-Eng" || step["vlan"] != 401.0 ||
+		step["confirm"] != "I added it by hand in Omada" {
+		t.Errorf("the engineer: %s", got.raw)
+	}
+	if list := r.want(a("GET", "/v1/engineers", ""), 200, ""); !strings.Contains(list.raw, `"wifi_step"`) {
+		t.Error("the step is not in the list")
+	}
+	id := step["id"].(string)
+	r.want(a("POST", p+"/wifi-step/confirm", `{"step":"`+id+`"}`), 409, "not_shown")
+	w := httptest.NewRecorder() // not through send: this answer, and no other, holds the password
+	r.admin.ServeHTTP(w, httptest.NewRequest("POST", "http://x"+p+"/wifi-password/show", nil))
+	password := r.st.Get().Engineers[p[len("/v1/engineers/"):]].WiFiPassword.Reveal()
+	if want := `{"password":"` + password + `","step":"` + id + `"}`; w.Code != 200 || strings.TrimSpace(w.Body.String()) != want {
+		t.Errorf("show: %d", w.Code)
+	}
+	r.want(a("POST", p+"/wifi-step/confirm", `{"step":"9-add"}`), 409, "step_changed")
+	r.want(a("POST", p+"/wifi-step/confirm", `{}`), 409, "step_changed")
+	r.want(a("POST", "/v1/engineers/eng_nobody/wifi-step/confirm", `{"step":"`+id+`"}`), 404, "not_found")
+	r.want(a("POST", p+"/wifi-step/confirm", `{"step":"`+id+`"}`), 202, "")
+	settled(op, "done")
+	if got = r.want(a("GET", p, ""), 200, ""); got.body["wifi_password"] != "shown" || got.body["wifi_step"] != nil {
+		t.Errorf("after the confirmation: %s", got.raw)
+	}
+	if _, there := got.body["may_still_work"]; there {
+		t.Errorf("online: %s", got.raw)
+	}
+	got = r.want(a("DELETE", p, `{"confirm_name":"Alex"}`), 202, "")
+	settled("/v1/ops/"+got.body["op"].(string), "waiting")
+	if still := r.want(a("GET", p, ""), 200, ""); !strings.Contains(still.raw, `"may_still_work":["wifi_password"]`) {
+		t.Errorf("deleted and not confirmed: %s", still.raw)
+	}
+	r.want(a("POST", p+"/wifi-step/confirm", `{"step":"1-remove"}`), 202, "")
+	settled("/v1/ops/"+got.body["op"].(string), "done")
+	r.want(a("GET", p, ""), 404, "not_found")
+
+	got = r.want(a("POST", "/v1/engineers", `{"name":"Wired","email":"w@example.com","subscription":"`+link+`","wifi":false}`), 202, "")
+	settled("/v1/ops/"+got.body["op"].(string), "done")
+	if got = r.want(a("GET", "/v1/engineers/"+got.body["id"].(string), ""), 200, ""); got.body["wifi_password"] != "none" {
+		t.Errorf("without Wi-Fi: %s", got.raw)
+	}
+	if strings.Contains(r.everything.String(), password) {
+		t.Error("the password is in another answer")
+	}
 }

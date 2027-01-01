@@ -53,6 +53,13 @@ func (g *gate) now() (epoch int, shut bool) {
 	return g.epoch, g.want != backend.Open
 }
 
+// closed says that the router lets no more than to pass: this was the last decision, and it has it.
+func (g *gate) closed(to backend.Access) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.want <= to && g.done
+}
+
 // decide starts a new epoch. The caller holds mu.
 func (g *gate) decide(want backend.Access) int {
 	g.epoch++
