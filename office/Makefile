@@ -22,7 +22,8 @@ define Package/$(PKG_NAME)
 	SECTION:=net
 	CATEGORY:=Network
 	TITLE:=One network and OpenClash instance per engineer
-	DEPENDS:=@(x86_64||aarch64) +luci-app-openclash +ca-bundle
+	DEPENDS:=@(x86_64||aarch64) +luci-app-openclash +ca-bundle \
+		+ip-full +kmod-nft-tproxy +kmod-nf-conntrack-netlink +kmod-nft-nat
 	USERID:=ocportal:ocportal
 endef
 

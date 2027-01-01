@@ -1,0 +1,457 @@
+//go:build linux
+
+package router
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/numbering"
+)
+
+var one = numbering.Alloc{Slot: 1, Instance: 11, VLAN: 401, CIDR: netip.MustParsePrefix("10.40.1.0/24"), Gateway: netip.MustParseAddr("10.40.1.1"),
+	Iface: "oceng1", Mark: 0x4001, Table: 0x4001, Ports: numbering.Ports{Redir: 20012, DNS: 20014, TProxy: 20015}, FakeIP: netip.MustParsePrefix("198.19.8.0/21")}
+
+// kernel stands in for the sets of the gate and for the connections.
+type kernel struct {
+	sync.Mutex
+	sets    map[string]map[string]bool
+	gone    bool
+	flows   []flow
+	writing func()
+}
+
+func (k *kernel) gate(p Portal) *Gate {
+	return &Gate{
+		write: func(add, del []element) error {
+			if k.writing != nil {
+				k.writing()
+			}
+			k.Lock()
+			defer k.Unlock()
+			if k.gone {
+				return syscall.ENOENT
+			}
+			for _, e := range add {
+				k.sets[e.set][e.iface] = true
+			}
+			for _, e := range del {
+				delete(k.sets[e.set], e.iface)
+			}
+			return nil
+		},
+		read: func(set string) (map[string]bool, error) {
+			k.Lock()
+			defer k.Unlock()
+			if k.gone {
+				return nil, syscall.ENOENT
+			}
+			out := map[string]bool{}
+			for i := range k.sets[set] {
+				out[i] = true
+			}
+			return out, nil
+		},
+		end: func(_ context.Context, which func(flow) bool) error {
+			k.flows = slices.DeleteFunc(k.flows, which)
+			return nil
+		},
+		ports: func() Portal { return p },
+	}
+}
+
+func newKernel() *kernel {
+	return &kernel{sets: map[string]map[string]bool{"open": {}, "portal": {}, "gateways": {"oceng1": true, "oceng2": true}}}
+}
+
+func always() bool { return true }
+
+func TestGateStates(t *testing.T) {
+	k := newKernel()
+	g := k.gate(Portal{})
+	ctx := context.Background()
+	for _, to := range []backend.Access{backend.Open, backend.PortalOnly, backend.Blocked, backend.PortalOnly, backend.Open, backend.Blocked} {
+		if err := g.Set(ctx, one, to, always); err != nil {
+			t.Fatalf("%v: %v", to, err)
+		}
+		if s, err := g.State(ctx, one); s != to || err != nil {
+			t.Errorf("%v: state %v, %v", to, s, err)
+		}
+	}
+	for _, to := range []backend.Access{backend.Open, backend.PortalOnly, backend.Blocked} {
+		if err := g.Set(ctx, one, to, func() bool { return false }); !errors.Is(err, backend.ErrStale) {
+			t.Errorf("%v, no longer wanted: %v", to, err)
+		}
+	}
+	if len(k.sets["open"])+len(k.sets["portal"]) != 0 {
+		t.Errorf("a stale call changed something: %v", k.sets)
+	}
+}
+
+// A network, or the whole table, that does not exist is blocked: to close it works, to open it does not.
+func TestGateWithoutNetwork(t *testing.T) {
+	three := one
+	three.Iface = "oceng3"
+	for _, gone := range []bool{false, true} {
+		k := newKernel()
+		k.gone = gone
+		g := k.gate(Portal{})
+		for _, to := range []backend.Access{backend.Open, backend.PortalOnly, backend.Blocked} {
+			if err := g.Set(context.Background(), three, to, always); (err != nil) != (to == backend.Open) {
+				t.Errorf("table gone %v, %v: %v", gone, to, err)
+			}
+			if s, err := g.State(context.Background(), three); s != backend.Blocked || err != nil {
+				t.Errorf("table gone %v, after %v: %v %v", gone, to, s, err)
+			}
+		}
+		if len(k.sets["open"])+len(k.sets["portal"]) != 0 {
+			t.Errorf("elements were left: %v", k.sets)
+		}
+	}
+}
+
+// Going down ends the connections of this engineer that are no longer allowed, and no others.
+func TestGateEndsConnections(t *testing.T) {
+	gw, web := one.Gateway, netip.MustParseAddr("192.0.2.9")
+	page := flow{src: netip.MustParseAddr("10.40.1.50"), dst: gw, to: gw, proto: 6, dstPort: 443, port: 19443}
+	core := flow{src: netip.MustParseAddr("10.40.1.50"), dst: web, to: gw, proto: 6, dstPort: 443, port: 20012}
+	udp := flow{src: netip.MustParseAddr("10.40.1.50"), dst: web, to: web, proto: 17, dstPort: 19443, port: 19443}
+	other := flow{src: netip.MustParseAddr("10.40.2.50"), dst: web, to: web, proto: 6, dstPort: 443, port: 20022}
+	all := []flow{page, core, udp, other}
+	on := Portal{Enabled: true, Port: 19443, HTTPPort: 19080}
+	for _, c := range []struct {
+		to   backend.Access
+		p    Portal
+		want []flow
+	}{
+		{backend.Open, on, all}, {backend.PortalOnly, on, []flow{page, other}}, {backend.Blocked, on, []flow{other}},
+		{backend.PortalOnly, Portal{Port: 19443, HTTPPort: 19080}, []flow{other}},
+	} {
+		k := newKernel()
+		k.flows = slices.Clone(all)
+		if err := k.gate(c.p).Set(context.Background(), one, c.to, always); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(k.flows, c.want) {
+			t.Errorf("%v, portal on %v: %v are left", c.to, c.p.Enabled, k.flows)
+		}
+	}
+}
+
+// An opening that was decided before a closing never comes after it.
+func TestGateOrder(t *testing.T) {
+	k := newKernel()
+	g := k.gate(Portal{})
+	var epoch struct {
+		sync.Mutex
+		n int
+	}
+	now := func() int { epoch.Lock(); defer epoch.Unlock(); return epoch.n }
+	for range 300 {
+		mine := now()
+		var w sync.WaitGroup
+		w.Add(1)
+		go func() {
+			defer w.Done()
+			_ = g.Set(context.Background(), one, backend.Open, func() bool { return now() == mine })
+		}()
+		epoch.Lock()
+		epoch.n++
+		epoch.Unlock()
+		if err := g.Set(context.Background(), one, backend.Blocked, always); err != nil {
+			t.Fatal(err)
+		}
+		w.Wait()
+		if s, _ := g.State(context.Background(), one); s != backend.Blocked {
+			t.Fatal("an older opening came after the closing")
+		}
+	}
+}
+
+// A stop whose work hangs, here the end of the connections, holds up no suspend.
+func TestGateWhileAnotherHangs(t *testing.T) {
+	k := newKernel()
+	g := k.gate(Portal{})
+	ctx, cancel := context.WithCancel(context.Background())
+	hangs, left := make(chan struct{}), make(chan error)
+	end := g.end
+	var once sync.Once
+	g.end = func(c context.Context, which func(flow) bool) error {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(hangs)
+			<-c.Done()
+			return c.Err()
+		}
+		return end(c, which)
+	}
+	if err := g.Set(ctx, one, backend.Open, always); err != nil {
+		t.Fatal(err)
+	}
+	go func() { left <- g.Set(ctx, one, backend.PortalOnly, always) }()
+	<-hangs
+	done := make(chan error)
+	go func() { done <- g.Set(context.Background(), one, backend.Blocked, always) }()
+	select {
+	case err := <-done:
+		if s, _ := g.State(context.Background(), one); err != nil || s != backend.Blocked {
+			t.Errorf("%v %v", s, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the suspend waits for the stop that hangs")
+	}
+	cancel()
+	<-left
+}
+
+func TestTableWithoutPortal(t *testing.T) {
+	on := script(0x4000, Portal{Enabled: true, Port: 19443, HTTPPort: 19080, DNS: 19053})
+	offed := script(0x4000, Portal{Port: 19443, HTTPPort: 19080, DNS: 19053})
+	for _, p := range []string{"19443", "19080", "19053", "portal:"} {
+		if !strings.Contains(on, p) || strings.Contains(offed, p) {
+			t.Errorf("%s: with the portal %v, without %v", p, strings.Contains(on, p), strings.Contains(offed, p))
+		}
+	}
+	for _, w := range []string{"PASS", "CORES", "PRIVATE", "OCENG", "PORT_"} {
+		if strings.Contains(on, w) {
+			t.Errorf("%s was not filled in", w)
+		}
+	}
+	if !strings.Contains(on, "meta mark 0x14000-0x140fe ct direction original goto core") || !strings.Contains(on, "meta mark set 0x24000") {
+		t.Error("the marks are not those of the mark base")
+	}
+	if !strings.HasPrefix(on, "add table inet oc_office\nflush table inet oc_office\n") || strings.Contains(on, "delete") {
+		t.Error("an update must keep the sets, or the gate changes with it")
+	}
+}
+
+// What nft lists for an engineer's elements is what was asked for.
+func TestParseSets(t *testing.T) {
+	sets, err := parseSets([]byte(`{"nftables":[{"metainfo":{"version":"1.1.1"}},{"table":{"family":"inet","name":"oc_office"}},
+{"set":{"family":"inet","name":"open","table":"oc_office","type":"ifname","handle":1,"elem":["oceng1"]}},
+{"set":{"name":"src","type":["ifname","ipv4_addr"],"flags":["interval"],"elem":[{"concat":["oceng1",{"prefix":{"addr":"10.40.1.0","len":24}}]}]}},
+{"set":{"name":"gateways","elem":[{"concat":["oceng1","10.40.1.1"]}]}},
+{"set":{"name":"cidrs","elem":[{"prefix":{"addr":"10.40.1.0","len":24}}]}},
+{"set":{"name":"pool","elem":[{"concat":["oceng1",{"prefix":{"addr":"198.19.8.0","len":21}}]}]}},
+{"set":{"name":"own","elem":[{"concat":["oceng1",16385]}]}},
+{"set":{"name":"office"}},
+{"map":{"name":"to_mark","map":"mark","elem":[["oceng1",16385]]}},{"map":{"name":"to_redir","elem":[["oceng1",20012]]}},
+{"map":{"name":"to_tproxy","elem":[["oceng1",20015]]}},{"map":{"name":"to_dns","elem":[["oceng1",20014]]}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for set, want := range elements(one) {
+		if !reflect.DeepEqual(sets[set], []string{want}) {
+			t.Errorf("%s: %q, want %q", set, sets[set], want)
+		}
+		if !belongs(one, set, want) {
+			t.Errorf("%s: %q is not taken for this engineer's", set, want)
+		}
+	}
+	if _, err := parseSets([]byte(`{"nftables":[{"set":{"name":"x","elem":[{"range":[1,2]}]}}]}`)); err == nil {
+		t.Error("an entry that cannot be read was passed over")
+	}
+}
+
+func config(t *testing.T, files map[string]string) *Network {
+	t.Helper()
+	dir := t.TempDir()
+	for name, text := range files {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &Network{ConfigDir: dir, RunDir: filepath.Join(dir, "run"), FW4Dir: filepath.Join(dir, "fw4"), FW4Lock: filepath.Join(dir, "lock"),
+		SysDir: filepath.Join(dir, "sys"), ProcDir: filepath.Join(dir, "proc"), turn: make(chan struct{}, 1),
+		end: func(context.Context, func(flow) bool) error { return nil },
+		run: func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Errorf("this ran: %s %v", name, args)
+			return nil, errors.New("no")
+		}}
+}
+
+// What can be refused is refused before anything is run.
+func TestRefusedBeforeTheFirstChange(t *testing.T) {
+	good := func() map[string]string {
+		return map[string]string{"network": "config interface 'lan'\n\toption device 'br-lan'\n", "firewall": "config defaults\n\toption input 'REJECT'\n",
+			"sys/br-lan/bridge/vlan_filtering": "0\n"}
+	}
+	for what, c := range map[string]struct{ file, text, want string }{
+		"auto_includes":  {"firewall", "config defaults\n\toption auto_includes '0'\n", "auto_includes"},
+		"VLAN filtering": {"sys/br-lan/bridge/vlan_filtering", "1\n", "filters VLANs"},
+		"no bridge":      {"network", "config interface 'lan'\n\toption device 'br-other'\n", "br-other is not there"},
+		"portal ports":   {"oc-office", "config portal\n\toption enabled '1'\n\toption port '19080'\n", "must differ"},
+		"portal port":    {"oc-office", "config portal\n\toption enabled '1'\n\toption dns_port '53'\n", "dns_port"},
+		"portal host":    {"oc-office", "config portal\n\toption enabled '1'\n\toption host 'a/b'\n", "not a name"},
+	} {
+		files := good()
+		files[c.file] = c.text
+		var said *backend.Error
+		if err := config(t, files).Ensure(context.Background(), one); !errors.As(err, &said) || !strings.Contains(said.Message, c.want) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	for what, change := range map[string]func(*numbering.Alloc){
+		"another's interface": func(a *numbering.Alloc) { a.Iface = "br-lan" }, "the control instance": func(a *numbering.Alloc) { a.Slot, a.Iface = 0, "" },
+		"a mark with our bits": func(a *numbering.Alloc) { a.Mark |= passBit },
+	} {
+		a := one
+		change(&a)
+		if err := config(t, good()).Ensure(context.Background(), a); err == nil {
+			t.Errorf("%s was accepted", what)
+		}
+	}
+}
+
+func TestPortalSettings(t *testing.T) {
+	p, err := config(t, map[string]string{"oc-office": "config portal 'portal'\n\toption enabled '1'\n\toption host 'portal.example.net'\n\toption dns_port '19153'\n"}).portal()
+	if want := (Portal{true, "portal.example.net", 19443, 19080, 19153}); p != want || err != nil {
+		t.Errorf("%+v, %v", p, err)
+	}
+	for _, files := range []map[string]string{nil, {"oc-office": "config office\n"}, {"oc-office": "config portal\n\toption enabled '0'\n"}} {
+		if p, err := config(t, files).portal(); p.Enabled || err != nil {
+			t.Errorf("%v: %+v, %v", files, p, err)
+		}
+	}
+}
+
+func TestDHCPConfig(t *testing.T) {
+	n := config(t, nil)
+	t1 := n.dhcpConfig(one, 7, Portal{DNS: 19053, Host: "portal.example.net"})
+	for _, l := range []string{"interface=oceng1", "bind-interfaces", "port=0", "dhcp-range=10.40.1.10,10.40.1.250,255.255.255.0,1h"} {
+		if !slices.Contains(strings.Split(t1, "\n"), l) {
+			t.Errorf("no line %s", l)
+		}
+	}
+	if strings.Contains(t1, "address=") || t1 == n.dhcpConfig(one, 8, Portal{}) {
+		t.Error("the portal is off, and a new interface must start it again")
+	}
+	if t2 := n.dhcpConfig(one, 7, Portal{Enabled: true, DNS: 19053, Host: "portal.example.net"}); !strings.Contains(t2, "\nport=19053\n") ||
+		!strings.Contains(t2, "\naddress=/portal.example.net/10.40.1.1\n") || strings.Contains(t2, "server=/") {
+		t.Errorf("%s", t2)
+	}
+}
+
+const liveInput = `table inet fw4 {
+	chain input { # handle 1
+		type filter hook input priority filter; policy drop;
+		iif "lo" accept comment "!fw4: Accept traffic from loopback" # handle 20
+%s		ct state vmap { established : accept, related : accept } comment "!fw4: Handle inbound flows" # handle 21
+		jump handle_reject # handle 30
+	}
+}
+`
+
+// Rules in the running firewall: added once, before fw4's own, an older mark replaced, and only ours go.
+func TestFW4Rules(t *testing.T) {
+	n := config(t, nil)
+	_ = os.MkdirAll(filepath.Join(n.FW4Dir, "input"), 0o755)
+	old := "\t\tiifname \"oceng*\" meta mark 0x00029000 accept comment \"" + fw4Comment + "\" # handle 55\n"
+	live := old
+	var scripts []string
+	n.run = func(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "nft" && slices.Equal(args, []string{"-a", "-s", "list", "chain", "inet", "fw4", "input"}):
+			return []byte(strings.Replace(liveInput, "%s", live, 1)), nil
+		case name == "nft" && slices.Equal(args, []string{"-a", "-s", "list", "chain", "inet", "fw4", "forward"}):
+			return nil, &commandError{text: "Error: No such file or directory", err: errors.New("exit status 1")}
+		case name == "nft" && slices.Equal(args, []string{"-f", "-"}):
+			scripts = append(scripts, stdin)
+			return nil, nil
+		}
+		t.Errorf("this ran: %s %v", name, args)
+		return nil, nil
+	}
+	ctx := context.Background()
+	if err := n.openFW4(ctx, 0x24000); err != nil {
+		t.Fatal(err)
+	}
+	rule := `iifname "oceng*" meta mark 0x00024000 accept comment "` + fw4Comment + `"`
+	want := "delete rule inet fw4 input handle 55\ninsert rule inet fw4 input position 21 " + rule + "\n"
+	if len(scripts) != 1 || scripts[0] != want {
+		t.Fatalf("%q, want %q", scripts, want)
+	}
+	live = "\t\t" + rule + " # handle 56\n"
+	if ok, err := n.fw4Open(ctx, 0x24000); !ok || err != nil {
+		t.Errorf("complete: %v %v", ok, err)
+	}
+	if err := n.openFW4(ctx, 0x24000); err != nil || len(scripts) != 1 {
+		t.Errorf("a second time: %v, %q", err, scripts)
+	}
+	if err := n.closeFW4(ctx); err != nil || len(scripts) != 2 || scripts[1] != "delete rule inet fw4 input handle 56\n" {
+		t.Errorf("closing: %v, %q", err, scripts)
+	}
+	if _, err := os.Stat(n.FW4Dir); !os.IsNotExist(err) {
+		t.Error("the files are still there")
+	}
+}
+
+// A reload of fw4 holds the lock: wait for it, but not for ever.
+func TestFW4Busy(t *testing.T) {
+	n := config(t, nil)
+	f, err := os.Create(n.FW4Lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	if err := n.openFW4(ctx, 0x24000); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestOfficeAccess(t *testing.T) {
+	n := config(t, nil)
+	now := `{"set":{"name":"cidrs","elem":[{"prefix":{"addr":"10.40.1.0","len":24}}]}},{"set":{"name":"office","elem":[{"concat":["192.168.7.5","tcp",443]}]}}`
+	var ran []string
+	n.run = func(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+		if stdin != "" {
+			ran = append(ran, stdin)
+			now = strings.Replace(now, "443", "80", 1)
+		}
+		return []byte(`{"nftables":[` + now + `]}`), nil
+	}
+	src, host := netip.MustParseAddr("10.40.1.50"), netip.MustParseAddr("192.168.7.5")
+	gone := flow{src: src, dst: host, to: host, proto: 6, dstPort: 443, port: 443}
+	stays := flow{src: src, dst: host, to: host, proto: 6, dstPort: 80, port: 80}
+	core := flow{src: src, dst: netip.MustParseAddr("192.0.2.9"), to: one.Gateway, proto: 6, dstPort: 443, port: 20012}
+	flows := []flow{gone, stays, core}
+	n.end = func(_ context.Context, which func(flow) bool) error {
+		flows = slices.DeleteFunc(flows, which)
+		return nil
+	}
+	if err := n.SetOfficeAccess(context.Background(), []backend.AccessRule{{Address: "192.168.7.5", Protocol: "tcp", Port: 80}}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "flush set inet oc_office office\nadd element inet oc_office office { 192.168.7.5 . tcp . 80 }\n"; len(ran) != 1 || ran[0] != want {
+		t.Errorf("%q", ran)
+	}
+	if !reflect.DeepEqual(flows, []flow{stays, core}) {
+		t.Errorf("connections left: %v", flows)
+	}
+	for _, r := range []backend.AccessRule{{Address: "fd00::1", Protocol: "tcp", Port: 80}, {Address: "192.168.7.5", Protocol: "icmp", Port: 1}, {Address: "192.168.7.5 }", Protocol: "tcp", Port: 1}, {Address: "192.168.7.5", Protocol: "tcp"}} {
+		if err := n.SetOfficeAccess(context.Background(), []backend.AccessRule{r}); err == nil {
+			t.Errorf("%v was accepted", r)
+		}
+	}
+}
