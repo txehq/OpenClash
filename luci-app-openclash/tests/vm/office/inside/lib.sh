@@ -267,13 +267,14 @@ next_version() {
    tar -czf "$t/control.tar.gz" -C "$t/c" . && rm -rf "$t/c" && tar -czf "$2" -C "$t" . && rm -rf "$t"
 }
 # install_stopped <ipk> [opkg]: start the hot install (or plain opkg) and stop opkg where it stands
-# as soon as it replaces the package's files. Prints the evidence. Fails when opkg never got there, or
-# had finished
+# as soon as it replaces the package's files and its database is whole. Prints the evidence. Fails when
+# opkg never got there, or had finished
 install_stopped() {
    put_package "$1" /tmp/office-pkg.ipk || return
    if [ "${2:-}" = opkg ]; then vm "echo 'exec opkg install --force-reinstall /tmp/office-pkg.ipk' > /tmp/office-cut.sh"
    else hot_helper "$1" /tmp/oc-hot.sh && vm "echo 'exec sh /tmp/oc-hot.sh /tmp/office-pkg.ipk' > /tmp/office-cut.sh"; fi || return
-   on_router 90 "f=/$PKG_FILE; was=\$(ls -i \$f) && record=\$($PKG_RECORD) && ln \$f /root/office-was && sync || exit 1
+   on_router 90 "db() { echo \"\$(grep -c '^Package: ' /usr/lib/opkg/status) packages, last line '\$(tail -n 1 /usr/lib/opkg/status)'\"; }; whole=\$(db)
+      f=/$PKG_FILE; was=\$(ls -i \$f | awk '{ print \$1 }') && record=\$($PKG_RECORD) && ln \$f /root/office-was && sync || exit 1
       setsid sh /tmp/office-cut.sh > /tmp/office-hot.out 2>&1 < /dev/null &
       # without a pause, because the router's sleep takes whole seconds only, and with built-in commands
       # only: on a busy host opkg is done before a loop that starts processes sees it
@@ -281,8 +282,15 @@ install_stopped() {
       while [ \$f -ef /root/office-was ]; do read -r now x < /proc/uptime; [ \${now%%.*} -lt \$end ] || { echo 'opkg did not begin to replace the files in 60 s'; rm /root/office-was; cat /tmp/office-hot.out; exit 1; }; done
       killall -STOP opkg || { echo 'opkg does not run any more'; exit 1; }
       rm /root/office-was
-      [ \"\$($PKG_RECORD)\" = \"\$record\" ] || { echo 'opkg had finished'; killall -CONT opkg; exit 1; }
-      echo \"opkg (pid \$(pidof opkg)) stopped while it replaces the files: \$f was inode \${was%% *}, is \$(ls -i \$f 2>/dev/null || echo gone); opkg still has \$record\""
+      # opkg writes its database anew in place meanwhile. Cut short there it takes no package any more, ours
+      # or not (../first-run.md); here it goes on in short steps until the database is whole
+      i=0; while [ \"\$(db)\" != \"\$whole\" ]; do
+         i=\$((i + 1)); [ \$i -le 500 ] || { echo \"the database of opkg stays cut short: \$(db), was \$whole\"; killall -CONT opkg; exit 1; }
+         killall -CONT opkg; killall -STOP opkg || { echo 'opkg does not run any more'; exit 1; }
+      done
+      now=\$($PKG_RECORD)
+      case \"\$now\" in \"\$record\") ;; *' installed '*) echo \"opkg had finished: \$record -> \$now\"; killall -CONT opkg; exit 1 ;; esac
+      echo \"opkg (pid \$(pidof opkg)) stopped while it replaces the files: \$f was inode \$was, is \$(ls -i \$f 2>/dev/null || echo gone); opkg had \$record, has \${now:-no record}; \$(db), after \$i steps\""
 }
 # install_killed <ipk> [opkg]: kill the install there. Proves "install-cut"
 install_killed() {
@@ -373,6 +381,17 @@ known_dnsmasq_restart() {
    local why="${1:-TXE-13741 stopping instance 1 restarts dnsmasq, with stock too}"
    known "process dnsmasq/cfg01411c: $REPLACED" "$why"
    known "process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new" "$why"
+}
+# a hot install has the package's default settings in place for a moment. The watchdog wakes every 60 s, and
+# if it does so then, it points dnsmasq at Clash
+known_watchdog_dns() {
+   local l; while read -r l; do sometimes "$l" "TXE-13744 the watchdog reads the default settings during a hot install and points dnsmasq at Clash"; done <<E2
+config dhcp.@dnsmasq[0].server: new: '127.0.0.1#7874'
+config dhcp.@dnsmasq[0].cachesize: '1000' -> '0'
+config dhcp.@dnsmasq[0].resolvfile: gone (was: '/tmp/resolv.conf.d/resolv.conf.auto')
+process dnsmasq/cfg01411c: $REPLACED
+process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new
+E2
 }
 known_cache_db() {
    known "operation reported: rc=1: hot install: files the cores hold open changed: /etc/openclash/cache.db:<n>/<n> -> /etc/openclash/cache.db:<n>/<n>" \

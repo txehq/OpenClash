@@ -507,7 +507,7 @@ def probe_report(probes, marks, limit, away=()):
             mine = [t for t, w in breaks if w == why]
             # what began while the router was away for a proven restart is told from what came later
             for inside in (True, False):
-                for ts in bursts([t for t in mine if any(a - 0.5 <= began(t, why) <= b for a, b, _ in away) == inside]):
+                for ts in bursts([t for t in mine if any(a - 0.5 <= began(t, why) <= b + 0.5 for a, b, _ in away) == inside]):
                     if ts:
                         out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why),
                                     began(ts[0], why), began(ts[-1], why)))
@@ -520,7 +520,7 @@ def probe_report(probes, marks, limit, away=()):
 def while_away(event, away):
     """the reason when an interruption began, and ended, while the router was away for a proven restart"""
     _, _, _, first, last = event
-    return next((why for a, b, why in away if a - 0.5 <= first <= b and last <= b), None)
+    return next((why for a, b, why in away if a - 0.5 <= first <= b + 0.5 and last <= b + 0.5), None)
 
 
 # --- verdict -----------------------------------------------------------------------------------

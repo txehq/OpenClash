@@ -131,7 +131,7 @@ command that did the work is not evidence. These helpers of `inside/lib.sh` give
 | `package_remove` | `removed` | opkg's record and the files are gone |
 | `instance2_add`, `instance2_restart`, `instance2_remove` | `instance-added`, `-restarted`, `-removed` | the core's process, and that its API answers |
 | `reboot_router` | `rebooted` | another boot id, the same one after the office and instance 1 work again; the snapshots have to be from these two boots |
-| `install_killed <ipk> [opkg]` | `install-cut` | opkg stopped while it replaces files, its record still the old one, then killed |
+| `install_killed <ipk> [opkg]` | `install-cut` | opkg stopped while it replaces files, before its record says installed and with its database whole; then it and the helper are killed, and are gone |
 | `install_power_cut <ipk>` | `install-cut` `rebooted` | the same, then the power cut and another boot id |
 | `fill_disk <mount> <file> <KiB left>`, `free_disk <mount> <file>` | `disk-full`, `disk-freed` | the free space; that the file was there until then, and that its space came back |
 
