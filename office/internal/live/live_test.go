@@ -142,6 +142,60 @@ func TestParseMarks(t *testing.T) {
 	}
 }
 
+// What this feature has put into the firewall would make every free slot look used.
+func TestOwnRulesAreSkipped(t *testing.T) {
+	var s Snapshot
+	err := parseMarks(&s, `table inet fw4 {
+	chain forward {
+		meta mark & 0x0000c000 == 0x00004000 accept comment "oc-office: engineers"
+		meta mark 0x00000162 accept comment "!fw4: not oc-office"
+	}
+}
+table inet oc_office {
+	set marks {
+		type mark
+		elements = { 0x00004001 }
+	}
+	chain x {
+		ct mark & 0x0001c000 == 0x00014000 return
+	}
+}
+table inet oc_office2 {
+	chain x {
+		meta mark 0x00000200 drop
+	}
+}`)
+	if err != nil || len(s.Marks) != 2 || s.Marks[0].Value != 0x162 || s.Marks[1].Value != 0x200 {
+		t.Errorf("%v %+v", err, s.Marks)
+	}
+}
+
+// The portal's own sockets are known by their user, whatever the port.
+func TestPortalSockets(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "udp", "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+		"  1: 0101280A:4A6D 00000000:0000 07 00000000:00000000 00:00000000 00000000   453        0 1 2 0 0\n"+
+		"  2: 0101280A:4A6E 00000000:0000 07 00000000:00000000 00:00000000 00000000  1453        0 1 2 0 0\n")
+	for user, want := range map[string]bool{"453": true, "": false} {
+		var s Snapshot
+		if err := readPorts(&s, filepath.Join(dir, "udp"), "udp", user); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.Ports) != 2 || s.Ports[0].Addr.String() != "10.40.1.1" || !s.Ports[0].UDP || s.Ports[0].Number != 19053 || s.Ports[0].Portal != want || s.Ports[1].Portal {
+			t.Errorf("user %q: %+v", user, s.Ports)
+		}
+	}
+}
+
+func TestProcAddr(t *testing.T) { // as x86 and ARM print them
+	for in, want := range map[string]string{"00000000": "0.0.0.0", "0100007F": "127.0.0.1", "00000000000000000000000000000000": "::",
+		"B80D0120000000000000000001000000": "2001:db8::1", "0000000000000000FFFF00000100007F": "127.0.0.1", "xyz": "invalid IP"} {
+		if got := procAddr(in).String(); got != want {
+			t.Errorf("%s: %s", in, got)
+		}
+	}
+}
+
 func TestParseMarkSets(t *testing.T) {
 	var s Snapshot
 	err := parseMarks(&s, `

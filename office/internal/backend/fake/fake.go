@@ -35,20 +35,23 @@ type Instance struct {
 	Good    int               `json:"good"`    // the one whose exit was last found good
 	Same    bool              `json:"same"`    // the link gives the working profile again
 	Torn    bool              `json:"torn"`    // a Load was cut off: what is loaded is not known
+	Links   map[int]string    `json:"links"`   // where each profile came from
 	Rules   rules.Set         `json:"rules"`
 	Now     map[string]string `json:"now"`
 	Nodes   []string          `json:"nodes"` // nodes of its one group, "Main"
 }
 
 type Net struct {
-	VLAN   int  `json:"vlan"`
-	Open   bool `json:"open"`   // everything an engineer may have
-	Portal bool `json:"portal"` // the portal; open includes it
+	VLAN    int  `json:"vlan"`
+	Devices int  `json:"devices"`
+	Open    bool `json:"open"`   // everything an engineer may have
+	Portal  bool `json:"portal"` // the portal; open includes it
 }
 
 type WiFiUser struct {
-	VLAN    int  `json:"vlan"`
-	Enabled bool `json:"enabled"`
+	VLAN     int    `json:"vlan"`
+	Enabled  bool   `json:"enabled"`
+	Password string `json:"password"` // the one that works, or worked last
 }
 
 type World struct {
@@ -325,6 +328,13 @@ func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
 type gate struct{ *Router }
 
 type accessKey struct{}
+type listKey struct{}
+
+// ListOf is the list of a call of SetOfficeAccess, like AccessOf.
+func ListOf(ctx context.Context) []backend.AccessRule {
+	list, _ := ctx.Value(listKey{}).([]backend.AccessRule)
+	return list
+}
 
 // AccessOf says what a call of Gate.Set is for; ctx is the one that Around or Before got.
 func AccessOf(ctx context.Context) backend.Access {
@@ -398,6 +408,18 @@ func (f network) Inspect(ctx context.Context, a numbering.Alloc) (complete bool,
 	return complete, err
 }
 
+func (f network) Devices(ctx context.Context, a numbering.Alloc) (n int, err error) {
+	err = f.call(ctx, "Network.Devices", a.Instance, func(w *World) error {
+		net := w.Nets[a.CIDR.String()]
+		if net == nil {
+			return bad("network %s does not exist", a.CIDR)
+		}
+		n = net.Devices
+		return nil
+	})
+	return n, err
+}
+
 func (f network) Remove(ctx context.Context, a numbering.Alloc) error {
 	return f.call(ctx, "Network.Remove", a.Instance, func(w *World) error {
 		delete(w.Nets, a.CIDR.String())
@@ -406,6 +428,7 @@ func (f network) Remove(ctx context.Context, a numbering.Alloc) error {
 }
 
 func (f network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule) error {
+	ctx = context.WithValue(ctx, listKey{}, list)
 	return f.call(ctx, "Network.SetOfficeAccess", 0, func(w *World) error {
 		w.Access = slices.Clone(list)
 		return nil
@@ -424,7 +447,7 @@ func (f wifi) set(ctx context.Context, call string, u backend.WiFiUser, on bool)
 		if on && u.Password == "" {
 			return bad("the Wi-Fi password is empty")
 		}
-		w.WiFi[u.ID] = &WiFiUser{VLAN: u.VLAN, Enabled: on}
+		w.WiFi[u.ID] = &WiFiUser{VLAN: u.VLAN, Enabled: on, Password: u.Password.Reveal()}
 		return nil
 	})
 }
@@ -461,6 +484,10 @@ func (f profiles) Prepare(ctx context.Context, a numbering.Alloc, link secret.Te
 		}
 		i.Made++
 		i.New = i.Made
+		if i.Links == nil {
+			i.Links = map[int]string{}
+		}
+		i.Links[i.New] = link.Reveal()
 		return nil
 	})
 }
@@ -573,8 +600,8 @@ func (f follow) Copy(ctx context.Context, from, to numbering.Alloc) ([]string, e
 	return missing, err
 }
 
-// AddControl makes the control instance, running, if there is none. Nothing in the daemon
-// sets it up yet.
+// AddControl makes the control instance, running, if there is none, for whoever needs its groups
+// without setting it up.
 func (r *Router) AddControl() {
 	r.Edit(func(w *World) {
 		if w.Instances[numbering.ControlInstance] == nil {

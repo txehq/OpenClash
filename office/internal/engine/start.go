@@ -21,6 +21,7 @@ func (e *Engine) Start() error {
 	}
 	s := e.Store.Get()
 	e.startAccess()
+	e.startControl()
 	middle := midOperation(s)
 	var ready sync.WaitGroup
 	for id, p := range s.Engineers {
@@ -66,7 +67,7 @@ func (e *Engine) Start() error {
 		})
 	}
 	for _, op := range running(s, "") {
-		if op.Kind != officeAccess {
+		if op.Kind != officeAccess && op.Kind != controlProfile {
 			e.launchShared(op.ID)
 		}
 	}
@@ -79,7 +80,7 @@ func (e *Engine) Start() error {
 func midOperation(s *store.State) map[string]bool {
 	out := map[string]bool{}
 	for _, op := range s.Ops {
-		if op.State != store.Running || op.Kind == "reload" || op.Kind == reloadAll {
+		if op.State != store.Running || kinds[op.Kind].gentle || op.Kind == reloadAll {
 			continue
 		}
 		if op.Engineer != "" {
@@ -100,7 +101,7 @@ const otherConfig = "the instance runs another configuration"
 // reloading says that a reload of an engineer has begun and not ended.
 func reloading(s *store.State, id string) bool {
 	for _, op := range s.Ops {
-		if op.State == store.Running && (op.Kind == "reload" && op.Engineer == id ||
+		if op.State == store.Running && (kinds[op.Kind].gentle && op.Engineer == id ||
 			op.Kind == reloadAll && slices.ContainsFunc(op.Steps, func(st store.Step) bool { return st.Name == "reload:"+id && st.State == store.Running })) {
 			return true
 		}

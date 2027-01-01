@@ -50,12 +50,16 @@ engineers on one VLAN. Keep it in step with the interface.
   profile. The core is watched during each step (`attended`), and only what `back` can't put right
   closes the gate. A core refuses connections for a moment after a load, so the checks that follow
   ask again for up to 10 seconds (`patient`).
+- **The control instance** (`control.go`) has one goroutine, which changes its profile and keeps it
+  running. Whoever else changes something there takes the same turn (`holdControl`).
+- **A new subscription link** is in the operation (`Op.Link`) until its profile was kept, and only
+  then in the engineer's record. `Secrets` covers both, for the logs.
 - **Work for everyone** (`shared.go`) gives each worker a job and waits for the results.
 - No lock is held during a call to the router, and every call has a time limit.
-- There is one call of a method for an instance at a time. `Gate.Set` counts for each access on its own,
-  so a suspend never waits for the hung call of a stop. While one hangs, the daemon starts no
+- There is one call of a method for an instance at a time. While one hangs, the daemon starts no
   other and the answer counts as unknown, so calls cannot pile up (`look` in `engine.go`, and the
-  gate). Every part must honour cancellation (`backend.go`).
+  gate). `Gate.Set` counts for each access on its own, so a suspend never waits for the hung call
+  of a stop. Every part must honour cancellation (`backend.go`).
 
 ## The portal
 

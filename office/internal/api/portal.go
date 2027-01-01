@@ -46,6 +46,10 @@ func Portal(e *engine.Engine, v Verifier) http.Handler {
 			claims, err := v.Verify(r.Context(), in.Token, in.Nonce)
 			if err != nil {
 				e.Logger.Warn("sign-in refused", "reason", scrub(err.Error())) // idtoken quotes nothing of the token
+				if errors.Is(err, idtoken.ErrTooMany) {
+					return nil, &engine.Error{Status: http.StatusTooManyRequests, Code: "too_many_sign_ins",
+						Message: "this account has signed in too often; try again in an hour"}
+				}
 				if errors.Is(err, idtoken.ErrUnavailable) {
 					return nil, &engine.Error{Status: http.StatusServiceUnavailable, Code: "sign_in_unavailable",
 						Message: "the sign-in service cannot be reached; your network keeps working"}
