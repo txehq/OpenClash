@@ -5,6 +5,11 @@ proves install-cut installed same rebooted
 allow_package_files; allow_reboot
 known_away 1 20 20 90   # from the moment opkg stops the core until OpenClash is started after the boot
 known_after_start 30
+# the same two minutes: the last start here is that after the boot and the helper, at up to 110 s
+for l in "gap new connections through Clash: <0.5-3> s without an answer, from <141-230> s" \
+   "broken new connections through Clash: <1-200>x from <141-230> s to <141-230> s: [Errno 101] Network is unreachable"; do
+   known "$l" "TXE-13741 after Clash started again some new connections fail for a moment, with stock too" 0-5
+done
 ROUTER_TMP=/root
 prepare() { hot_install "$RELEASE" && instance2_add && next_version "$PACKAGE" /work/next.ipk; }
 op() {

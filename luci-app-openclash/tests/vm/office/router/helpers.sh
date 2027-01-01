@@ -59,7 +59,10 @@ known_away() {
       known "gap $p through Clash: <$3-$4> s without an answer, $b" "$w" "$1"
       # two times close together are one line
       known "broken $p through Clash: <20-700>x $b to $e s: [Errno 101] Network is unreachable" "$w" "1-$1"
-      [ "$p" = "new connections" ] || known "broken $p through Clash: 1x $b to <0-$2> s: closed by the other side" "$w" "$1"
+      # a connection that is there again while the core starts may be closed once more
+      [ "$p" = "new connections" ] || known "broken $p through Clash: 1x $b to <0-$2> s: closed by the other side" "$w" "$1-$((2 * $1))"
+      # the rules send it to the core just before that listens
+      known "broken $p through Clash: <1-3>x $b to $e s: [Errno 111] Connection refused" "$w" "0-$1"
    done
 }
 # known_plain <one|two> [<times> <latest second>]: what plain opkg does to instance 1, and with "two" to
