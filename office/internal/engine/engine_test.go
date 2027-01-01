@@ -2286,3 +2286,33 @@ func TestUnknownAllowListHoldsAnOpening(t *testing.T) {
 		t.Error("not open although the stored list is back")
 	}
 }
+
+// Many jobs, one after the other, must not keep the worker from looking at a broken core.
+func TestJobsDoNotHideABrokenCore(t *testing.T) {
+	r := open(t, t.TempDir(), false)
+	r.e.CheckEvery = 100 * time.Millisecond
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	id := r.create("Alex", false)
+	n := r.st.Get().Engineers[id].Alloc.Instance
+	r.router.Before = nil
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = r.e.SetPersonal(id, -1, rule("a.example.com"), false)
+				}
+			}
+		})
+	}
+	r.router.Edit(func(w *fake.World) { w.Calls = nil; w.Instances[n].Starts++ })
+	eventually(t, "closed", func() bool { return slices.Contains(r.calls(), fmt.Sprintf("Gate.Close %d", n)) })
+	close(stop)
+	wg.Wait()
+}

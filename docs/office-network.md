@@ -107,7 +107,10 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   again by something else, or twice in a row does not answer is blocked and brought back.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
   to bring them back every minute until it works. That includes a failed reload.
-- No network is opened while it is not known that the stored office allow-list is in force.
+- No network is opened while it is not known that the stored office allow-list is in force. When a
+  change of the list fails, networks that are open stay open while the stored list is set again:
+  until then one of the two lists is in force, and an administrator has set both. If it can
+  neither be set again nor emptied, everyone is blocked. Each of these tries has two minutes.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.
 - Rule types are `domain`, `domain_suffix` (the name and everything below it) and `ip_cidr`

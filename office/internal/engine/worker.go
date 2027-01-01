@@ -167,18 +167,20 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 			return 0, false
 		}
 	}
+	// before the next job, so that many of them cannot keep it waiting
+	watched := w.calm == w.at && p.State == store.Online
+	if watched && time.Until(w.next) <= 0 && (op == nil || kinds[op.Kind].light) {
+		w.watch(ctx, p)
+		return 0, false
+	}
 	switch {
 	case op != nil:
 		return w.run(ctx, op), false
 	case j != nil:
 		w.runJob(ctx, j, p)
 		return 0, false
-	case w.calm == w.at && p.State == store.Online:
-		if left := time.Until(w.next); left > 0 {
-			return left, false
-		}
-		w.watch(ctx, p)
-		return 0, false
+	case watched:
+		return max(time.Until(w.next), 1), false
 	case w.calm == w.at:
 		return -1, false
 	}

@@ -328,6 +328,10 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		return err
 	}
 	s.say("  %s %d landed", call, instance)
+	broke := false // on the way; never ask the router under s.mu
+	if call == openCall {
+		s.router.Edit(func(w *fake.World) { i := w.Instances[instance]; broke = i != nil && i.Checked != i.Starts })
+	}
 	s.mu.Lock()
 	s.now++
 	reason, opened, crashed := p.reason, p.opened, p.crashed
@@ -336,11 +340,9 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 	}
 	if call == openCall {
 		p.opened, p.openAt = s.now, time.Now()
-		s.router.Edit(func(w *fake.World) {
-			if i := w.Instances[instance]; i != nil && i.Checked != i.Starts { // it broke on the way
-				p.reason = s.now + 1
-			}
-		})
+		if broke {
+			p.reason = s.now + 1
+		}
 		if p.openAt.Sub(crashed) < 2*crashBound {
 			crashed = p.openAt
 		}
@@ -612,13 +614,13 @@ func (s *storm) watch(op, id string, err error) {
 func (s *storm) crash() {
 	state := s.life().st.Get()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var who []*person
 	for id, p := range s.people {
 		if state.Engineers[id] != nil {
 			who = append(who, p)
 		}
 	}
+	s.mu.Unlock()
 	if len(who) == 0 {
 		return
 	}
@@ -636,6 +638,8 @@ func (s *storm) crash() {
 	if !hurt {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.now++
 	p.reason, p.crashed = s.now, time.Now()
 	for _, w := range s.ops {
