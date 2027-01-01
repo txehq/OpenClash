@@ -133,7 +133,7 @@ func TestLimitsScript(t *testing.T) {
 			t.Errorf("%s was not filled in", w)
 		}
 	}
-	for _, w := range []string{"ct count over 2048 ", "ct count over 256 ", "size 14336;", "size 2048;", "0x14001-0x140fe", madeBy + ": 2048 each, 32768 together"} {
+	for _, w := range []string{"iifname . ct id & 0x3 ct count over 512 ", "meta mark . ct id & 0x7 ct count over 576 ", "ct id & 0x3f ct count over 256 ", "size 14336;", "size 2048;", "0x14001-0x140fe", madeBy + ": 2048 each, 32768 together"} {
 		if !strings.Contains(keep, w) {
 			t.Errorf("no %q", w)
 		}

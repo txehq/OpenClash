@@ -9,15 +9,23 @@ import (
 
 func TestLimits(t *testing.T) {
 	for _, c := range []struct{ table, each, all, wantEach, wantAll int }{
-		{65536, 0, 0, 2048, 32768}, {262144, 0, 0, 4000, 131072}, {16384, 0, 0, 512, 8192},
+		{65536, 0, 0, 2048, 32768}, {262144, 0, 0, 8192, 131072}, {16384, 0, 0, 512, 8192}, {1 << 20, 0, 0, 32768, 1 << 19},
 		{65536, 3000, 20000, 3000, 20000}, {65536, 0, 65536, 3072, 49152}, // a quarter stays free, whatever is set
 	} {
 		l := Config{MaxConnections: c.each, MaxConnectionsAll: c.all}.Limits(c.table)
 		if l.Each != c.wantEach || l.All != c.wantAll {
 			t.Errorf("%+v: %+v", c, l)
 		}
-		if l.Open()+l.Short()+l.Spare() > l.All || l.Core() <= l.Each {
+		if l.Open()+l.Short()+l.Spare() > l.All || l.Core() <= 2*l.Each || c.each == 0 && l.Each+l.Core() > l.Open()/2 {
 			t.Errorf("%+v: the parts are %d %d %d, a core has %d", c, l.Open(), l.Short(), l.Spare(), l.Core())
+		}
+	}
+}
+
+func TestBurst(t *testing.T) {
+	for each, want := range map[int]int{512: 256, 2048: 1024, 8192: 1024} {
+		if l := (Limits{Each: each}); l.Burst() != want || l.CoreBurst() != want*9/4 {
+			t.Errorf("%d: %d %d", each, l.Burst(), l.CoreBurst())
 		}
 	}
 }
