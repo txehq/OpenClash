@@ -345,6 +345,7 @@ func (e *Engine) takeBack(id string) {
 // other, and a later try for the stored one leaves one of these two, because it is one step.
 type access struct {
 	wake chan struct{}
+	next time.Time // when the stored list is set again, whatever is known; keepAccess only
 
 	mu      sync.Mutex
 	known   bool  // the stored list is in force, or an empty one
@@ -368,6 +369,17 @@ func (a *access) set(known, limited bool, err error) {
 		close(a.changed)
 		a.changed = nil
 	}
+}
+
+// lost says that the list may have been taken away from outside. That leaves an empty one, so gates may
+// open, and the stored one is set again.
+func (a *access) lost() {
+	a.mu.Lock()
+	if a.known {
+		a.limited = true
+	}
+	a.mu.Unlock()
+	a.again()
 }
 
 func (a *access) inForce() bool {
@@ -438,7 +450,10 @@ func (e *Engine) keepAccess() time.Duration {
 		e.Logger.Warn("nobody reaches the office until the stored allow-list can be set; the internet is not affected")
 		e.access.set(true, true, nil)
 	}
-	if !e.AccessInForce() {
+	// Something outside can take it away, or change it, so it is set again from time to time. For the
+	// router that is one step, and nobody's connections are disturbed.
+	if !e.AccessInForce() || time.Until(e.access.next) <= 0 {
+		e.access.next = time.Now().Add(e.CheckEvery)
 		stored()
 	}
 	for _, op := range running(e.Store.Get(), "") {
@@ -487,7 +502,7 @@ func (e *Engine) keepAccess() time.Duration {
 	if !e.AccessInForce() {
 		return e.RetryEvery
 	}
-	return -1
+	return max(time.Until(e.access.next), 1)
 }
 
 func (e *Engine) closeAll() {

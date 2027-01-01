@@ -39,20 +39,24 @@ type worker struct {
 	gone   bool
 
 	// only its own goroutine uses these
-	at    int          // the gate's epoch when the turn began, or that of its own last decision
-	calm  int          // the epoch in which everything was as wanted
-	tried int          // the epoch in which that failed
-	due   time.Time    // when to try again, if nothing newer comes
-	made  bool         // the network is known to exist
-	core  string       // the process that was started, and then checked
-	conf  string       // what it had loaded when it was last found good
-	next  time.Time    // when to look at the core again
-	doubt bool         // it did not answer the last time
-	wifi  time.Time    // when to try again to give the controller a new password
-	found string       // the operation the last process left running
-	mine  string       // the operation and attempt this process has begun
-	link  secret.Text  // the new subscription link of the operation that runs
-	owed  func() error // a write that the disk did not take
+	at     int          // the gate's epoch when the turn began, or that of its own last decision
+	calm   int          // the epoch in which everything was as wanted
+	tried  int          // the epoch in which that failed
+	due    time.Time    // when to try again, if nothing newer comes
+	made   bool         // the network is known to exist
+	core   string       // the process that was started, and then checked
+	conf   string       // what it had loaded when it was last found good
+	next   time.Time    // when to look at the core again
+	doubt  bool         // it did not answer the last time
+	look   time.Time    // when to look at the gate and the network again
+	unread int          // looks at them in a row that got no answer
+	torn   bool         // only they have to be repaired, and not the core
+	said   string       // what the log has of that
+	wifi   time.Time    // when to try again to give the controller a new password
+	found  string       // the operation the last process left running
+	mine   string       // the operation and attempt this process has begun
+	link   secret.Text  // the new subscription link of the operation that runs
+	owed   func() error // a write that the disk did not take
 }
 
 // job is something to do for an engineer that is no operation of their own.
@@ -71,7 +75,7 @@ type result struct {
 const skipped = "skipped: stopped, suspended, deleted or changed meanwhile"
 
 func (e *Engine) addWorker(p *store.Engineer) *worker {
-	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc, want: backend.Open}, wake: make(chan struct{}, 1), looked: func() {}, calm: -1, tried: -1}
+	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc, want: backend.Open}, wake: make(chan struct{}, 1), looked: func() {}, calm: -1, tried: -1, look: time.Now().Add(e.CheckEvery)}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.workers[p.ID] = w
@@ -143,7 +147,10 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	w.at, _ = w.gate.now()
 	if w.owed != nil {
 		if err := w.owed(); err != nil && !errors.Is(err, errGone) {
-			// nothing else is done until the disk works, but an open network is watched
+			// nothing else is done until the disk works, but the network is watched
+			if p := eng(e, w.id); p != nil && time.Until(w.look) <= 0 {
+				w.lookOutside(ctx, p)
+			}
 			if _, shut := w.gate.now(); shut || w.core == "" {
 				return e.RetryEvery, false
 			}
@@ -166,6 +173,11 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 	var op *store.Op
 	if list := running(s, w.id); len(list) > 0 {
 		op = list[0]
+	}
+	// before anything that could keep it waiting: many jobs, or a core that fails again and again.
+	if time.Until(w.look) <= 0 && (op == nil || kinds[op.Kind].light || kinds[op.Kind].gentle) {
+		w.lookOutside(ctx, p)
+		return 0, false
 	}
 	w.mu.Lock()
 	var j *job
@@ -222,6 +234,9 @@ func (w *worker) turn() (pause time.Duration, gone bool) {
 		if wait := max(time.Until(w.wifi), 1); pause < 0 || wait < pause {
 			pause = wait
 		}
+	}
+	if wait := max(time.Until(w.look), 1); pause < 0 || wait < pause {
+		pause = wait
 	}
 	return pause, false
 }
@@ -390,6 +405,13 @@ func (w *worker) serve(ctx context.Context, p *store.Engineer) error {
 			return err
 		}
 	}
+	if w.torn && w.intact(ctx, p) {
+		return w.repair(ctx, p)
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	w.torn = false
 	_, err := w.steps(ctx, "reconcile", toServe)
 	return err
 }
@@ -546,6 +568,7 @@ func (w *worker) back(ctx context.Context, name, text string, why error) (string
 		// A new profile may be the same as the working one, and then only the checks tell whether all
 		// is well. Before it was loaded nothing can have changed.
 		if err == nil && run.Config != "" && run.Config == w.conf && (name == "prepare_profile" || w.checkProfile(ctx, p) == nil) {
+			w.setFault("") // it may have been closed when the reload began
 			w.rested()
 			return text + stayed, nil
 		}
@@ -556,6 +579,7 @@ func (w *worker) back(ctx context.Context, name, text string, why error) (string
 			return "", errors.Join(context.Cause(ctx), errNewer)
 		}
 		if err == nil {
+			w.setFault("")
 			w.rested()
 			return text + "; the last working profile is back" + stayed, nil
 		}
@@ -675,7 +699,8 @@ func (w *worker) setFault(text string) {
 			}
 		})
 	}
-	if err := write(); err != nil {
+	// also when an earlier one is still to be written: this one comes after it
+	if err := write(); err != nil || w.owed != nil {
 		w.owe(write, err)
 	}
 }
@@ -683,7 +708,9 @@ func (w *worker) setFault(text string) {
 // owe remembers a write that failed. It is repeated before the worker does anything else, after
 // those that failed before it.
 func (w *worker) owe(write func() error, err error) {
-	w.e.Logger.Error("the state could not be written", "error", w.e.scrub(err.Error()))
+	if err != nil {
+		w.e.Logger.Error("the state could not be written", "error", w.e.scrub(err.Error()))
+	}
 	before := w.owed
 	w.owed = func() error {
 		if before != nil {
@@ -954,6 +981,12 @@ func (w *worker) startOn(ctx context.Context, p *store.Engineer, start func(cont
 		return note, err
 	}
 	e := w.e
+	// and something outside may have opened it since
+	if access, err := e.accessOf(ctx, p); err != nil || access > shutTo(p) {
+		if w.at, err = w.gate.renewAt(ctx, w.at); err != nil {
+			return "", err
+		}
+	}
 	if err := e.heavy(ctx, func(ctx context.Context) error { return do(e, ctx, start, p.Alloc) }); err != nil {
 		return "", err
 	}

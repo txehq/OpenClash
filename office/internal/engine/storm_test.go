@@ -80,11 +80,12 @@ func TestStorm(t *testing.T) {
 const (
 	closeCall, openCall = "Gate.Close", "Gate.Open"
 
-	crashBound = 3 * time.Minute   // until a core that broke by itself is noticed and the network closed
-	gateBound  = 15 * time.Second  // from an accepted stop, or the last trouble with the gate, until it is closed
-	startBound = time.Minute       // for a daemon that starts
-	cleanBound = 150 * time.Second // for one operation on an engineer without faults; a reload waits twice behind others
-	calmBound  = 6 * time.Minute   // for everything, once the faults stop
+	crashBound   = 3 * time.Minute   // until a core that broke by itself is noticed and the network closed
+	gateBound    = 15 * time.Second  // from an accepted stop, or the last trouble with the gate, until it is closed
+	startBound   = time.Minute       // for a daemon that starts
+	cleanBound   = 150 * time.Second // for one operation on an engineer without faults; a reload waits twice behind others
+	outsideBound = 4 * time.Minute   // until a change from outside is undone; a look can get no answer three times
+	calmBound    = 6 * time.Minute   // for everything, once the faults stop
 )
 
 type storm struct {
@@ -125,6 +126,7 @@ type person struct {
 	opened   int                     // event at which the network was last opened
 	reason   int                     // event that last gave a reason to close it
 	crashed  time.Time               // when the core last broke by itself
+	outside  time.Time               // when something outside last changed the network
 	openAt   time.Time               // when the network was last opened
 	paused   time.Time               // until then the core refuses connections, because it applies a profile
 }
@@ -388,7 +390,7 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		p.paused = time.Now().Add(time.Duration(s.now%4000) * time.Millisecond)
 	}
 	s.now++
-	reason, opened, crashed := p.reason, p.opened, p.crashed
+	reason, opened, crashed, outside := p.reason, p.opened, p.crashed, p.outside
 	if p.openAt.After(crashed) && p.openAt.Sub(crashed) < 2*crashBound {
 		crashed = p.openAt // the core broke before the call took effect
 	}
@@ -402,7 +404,7 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		}
 	}
 	s.mu.Unlock()
-	if _, portal := s.reach(p.id); wasBarred && portal && !hadPortal {
+	if _, portal := s.reach(p.id); wasBarred && portal && !hadPortal && time.Since(outside) > outsideBound {
 		s.wrong("portal after a suspend", "%s was suspended or deleted before, and %s lets them reach the portal", p.name, call)
 	}
 	if call == openCall && wasCut {
@@ -416,7 +418,7 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		i := w.Instances[instance]
 		for _, n := range w.Nets {
 			if eng := d.st.Get().Engineers[p.id]; eng != nil && i != nil && n.VLAN == eng.Alloc.VLAN && n.Open && i.Running && i.Checked != i.Starts &&
-				time.Since(crashed) > crashBound {
+				time.Since(crashed) > crashBound && time.Since(outside) > outsideBound {
 				s.wrong("open without a check", "after %s the network of %s is open on a core whose exit was not checked", call, p.name)
 			}
 		}
@@ -770,6 +772,58 @@ func (s *storm) crash() {
 	s.trace = append(s.trace, fmt.Sprintf("%9.3f CRASH of %s, %d, stays down: %v", time.Since(s.begun).Seconds(), p.name, p.instance, dies))
 }
 
+// outside is something on the router that is not the daemon: it takes a network away or opens one, or
+// flushes the whole table.
+func (s *storm) outside() {
+	state := s.life().st.Get()
+	what := s.rng.IntN(5)
+	s.mu.Lock()
+	var who []*person
+	for id, p := range s.people {
+		if state.Engineers[id] != nil {
+			who = append(who, p)
+		}
+	}
+	s.mu.Unlock()
+	if len(who) == 0 {
+		return
+	}
+	slices.SortFunc(who, func(a, b *person) int { return a.instance - b.instance })
+	if p := who[s.rng.IntN(len(who))]; what > 0 {
+		who = []*person{p}
+	}
+	s.mu.Lock() // before it happens, so that nobody is blamed for it
+	s.now++
+	for _, p := range who {
+		p.reason, p.outside = s.now, time.Now()
+		for _, w := range s.ops {
+			w.over = w.over || w.id == p.id
+		}
+	}
+	s.mu.Unlock()
+	s.router.Edit(func(w *fake.World) {
+		if what == 0 {
+			w.Access = nil
+		}
+		for _, p := range who {
+			a := state.Engineers[p.id].Alloc
+			n := w.Nets[a.CIDR.String()]
+			switch {
+			case n == nil || n.VLAN != a.VLAN:
+			case what == 0 || what == 1:
+				delete(w.Nets, a.CIDR.String())
+			case what == 2:
+				n.Open, n.Portal = false, false
+			case what == 3:
+				n.Open = false
+			default:
+				n.Open, n.Portal = true, true
+			}
+		}
+	})
+	s.say("OUTSIDE %d, %d engineers, the first %s", what, len(who), who[0].name)
+}
+
 // replace is procd starting the core again with the working profile while a new one is checked.
 func (s *storm) replace(p *person) {
 	did := false
@@ -875,6 +929,9 @@ func (s *storm) check() {
 		if trouble.After(since) {
 			since = trouble
 		}
+		if time.Since(p.outside) < outsideBound {
+			continue
+		}
 		if p.cut && ready && !hangs && time.Since(since) > gateBound {
 			open, portal := s.reach(p.id)
 			if open {
@@ -896,7 +953,7 @@ func (s *storm) check() {
 					since = t
 				}
 			}
-			if eng == nil || p.faulty || s.shared || hangs || time.Since(since) < crashBound {
+			if eng == nil || p.faulty || s.shared || hangs || time.Since(since) < crashBound || time.Since(p.outside) < outsideBound {
 				continue
 			}
 			n, i := w.Nets[eng.Alloc.CIDR.String()], w.Instances[p.instance]
@@ -1090,6 +1147,9 @@ func (s *storm) run() {
 		}
 		if s.rng.IntN(10) == 0 {
 			s.crash()
+		}
+		if s.rng.IntN(8) == 0 {
+			s.outside()
 		}
 		s.request()
 		switch {

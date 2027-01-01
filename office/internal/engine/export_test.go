@@ -23,3 +23,13 @@ func (e *Engine) Idle() bool {
 	}
 	return true
 }
+
+// SetFaults gives a worker these faults one after the other, and returns what it writes once the disk
+// works again.
+func (e *Engine) SetFaults(id string, texts ...string) (later func() error) {
+	w := &worker{e: e, id: id}
+	for _, t := range texts {
+		w.setFault(t)
+	}
+	return w.owed
+}

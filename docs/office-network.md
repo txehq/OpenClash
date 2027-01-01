@@ -124,6 +124,17 @@ The portal's own section is [below](#portal).
   nobody, and the portal doesn't show it.
 - The core of everyone who is online is looked at every minute. One that has died, was started
   again by something else, or twice in a row does not answer is blocked and brought back.
+- Everyone's network and gate are looked at every minute too, also of those who are stopped or
+  suspended: a restart of the network, or somebody who flushes a firewall table, can change them.
+  Each engineer is looked at separately, so one answer that is slow delays nobody else.
+  - More access than was decided is closed at once.
+  - When something is missing, or there is less access, only this engineer's network is made again.
+    Their core goes on running when it is still the one that was checked. A repair that fails is tried
+    again every minute, and the network stays closed until then.
+  - A look that gets no answer is repeated after ten seconds. After three in a row without one, an
+    open network is closed: nobody knows then what it allows.
+  - The page shows it while it lasts, and the 90-day log has what was done.
+- The allow-list is set again every minute, in case something outside has changed it.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
   to bring them back every minute until it works. A failed reload alone is not such a case.
 - The office allow-list: when the daemon starts, or after a change that failed, it sets the stored

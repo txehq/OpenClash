@@ -53,6 +53,7 @@ type Engineer struct {
 	ExitIP        string          `json:"exit_ip,omitempty"`
 	Fault         string          `json:"fault,omitempty"`   // why an online engineer is unhealthy
 	Warning       string          `json:"warning,omitempty"` // e.g. the last refresh failed
+	Outside       string          `json:"outside,omitempty"` // what is wrong with the network of someone who is cut off
 	LastOp        string          `json:"last_op,omitempty"`
 	Opened        *Opened         `json:"opened,omitempty"`
 	Created       time.Time       `json:"created"`
