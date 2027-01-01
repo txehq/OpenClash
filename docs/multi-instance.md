@@ -164,6 +164,10 @@ before its rules go, so every apply-ranges from then on, its own or another's,
 leaves its sources to instance 1 although its core still runs a moment; its next
 start removes the file (TXE-13008).
 
+Instance 1 is treated the same way: while its core runs without a source list but its chains are
+not there yet, an apply-ranges keeps its exclusion sets, because the rules it is about to add name
+them (TXE-13739).
+
 `check-ranges` compares the live firewall with what a full regeneration would
 produce: each running instance's `openclash_src` elements against its UCI list,
 the exclusion sets against the live source sets of the running instances (the UCI
@@ -259,6 +263,8 @@ seven, in this order: http, socks, redir (`proxy_port`), mixed, DNS, tproxy, API
   instance. The default pool is also where instances 2..9 have their /19 each, so each of
   those that exists takes the room of eight /21. `settings` says when the pool cannot hold
   every instance up to the limit, and who takes the room: add another range then.
+* **Port block.** Keep it out of the router's range for outgoing connections (32768-60999 unless
+  `net.ipv4.ip_local_port_range` says otherwise), where a port can be taken at any moment.
 * **A wrong setting** (out of range, a block that meets a fixed number of instances 1..9 or a
   system route table) is refused with its reason when an instance from 10 up is added.
 * **Lowering the limit** removes nothing. An instance above it keeps running, can be stopped and
@@ -321,6 +327,12 @@ Successful!". Stop and keep it: `uci set openclash_12.config.enable=0; uci commi
 
 LuCI's "add instance" button takes the smallest free number up to the limit. Once the limit is
 raised, that can be one from 10 up.
+
+A full fw4 reload (`fw4 reload`, and the one OpenWrt does when WAN comes up) wipes the rules of
+every instance. fw4 then reloads instances 1..9 one after another, about 6 s each, as before;
+those from 10 up reload in the background, at the same time, so the last one does not wait for
+all others. Until its rules are back, an instance's clients are not proxied. A `stop` or
+`remove` waits for a reload of that instance that is under way.
 
 After a plain package upgrade, and after an update in the app, enabled instances from 10 up
 start one after another, those below 10 at the same time as before.

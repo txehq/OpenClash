@@ -304,8 +304,10 @@ a10_fw4_reload() {
    # two reloads at once leave each rule once
    fw4 -q reload >/dev/null 2>&1 & fw4 -q reload >/dev/null 2>&1 & wait
    s=0; while [ "$s" -lt 60 ] && ps w | grep -q '[o]penclash.* reload'; do sleep 1; s=$((s + 1)); done; sleep 2
-   r=$(nft list table inet fw4 | grep -E 'oc[0-9]+_|\[oc[0-9]+\]' | grep -E '^\t\t.*(counter|jump)' | sed 's/packets [0-9]* bytes [0-9]*//' | grep 'jump oc' | sort | uniq -d)
-   [ -z "$r" ] && sh "$RS" check-ranges >/dev/null 2>&1 && pass "two reloads at once: no jump twice, check-ranges matches" || fail "two reloads at once: $(echo "$r" | head -2) $(sh "$RS" check-ranges 2>&1 | head -2)"
+   r=$(nft list table inet fw4 | grep -o 'jump oc[0-9]*_openclash.*\|jump openclash.*' | sort)
+   # each chain is jumped to from one place per hook; the same jump twice in one chain is a double
+   p=$(for n in dstnat mangle_prerouting; do nft list chain inet fw4 "$n" | sed 's/packets [0-9]* bytes [0-9]*//' | grep 'jump o' | sort | uniq -d; done)
+   [ "$(echo "$r" | wc -l)" -ge 7 ] && [ -z "$p" ] && sh "$RS" check-ranges >/dev/null 2>&1 && pass "two reloads at once: $(echo "$r" | wc -l) jumps, none twice, check-ranges matches" || fail "two reloads at once: $(echo "$p" | head -2) $(sh "$RS" check-ranges 2>&1 | head -2)"
 }
 
 a11_excl_race() {
@@ -322,6 +324,27 @@ a11_excl_race() {
    local i=0; while [ "$i" -lt 60 ] && ! grep -q 'Firewall Reload Successful' /tmp/openclash.log; do sleep 1; i=$((i + 1)); done
    sleep 1
    nft list chain inet fw4 dstnat | grep -q 'jump openclash$' && sh "$RS" check-ranges >/dev/null 2>&1 && pass "instance 1 has its rules back" || fail "instance 1 after the reload: $(sh "$RS" check-ranges 2>&1 | head -2)"
+}
+
+a12_stop_mid_reload() {
+   # a stop while the background reload of instance 20 sets its rules: nothing of it stays
+   T=a12
+   local d i left bad=""
+   for d in 5 6 7; do
+      sh /var/etc/openclash_20.include
+      sleep "$d"
+      /etc/init.d/openclash_20 stop >/dev/null 2>&1
+      i=0; while [ "$i" -lt 60 ] && ps w | grep -q '[o]penclash_20 reload'; do sleep 1; i=$((i + 1)); done
+      sleep 3
+      left=$(nft list table inet fw4 | grep -c 'oc20')$(ip rule show | grep -c "fwmark $(ids 20 | cut -d' ' -f1) ")
+      [ "$left" = 00 ] && [ "$(opt 20 enable)" = 1 ] && [ -z "$(core_pid 20)" ] || bad="$bad ${d}s:(rules,marks $left enable $(opt 20 enable))"
+      : > /tmp/openclash_20.log
+      uci set openclash_20.config.enable=1; uci commit openclash_20
+      /etc/init.d/openclash_20 start >/dev/null 2>&1
+      wait_started 20 || bad="$bad no-start"
+   done
+   [ -z "$bad" ] && pass "stops 5, 6 and 7 s into a reload leave no rule and no mark, and it stays enabled" || fail "stop during a reload:$bad"
+   sh "$RS" check-ranges >/dev/null 2>&1 && pass "check-ranges matches" || fail "check-ranges: $(sh "$RS" check-ranges 2>&1 | head -2)"
 }
 
 a09_firewall() {

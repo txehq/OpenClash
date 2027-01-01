@@ -907,10 +907,10 @@ check_core_status()
    # redirect dns setting after core started, prevent core dns lookup failure
    if [ "$1" == "start" ]; then
       change_dnsmasq "$enable_redirect_dns"
-      set_firewall
+      set_firewall_locked
       LOG_TIP "OpenClash Start Successful!"
    else
-      set_firewall
+      set_firewall_locked
       LOG_TIP "Firewall Reload Successful!"
    fi
 
@@ -1333,6 +1333,24 @@ firewall_lan_ac_traffic()
    fi
 }
 
+# An instance from 10 up reloads in the background after a fw4 reload, so its rules are set,
+# reloaded and removed by one process at a time (TXE-13739): the lock is held by its include
+# (which sets OC_RULES_LOCKED), here, by its stop and by "openclash_instance.sh remove"
+set_firewall_locked()
+{
+   if [ "$OC_INSTANCE" -lt 10 ] || [ "$OC_RULES_LOCKED" = "1" ]; then
+      set_firewall
+      return
+   fi
+   mkdir -p /tmp/lock
+   {
+      flock -x 9
+      # a reload may have set them while this start waited
+      revert_firewall
+      set_firewall
+   } 9>"/tmp/lock/openclash${OC_SFX}.rules"
+}
+
 set_firewall()
 {
 
@@ -1364,9 +1382,9 @@ cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
 ${OC_INIT} reload "firewall"
 EOF
 # fw4 runs the includes one after another, about 6 s each, and only then the next instance has its
-# rules again: those from 10 up reload in the background, one reload per instance at a time (TXE-13739)
+# rules again: those from 10 up reload in the background (TXE-13739)
 [ "$OC_INSTANCE" -lt 10 ] || cat > "/var/etc/openclash${OC_SFX}.include" <<-EOF
-(flock -x 9; ${OC_INIT} reload "firewall" 9>&-) 9>/tmp/lock/openclash${OC_SFX}.reload </dev/null >/dev/null 2>&1 &
+(flock -x 9; OC_RULES_LOCKED=1 ${OC_INIT} reload "firewall" 9>&-) 9>/tmp/lock/openclash${OC_SFX}.rules </dev/null >/dev/null 2>&1 &
 EOF
 
 #common ports
@@ -4046,6 +4064,12 @@ stop_service()
 {
    get_config
 
+   if [ "$OC_INSTANCE" -ge 10 ] && [ "$OC_RULES_LOCKED" != "1" ]; then
+      mkdir -p /tmp/lock
+      exec 883>"/tmp/lock/openclash${OC_SFX}.rules"
+      flock -x 883
+   fi
+
    LOG_TIP "OpenClash Stoping..."
    LOG_OUT "Step 1: Backup The Current Groups State..."
 
@@ -4058,7 +4082,7 @@ stop_service()
       # instance 1 although its core still runs a moment (TXE-13008); its next start clears it
       if [ "$OC_RESTARTING" != "1" ]; then
          OC_STOPPING=1
-         [ -n "$OC_SFX" ] && mkdir -p /tmp/lock && : > "/tmp/lock/openclash${OC_SFX}.stopped"
+         mkdir -p /tmp/lock && : > "/tmp/lock/openclash${OC_SFX}.stopped"
       fi
       revert_firewall
       OC_STOPPING=
@@ -4103,6 +4127,8 @@ stop_service()
       rm -rf /tmp/openclash${OC_SFX}_jobs
       rm -rf /tmp/yaml${OC_SFX}_[!0-9]*
    } >/dev/null 2>&1
+
+   [ "$OC_INSTANCE" -lt 10 ] || exec 883>&-
 
    echo "OpenClash Already Stop!"
 
@@ -4188,7 +4214,8 @@ reload_service()
       LOG_OUT "【${CUR_RELOAD_NUM}/$MAX_RELOAD】Reload OpenClash Firewall Rules..."
       revert_firewall
       do_run_mode
-      check_core_status &
+      #in the background already, and its lock covers it to the end
+      if [ "$OC_RULES_LOCKED" = "1" ]; then check_core_status; else check_core_status & fi
    fi
    if oc_core_running && [ "$enable" == "1" ] && [ "$1" == "manual" ]; then
       LOG_OUT "Manually Reload Firewall Rules..."

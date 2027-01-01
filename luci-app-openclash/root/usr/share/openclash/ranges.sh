@@ -79,7 +79,8 @@ oc_inst_up() {
 # rules are about to name, or those rules fail and it serves nobody (TXE-13739)
 oc_inst1_catch_all() {
    oc_has_set openclash_src && return 1
-   [ "$OC_RANGES_INST1_START" = 1 ] || oc_inst_up 1 || { [ -z "$(oc_cidrs 1)" ] && [ -n "$(oc_core_pids 1)" ]; }
+   [ "$OC_RANGES_INST1_START" = 1 ] || oc_inst_up 1 || \
+      { [ -z "$(oc_cidrs 1)" ] && [ ! -e /tmp/lock/openclash.stopped ] && [ -n "$(oc_core_pids 1)" ]; }
 }
 
 # what the live source sets of the up instances but 1 hold, one element per line
