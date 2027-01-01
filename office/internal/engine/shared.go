@@ -344,8 +344,9 @@ func (e *Engine) takeBack(id string) {
 // SetOfficeAccess succeeds only when the list was read back, an empty list allows less than any
 // other, and a later try for the stored one leaves one of these two, because it is one step.
 type access struct {
-	wake chan struct{}
-	next time.Time // when the stored list is set again, whatever is known; keepAccess only
+	wake   chan struct{}
+	failed int       // how often that did not work, one after the other; keepAccess only
+	next   time.Time // when the stored list is set again, whatever is known; keepAccess only
 
 	mu      sync.Mutex
 	known   bool  // the stored list is in force, or an empty one
@@ -435,16 +436,27 @@ func (e *Engine) keepAccess() time.Duration {
 	stored := func() {
 		err := set(e.Store.Get().Access.Rules)
 		if err == nil {
+			e.access.failed = 0
 			e.access.set(true, false, nil)
 			return
 		}
 		e.Logger.Error("the stored office allow-list could not be set", "error", e.scrub(err.Error()))
-		if e.access.inForce() || e.ctx.Err() != nil { // it is empty, or it is the stored one after all
+		if e.ctx.Err() != nil {
 			return
 		}
+		// What was set is probably still there. But something outside may have changed it, so after some
+		// failures in a row nobody knows.
+		before := e.access.inForce()
+		if e.access.failed++; before && e.access.failed < unreadAfter {
+			e.access.next = time.Now().Add(min(sureAfter, e.CheckEvery))
+			return
+		}
+		e.access.failed = 0
 		if no := set(nil); no != nil {
 			e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(no.Error()))
-			e.access.set(false, false, err)
+			if e.access.set(false, false, err); before {
+				e.closeAll()
+			}
 			return
 		}
 		e.Logger.Warn("nobody reaches the office until the stored allow-list can be set; the internet is not affected")

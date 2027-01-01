@@ -2375,12 +2375,12 @@ func TestUnknownAllowListHoldsAnOpening(t *testing.T) {
 func TestJobsDoNotHideABrokenCore(t *testing.T) {
 	r := open(t, t.TempDir(), false)
 	r.e.CheckEvery = 100 * time.Millisecond
+	r.router.Before = nil
 	if err := r.e.Start(); err != nil {
 		t.Fatal(err)
 	}
 	id := r.create("Alex", false)
 	n := r.st.Get().Engineers[id].Alloc.Instance
-	r.router.Before = nil
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for range 4 {

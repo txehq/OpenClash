@@ -134,7 +134,9 @@ The portal's own section is [below](#portal).
   - A look that gets no answer is repeated after five seconds. After three in a row without one, an
     open network is closed: nobody knows then what it allows.
   - The page shows it while it lasts, and the 90-day log has what was done.
-- The allow-list is set again every minute, in case something outside has changed it.
+- The allow-list is set again every minute, in case something outside has changed it. One failure
+  changes nothing. After three in a row nobody knows which list is in force, and it goes on as after
+  a change that failed (below).
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
   to bring them back every minute until it works. A failed reload alone is not such a case.
 - The office allow-list: when the daemon starts, or after a change that failed, it sets the stored

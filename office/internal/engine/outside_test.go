@@ -340,3 +340,92 @@ func TestOutsideRepairNeedsTheCheckedCore(t *testing.T) {
 	eventually(t, "no fault", func() bool { return r.st.Get().Engineers[id].Fault == "" })
 	r.consistent()
 }
+
+// The allow-list cannot be set again. Something outside may have put in another one, so after the
+// third failure it is emptied, and when not even that works everyone is blocked.
+func TestOutsideAllowListThatCannotBeSet(t *testing.T) {
+	for _, emptied := range []bool{true, false} {
+		t.Run(map[bool]string{true: "emptied", false: "not even emptied"}[emptied], func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				r := open(t, dir, false)
+				var left atomic.Int32
+				var stored atomic.Value
+				stored.Store(0)
+				r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+					if call == "Network.SetOfficeAccess" && left.Load() > 0 {
+						if left.Add(-1); !emptied || stored.Swap(stored.Load().(int)+1).(int) < 3 {
+							return errors.New("nft does not answer")
+						}
+					}
+					return land(ctx)
+				}
+				if err := r.e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				list := []backend.AccessRule{{Address: "192.0.2.9", Protocol: "tcp", Port: 443}}
+				op, err := r.e.SetOfficeAccess("admin", store.OfficeAccess{Rules: list})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.want(op, store.Done)
+				id := r.create("Alex", false)
+				other := append(slices.Clone(list), backend.AccessRule{Address: "192.0.2.77", Protocol: "tcp", Port: 22})
+				r.net(id, func(w *fake.World, _ string) { w.Access = other })
+				left.Store(2) // twice is no reason to take anything away
+				time.Sleep(3 * time.Minute)
+				if slices.Contains(r.calls(), r.call("Gate.Close", id)) || !r.e.AccessInForce() {
+					t.Error("two failures had an effect")
+				}
+				r.net(id, func(w *fake.World, _ string) { w.Access = other })
+				stored.Store(0)
+				left.Store(1000)
+				time.Sleep(100 * time.Second)
+				a, _ := r.netNow(id)
+				var now []backend.AccessRule
+				r.router.Edit(func(w *fake.World) { now = w.Access })
+				if emptied && (a != backend.Open || len(now) > 1) || !emptied && a == backend.Open || !emptied && r.e.AccessInForce() {
+					t.Errorf("%v with the list %v, in force: %v", a, now, r.e.AccessInForce())
+				}
+				left.Store(0)
+				time.Sleep(3 * time.Minute)
+				if a, _ := r.netNow(id); a != backend.Open || !r.e.AccessInForce() {
+					t.Errorf("afterwards: %v", a)
+				}
+				r.close()
+			})
+		})
+	}
+}
+
+// A repair that takes longer than the time between two looks, and fails, is followed by a pause.
+func TestOutsideSlowRepairLeavesRoom(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		r := open(t, dir, false)
+		var slow atomic.Bool
+		r.router.Before = func(ctx context.Context, c string, _ int) error {
+			if c == "Network.Ensure" && slow.Load() {
+				time.Sleep(70 * time.Second)
+				return errors.New("no")
+			}
+			return nil
+		}
+		if err := r.e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		id := r.create("Alex", false)
+		r.want(r.do(id, "stop"), store.Done)
+		slow.Store(true)
+		r.net(id, func(w *fake.World, c string) { delete(w.Nets, c) })
+		time.Sleep(90 * time.Second)
+		op := r.do(id, "follow_on")
+		time.Sleep(150 * time.Second)
+		if s := r.st.Get().Ops[op].State; s == store.Running {
+			t.Error("the change still waits for the repairs")
+		}
+		slow.Store(false)
+		time.Sleep(80 * time.Second)
+		r.close()
+	})
+}

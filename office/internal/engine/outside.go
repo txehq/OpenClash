@@ -83,7 +83,9 @@ func (w *worker) guard() {
 // lookOutside is the worker's part: less than was decided, and an open network nobody can read.
 func (w *worker) lookOutside(ctx context.Context, p *store.Engineer) {
 	e := w.e
-	w.look = time.Now().Add(e.CheckEvery)
+	// from the end on: a repair can take long, and jobs must have room between two of them
+	pause := e.CheckEvery
+	defer func() { w.look = time.Now().Add(pause) }()
 	epoch, want, done := w.gate.last()
 	open := want == backend.Open
 	// under numbers that are only reserved there is nothing of ours, and until an open network was
@@ -116,7 +118,7 @@ func (w *worker) lookOutside(ctx context.Context, p *store.Engineer) {
 	case less: // the next try, or the operation that goes on, does it
 	case err != nil:
 		if w.unread++; w.unread < unreadAfter {
-			w.look = time.Now().Add(min(sureAfter, e.CheckEvery))
+			pause = min(sureAfter, e.CheckEvery)
 			return
 		}
 		if w.unread = 0; open {
