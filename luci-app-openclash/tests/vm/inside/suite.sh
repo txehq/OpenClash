@@ -89,6 +89,9 @@ part_release() {
    if grep -q '^rc=0$' <<< "$out" && grep -q '^DONE fails=0$' <<< "$out" && [ "$(count '^PASS' "$out")" -ge 14 ]; then
       result PASS updater-source "$(count '^PASS' "$out") PASS, 0 FAIL"
    else result FAIL updater-source "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL, $(grep '^DONE' <<< "$out")"; fi
+   step one-line-fields ol 120 "sh -c 'sh /root/rel-tests/release/one-line-fields.sh; echo rc=\$?'"; out=$OUT
+   if grep -q '^rc=0$' <<< "$out" && [ "$(count '^PASS' "$out")" = 7 ]; then result PASS one-line-fields "7 PASS, 0 FAIL"
+   else result FAIL one-line-fields "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL"; fi
    step server-names sn 120 "sh -c 'sh /root/rel-tests/release/server-names.sh; echo rc=\$?'"; out=$OUT
    if grep -q '^rc=0$' <<< "$out" && [ "$(count '^PASS' "$out")" = 5 ]; then result PASS server-names "5 PASS, 0 FAIL"
    else result FAIL server-names "$(count '^PASS' "$out") PASS, $(count '^FAIL' "$out") FAIL"; fi

@@ -54,7 +54,7 @@ echo "parts done in $(( $(date +%s) - start )) s: a=$ra b=$rb c=$rc apk=$rapk"
 EXPECT="a-release:boot a-release:stock-version-scheme-reported a-release:stock-updater-source-red a-release:rollout
 a-release:installed-version a-release:version-scheme a-release:updater-source a-release:server-names a-release:plain-profile a-release:dashboard-metacubexd
 a-release:dashboard-zashboard b-suite:hot-install b-suite:multi-instance c-catchall:hot-install c-catchall:run-catchall
-apk:apk-version-scheme"
+a-release:one-line-fields apk:apk-version-scheme"
 fails=0
 {
    for e in $EXPECT; do

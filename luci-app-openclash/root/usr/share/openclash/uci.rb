@@ -47,7 +47,7 @@ module UCI
     list = []
     current = nil
     lines_of(text).each do |line|
-      if line =~ /^config\s+(\S+)/
+      if line =~ /\Aconfig\s+(\S+)/
         current = { :type => $1, :lines => [line] }
         list << current
       elsif current
@@ -64,41 +64,51 @@ module UCI
   def lines_of(text)
     result = []
     pending = nil
+    open = nil
     text.to_s.each_line do |line|
+      open = open_quote?(open.to_s + line)
       if pending
         pending << line
-        next if open_quote?(pending)
-        result << pending
-        pending = nil
-      elsif open_quote?(line)
-        pending = line
+      elsif open
+        pending = line.dup
       else
         result << line
+      end
+      if pending && open.nil?
+        result << pending
+        pending = nil
       end
     end
     result << pending if pending
     result
   end
 
-  # Returns the quote character of an unterminated quoted value, otherwise nil
+  # Returns the quote character of an unterminated quoted value, otherwise nil. As uci reads it:
+  # a backslash is an ordinary character between single quotes (TXE-13768).
   def open_quote?(text)
     return nil unless text.include?(QUOTE) || text.include?('"')
-    quote = nil
-    index = 0
-    while index < text.length
-      char = text[index, 1]
-      if char == BACKSLASH
-        index += 2
-      else
-        if quote.nil?
-          quote = char if char == QUOTE || char == '"'
-        elsif char == quote
-          quote = nil
-        end
-        index += 1
-      end
-    end
-    quote
+    text.b.gsub(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/m, '')[/['"]/]
+  end
+
+  # Options of a section that may hold several lines, a certificate or a key
+  MULTILINE = %w[certificate private_key ca cert key tls_auth tls_crypt tls_crypt_v2 other_parameters].freeze
+
+  # An option or list line for a value that comes from a configuration file (TXE-13768). Between
+  # single quotes uci takes everything as it is, a single quote is written as '\''. The line
+  # breaks of a value that has one line become a space.
+  def value_line(kind, option, value)
+    text = MULTILINE.include?(option) ? plain_text(value) : one_line(value)
+    "\t#{kind} #{option} '#{text.gsub(QUOTE) { QUOTE + BACKSLASH + QUOTE + QUOTE }}'"
+  end
+
+  # A NUL would end the line for uci, before the closing quote
+  def plain_text(value)
+    value.to_s.dup.force_encoding('UTF-8').scrub('').delete(0.chr)
+  end
+
+  def one_line(value)
+    text = plain_text(value)
+    text.match?(/[\r\n]/) ? text.gsub(/\s*[\r\n]\s*/, ' ').strip : text
   end
 
   # Quotes the value of an option/list line, because uci import rejects bare values
@@ -132,7 +142,7 @@ module UCI
   # Returns the value of "option config" of a section, or nil when unset
   def section_config(section)
     section[:lines].each do |line|
-      return unquote($1) if line =~ /^\s*option\s+config\s+(.+?)\s*$/
+      return unquote($1) if line =~ /\A\s*option\s+config\s+(.+?)\s*\z/m
     end
     nil
   end
@@ -209,7 +219,7 @@ module UCI
   def canonical_section(lines)
     head = terminated(lines.first.to_s)
     body = (lines[1..-1] || []).map { |line| terminated(line) }.each_with_index.sort_by do |line, index|
-      option = line =~ /^\s*(?:option|list)\s+(\S+)/ ? $1 : ''
+      option = line =~ /\A\s*(?:option|list)\s+(\S+)/ ? $1 : ''
       [option == 'name' ? '' : option, index]
     end
     head + body.map { |line, _| line }.join
@@ -217,37 +227,6 @@ module UCI
 
   def terminated(line)
     line.empty? || line.end_with?("\n") ? line : line + "\n"
-  end
-
-  # The get scripts collect `option name="value"` lines (the syntax of the uci command line),
-  # while a package file rejects them with "invalid character in name field". The conversion
-  # runs line by line on purpose, a pattern that spans lines would backtrack over the whole
-  # file once per line.
-  def file_format(text)
-    text.each_line.map do |line|
-      parts = file_format_parts(line)
-      next line if parts.nil?
-      indent, kind, name, value = parts
-      ending = line[/\r?\n\z/].to_s
-      quoted =
-        if !value.include?("'")
-          "'#{value}'"
-        elsif !value.include?('"')
-          "\"#{value}\""
-        else
-          "'#{value.gsub(/['\\]/) { |char| '\\' + char }}'"
-        end
-      "#{indent}#{kind} #{name} #{quoted}#{ending}"
-    end.join
-  end
-
-  # [indent, kind, name, value] of a `option name=value` line, nil when the line is not
-  # written in the command line syntax
-  def file_format_parts(line)
-    return nil unless line =~ /\A([ \t]*)(option|list)[ \t]+([^=\s"']+)=(.*?)[ \t]*\r?\n?\z/
-    value = $4
-    value = value[1..-2] if value.length > 1 && value.start_with?('"') && value.end_with?('"')
-    [$1, $2, $3, value]
   end
 
   # Writes `text` as the whole content of package `pkg` with one `uci import` call, nil on
@@ -260,8 +239,7 @@ module UCI
     backup = "#{path}.bak"
     # uci reports "I/O error" instead of creating the package when the directory is missing
     system('mkdir', '-p', dir) unless File.directory?(dir)
-    body = file_format(text)
-    body = canonical(body) if order
+    body = order ? canonical(text) : text
     File.open(tmp, 'w') { |file| file.write(body) }
     # flush pending changes first, otherwise a stale delta would be applied over the new file
     system('uci', '-c', dir, 'commit', pkg, :err => File::NULL, :out => File::NULL)
@@ -324,12 +302,11 @@ module UCI
   def value_of(raw)
     text = raw.to_s.sub(/\s+\z/, '')
     return '' if text.empty?
-    quote = text[0, 1]
-    if text.length > 1 && (quote == QUOTE || quote == '"') && text[-1, 1] == quote
-      decode(text[1..-2])
-    else
-      decode(text.sub(/\s+#.*\z/m, ''))
-    end
+    return decode(text.sub(/\s+#.*\z/m, '')) unless text.start_with?(QUOTE, '"')
+    # one value may be several quoted parts, 'it'\''s' is it's
+    text.scan(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)|([^'"\\]+)/m).map do |single, double, char, bare|
+      char || decode(single || double || bare)
+    end.join
   end
 
   def decode(text)
@@ -400,7 +377,7 @@ module UCI
     nodes.each do |node|
       next if !enabled?(node) || !own_section?(node, config_name)
       next unless (node['groups'] || []).any? { |pattern| matched?(pattern, name) }
-      members << "      - \"#{node['name']}\""
+      members << "      - \"#{escape_yaml(node['name'])}\""
     end
     members
   end
@@ -650,9 +627,9 @@ module UCI
     lines = []
     unless text.empty?
       body = Psych.dump(text).sub(/\A---\s*\n/, '').split("\n").reject(&:empty?)
-      lines << "\toption other_parameters '#{body.map { |line| "    #{line}" }.join("\n")}'"
+      lines << value_line('option', 'other_parameters', body.map { |line| "    #{line}" }.join("\n"))
     end
-    lines << "\toption other_blocks '#{blocked.join(' ')}'" unless blocked.empty?
+    lines << value_line('option', 'other_blocks', blocked.join(' ')) unless blocked.empty?
     lines
   end
 
@@ -861,7 +838,7 @@ module UCI
     other_parameters = opt(section, 'other_parameters')
 
     out = []
-    head = "  - name: \"#{name}\"\n    type: #{type}\n"
+    head = "  - name: \"#{escape_yaml(name)}\"\n    type: #{type}\n"
     tail = ''
 
     # every node starts with the rows of the shared table, the case below adds the two blocks
@@ -972,7 +949,7 @@ module UCI
   # apply: [option, yaml path, kind, presence guard, node types, fixed value].
   #   option uci option name, it has to exist in the lua form of the pages
   #   path   key path inside the configuration ("smux.enabled" for a nested key)
-  #   kind   :string quotes, :bare writes unchanged, :list writes one `list` line per item,
+  #   kind   :string and :bare write the value, :list writes one `list` line per item,
   #          :headers writes one `key: value` item per key of a map, :fixed the row value,
   #          :mapped the mapped value, :bool_string an off/on string read as a boolean
   #   guard  key path that has to be present, nil when unconditional
@@ -1321,24 +1298,22 @@ module UCI
       next if value.nil? && kind != :fixed
       case kind
       when :fixed
-        lines << "\toption #{option} '#{fixed}'"
+        lines << value_line('option', option, fixed)
       when :mapped
         mapped = fixed[value.to_s]
-        lines << "\toption #{option} '#{mapped}'" if mapped
+        lines << value_line('option', option, mapped) if mapped
       when :bool_string
-        lines << "\toption #{option} '#{value == true ? 'on' : (value == false ? 'off' : value)}'"
-      when :bare
-        lines << "\toption #{option} #{value}"
+        lines << value_line('option', option, value == true ? 'on' : (value == false ? 'off' : value))
       when :list
-        (value.is_a?(Array) ? value : [value]).each { |item| lines << "\tlist #{option} '#{item}'" }
+        (value.is_a?(Array) ? value : [value]).each { |item| lines << value_line('list', option, item) }
       when :header_lists
         (value.is_a?(Hash) ? value : {}).each do |key, items|
-          Array(items).each { |item| lines << "\tlist #{option} '#{key}: #{item}'" }
+          Array(items).each { |item| lines << value_line('list', option, "#{key}: #{item}") }
         end
       when :headers
-        value.each { |key, item| lines << "\tlist #{option} '#{key}: #{item}'" }
+        value.each { |key, item| lines << value_line('list', option, "#{key}: #{item}") }
       else
-        lines << "\toption #{option} '#{value}'"
+        lines << value_line('option', option, value)
       end
     end
     lines
@@ -1498,7 +1473,7 @@ module UCI
     lines = []
     groups.each do |group|
       next unless group.is_a?(Hash) && group['name'] && group[key].is_a?(Array)
-      lines << "\tlist groups '^#{group['name']}$'" if group[key].include?(name)
+      lines << value_line('list', 'groups', "^#{one_line(group['name'])}$") if group[key].include?(name)
     end
     lines
   end
@@ -1507,10 +1482,10 @@ module UCI
     type = provider['type'].to_s
     YAML.LOG("Start Getting【#{config_name} - #{type} - #{name}】Proxy-provider Setting...")
     lines = ["config proxy_providers", "\toption enabled '1'", "\toption manual '0'",
-             "\toption config '#{config_name}'", "\toption name '#{name}'", "\toption type '#{type}'"]
+             value_line('option', 'config', config_name), value_line('option', 'name', name), value_line('option', 'type', type)]
     lines.concat(field_lines(provider, GET_PROVIDER_FIELDS))
     # an http provider keeps its file below the provider directory of the plugin
-    lines << "\toption path '#{type == 'http' ? "./proxy_provider/#{name}.yaml" : provider['path']}'" if path_present?(provider, 'path')
+    lines << value_line('option', 'path', type == 'http' ? "./proxy_provider/#{one_line(name)}.yaml" : provider['path']) if path_present?(provider, 'path')
     lines.concat(membership_lines(name, groups, 'use'))
     lines
   end
@@ -1519,7 +1494,7 @@ module UCI
     name = node['name']
     YAML.LOG("Start Getting【#{config_name} - #{node['type']} - #{name}】Proxy Setting...")
     lines = ["config proxies", "\toption enabled '1'", "\toption manual '0'",
-             "\toption config '#{config_name}'", "\toption name '#{name}'"]
+             value_line('option', 'config', config_name), value_line('option', 'name', name)]
     lines.concat(field_lines(node, GET_NODE_FIELDS))
     lines.concat(other_parameters_lines(node))
     lines.concat(membership_lines(name, groups, 'proxies'))
@@ -1530,12 +1505,12 @@ module UCI
     name = group['name'].to_s
     type = group['type'].to_s
     YAML.LOG("Start Getting【#{config_name} - #{type} - #{name}】Group Setting...")
-    lines = ["config proxy_groups", "\toption name '#{name}'", "\toption type '#{type}'",
-             "\toption enabled '1'", "\toption config '#{config_name}'", "\toption old_name '#{name}'"]
+    lines = ["config proxy_groups", value_line('option', 'name', name), value_line('option', 'type', type),
+             "\toption enabled '1'", value_line('option', 'config', config_name), value_line('option', 'old_name', name)]
     lines.concat(field_lines(group, GET_GROUP_FIELDS))
     members = group['proxies'].is_a?(Array) ? group['proxies'] : []
     members.each do |member|
-      lines << "\tlist other_group '^#{member}$'" if names.include?(member)
+      lines << value_line('list', 'other_group', "^#{one_line(member)}$") if names.include?(member)
     end
     lines
   end
