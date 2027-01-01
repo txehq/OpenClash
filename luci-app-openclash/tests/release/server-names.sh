@@ -105,8 +105,10 @@ config openclash 'after'
 E
 got=$(
    . /usr/share/openclash/uci.sh
+   # shellcheck disable=SC2034 # read by config_load
    UCI_CONFIG_DIR=$D/uci
    config_load names
+   v=""
    count() { echo "$1"; }
    config_foreach count
    config_get v config note; echo "$v"
