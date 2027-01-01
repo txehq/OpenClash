@@ -1,6 +1,7 @@
 package numbering
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -112,6 +113,24 @@ func TestLegacyInstanceRangesAreSkipped(t *testing.T) {
 		if a.FakeIP.Overlaps(pfx("198.19.0.0/19")) {
 			t.Errorf("slot %d got %s", a.Slot, a.FakeIP)
 		}
+	}
+}
+
+// An instance 2 that is made later takes a range that was given out before.
+func TestLaterFakeIPClashIsReported(t *testing.T) {
+	c := config.Default()
+	c.MaxEngineers = 5
+	taken := fill(t, c, live.Snapshot{}, 1)
+	snap := live.Snapshot{Instances: []live.Instance{{Number: 2, FakeIP: pfx("198.19.0.0/19")}, {Number: 11, FakeIP: taken[1].FakeIP}}}
+	got := fmt.Sprint(Check(c, snap, taken))
+	for _, a := range taken {
+		if !strings.Contains(got, fmt.Sprintf("%s of instance %d overlaps 198.19.0.0/19", a.FakeIP, a.Instance)) {
+			t.Errorf("slot %d: %s", a.Slot, got)
+		}
+	}
+	c.MaxEngineers = 0 // lowered: who is there is still checked
+	if got := fmt.Sprint(Check(c, snap, taken)); !strings.Contains(got, "of instance 11 overlaps") {
+		t.Errorf("above the limit: %s", got)
 	}
 }
 

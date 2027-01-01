@@ -133,9 +133,11 @@ func Check(c config.Config, snap live.Snapshot, taken []Alloc) []config.Problem 
 	for _, t := range taken {
 		bySlot[t.Slot] = t
 	}
+	for _, t := range taken { // also those above a limit that was lowered
+		out = append(out, checkOwn(t, snap)...)
+	}
 	for slot := 0; slot <= c.MaxEngineers; slot++ {
-		if t, ok := bySlot[slot]; ok {
-			out = append(out, checkOwn(t, snap)...)
+		if _, ok := bySlot[slot]; ok {
 			continue
 		}
 		out = append(out, checkNew(plan(c, slot), snap, taken)...)
@@ -226,12 +228,17 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 	return out
 }
 
-// checkOwn finds something else that took an engineer's VLAN or network later. The
+// checkOwn finds something else that took an engineer's VLAN, network or fake-IP pool later. The
 // engineer's own interface is not a clash.
 func checkOwn(a Alloc, snap live.Snapshot) []config.Problem {
 	var out []config.Problem
+	for _, in := range snap.Instances {
+		if in.Number != a.Instance && in.FakeIP.IsValid() && in.FakeIP.Overlaps(a.FakeIP) {
+			out = append(out, clash(a.Slot, "fakeip_pool", "fake-IP pool %s of instance %d overlaps %s of OpenClash instance %d", a.FakeIP, a.Instance, in.FakeIP, in.Number))
+		}
+	}
 	if a.Slot == 0 {
-		return nil
+		return out
 	}
 	for _, v := range snap.VLANs {
 		if v.ID == a.VLAN && v.Dev != a.Iface {

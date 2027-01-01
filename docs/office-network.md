@@ -92,7 +92,9 @@ have undone the earlier ones.
   rules are taken from it. Listeners, controller, DNS, TUN, providers with local paths and
   scripts are replaced or refused. A failed refresh keeps the last working profile and warns.
 - The real exit address is checked before a network is opened, after a reboot too. There the check
-  is repeated every minute until it passes.
+  is repeated every minute until it passes. A restart of the daemon therefore cuts every engineer
+  off for the seconds this takes.
+- No network is opened before the stored office allow-list is known to be in force.
 - Company rules come first, then personal rules, then the profile's. In a list the first match
   wins, in the order shown.
 - Rule types are `domain`, `domain_suffix` (the name and everything below it) and `ip_cidr`

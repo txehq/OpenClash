@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -646,7 +647,7 @@ func TestPersonalRangesMayNotCoverOurNetworks(t *testing.T) {
 	r := open(t, t.TempDir(), true)
 	id := r.create("Alex", false)
 	r.live.Addrs = []netip.Addr{netip.MustParseAddr("203.0.113.7")}
-	for _, v := range []string{"192.168.1.0/24", "10.40.1.0/24", "198.19.0.0/24", "203.0.113.0/24", "127.0.0.1"} {
+	for _, v := range []string{"192.168.77.0/24", "10.40.1.0/24", "198.19.0.0/24", "203.0.113.0/24", "127.0.0.1"} {
 		_, err := r.e.SetPersonal(id, 0, []rules.Rule{{Type: rules.IPCIDR, Value: v, Target: rules.Direct}}, false)
 		wantCode(t, err, "invalid_rule")
 	}
@@ -1095,5 +1096,237 @@ func TestFailedBlockIsRepeatedAfterARestart(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(4 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("never: %s", what)
+		}
+	}
+}
+
+// breakDisk makes every write of the state fail until the returned function is called.
+func breakDisk(t *testing.T, dir string) func() {
+	t.Helper()
+	p := filepath.Join(dir, "state", "state.json.tmp")
+	if err := os.MkdirAll(filepath.Join(p, "x"), 0o700); err != nil {
+		t.Error(err)
+	}
+	return func() { _ = os.RemoveAll(p) }
+}
+
+func TestReconcileBlocksFirst(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.create("Alex", false)
+	r.close()
+	r = open(t, dir, false)
+	var mu sync.Mutex
+	var calls []string
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, call)
+		return nil
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.idle()
+	mu.Lock()
+	defer mu.Unlock()
+	block, begin := slices.Index(calls, "Network.Block"), slices.Index(calls, "Instances.Start")
+	if block < 0 || begin < 0 || block > begin {
+		t.Errorf("the instance is rebuilt behind an open network: %v", calls)
+	}
+}
+
+// The network is open and then that cannot be written: it is closed again, and the
+// operation ends as failed once the disk works.
+func TestBrokenDiskLeavesNothingOpen(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	id := r.create("Alex", false)
+	r.want(r.do(id, "suspend"), store.Done)
+	var repair func()
+	broken := make(chan struct{})
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Network.Open" {
+			once.Do(func() { repair = breakDisk(t, dir); close(broken) })
+		}
+		return nil
+	}
+	op := r.do(id, "resume")
+	<-broken
+	time.Sleep(100 * time.Millisecond)
+	if r.openNet(id) {
+		t.Error("recorded as suspended, and the network is open")
+	}
+	repair()
+	r.want(op, store.Failed)
+	if l := entries(t, r); l[0].Result != store.Failed && l[len(l)-1].Result != store.Failed {
+		t.Errorf("the log does not say that it failed: %+v", l)
+	}
+	if _, err := r.e.Retry(id, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Done)
+	r.consistent()
+}
+
+// Company rules are stored only when every step is known to have been done.
+func TestCompanyRulesNeedEveryStep(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	a := r.create("Alex", false)
+	r.create("Blake", false)
+	lost, goOn := make(chan func(), 1), make(chan struct{})
+	var once sync.Once
+	n := r.st.Get().Engineers[a].Alloc.Instance
+	r.router.Before = func(_ context.Context, call string, i int) error {
+		if call != "Rules.Apply" {
+			return nil
+		}
+		if i == n {
+			once.Do(func() {
+				for running := 0; running < 2; time.Sleep(time.Millisecond) {
+					running = 0
+					for _, o := range r.st.Get().Ops {
+						for _, st := range o.Steps {
+							if o.State == store.Running && st.State == store.Running {
+								running++
+							}
+						}
+					}
+				}
+				lost <- breakDisk(t, dir)
+			})
+			return nil
+		}
+		<-goOn
+		return nil
+	}
+	op, err := r.e.SetCompanyRules("admin", 0, rule("one.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repair := <-lost
+	time.Sleep(100 * time.Millisecond) // the first engineer's step cannot be written
+	repair()
+	close(goOn)
+	o := r.wait(op)
+	if o.State != store.Failed || r.st.Get().Company.Rev != 0 {
+		t.Errorf("revision %d, %+v", r.st.Get().Company.Rev, o)
+	}
+	r.consistent()
+}
+
+func TestNothingOpensWithoutTheAllowList(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.close()
+	r = open(t, dir, false)
+	r.e.RetryEvery = 20 * time.Millisecond
+	r.fail("Network.SetOfficeAccess", "nft does not answer")
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a fault", func() bool { return r.st.Get().Engineers[id].Fault != "" })
+	if r.openNet(id) {
+		t.Error("the network is open and nobody knows the allow-list in force")
+	}
+	r.fail("Network.SetOfficeAccess", "")
+	eventually(t, "open again", func() bool { return r.openNet(id) })
+}
+
+// Neither the new allow-list nor the old one nor an empty one can be set.
+func TestUnknownAllowListClosesEverything(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	id := r.create("Alex", false)
+	r.fail("Network.SetOfficeAccess", "nft does not answer")
+	op, err := r.e.SetOfficeAccess("admin", store.OfficeAccess{Rules: []backend.AccessRule{{Address: "192.0.2.10", Protocol: "tcp", Port: 443}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Failed)
+	eventually(t, "closed", func() bool { return !r.openNet(id) && r.st.Get().Engineers[id].Fault != "" })
+	r.fail("Network.SetOfficeAccess", "")
+	eventually(t, "open again", func() bool { return r.openNet(id) })
+}
+
+// Someone changes the company rules before the reconciliation after a reboot begins.
+func TestBusyStartIsReconciledLater(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.close()
+	r = open(t, dir, false)
+	r.e.RetryEvery = 20 * time.Millisecond
+	r.router.Edit(func(w *fake.World) { w.Nets = nil })
+	started, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		switch call {
+		case "Network.SetOfficeAccess":
+			<-started
+		case "Rules.Apply":
+			once.Do(func() { close(started); <-goOn })
+		}
+		return nil
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.e.SetCompanyRules("admin", 0, rule("one.example.com")); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	time.Sleep(50 * time.Millisecond)
+	close(goOn)
+	eventually(t, "the network is back", func() bool { return r.openNet(id) })
+}
+
+func TestCompanyRollbackWithUnreadableRules(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	a, b := r.create("Alex", false), r.create("Blake", false)
+	n := r.st.Get().Engineers[b].Alloc.Instance
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, i int) (err error) {
+		if call == "Rules.Apply" && i == n {
+			once.Do(func() {
+				eventually(t, "the other one is done", func() bool {
+					for _, o := range r.st.Get().Ops {
+						for _, st := range o.Steps {
+							if st.Name == "apply:"+a && st.State == store.Done {
+								return true
+							}
+						}
+					}
+					return false
+				})
+				if e := os.WriteFile(filepath.Join(dir, "state", "rules", a+".json"), []byte("{broken"), 0o600); e != nil {
+					t.Error(e)
+				}
+				err = &backend.Error{Message: "read-back differs"}
+			})
+		}
+		return err
+	}
+	op, err := r.e.SetCompanyRules("admin", 0, rule("one.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(op, store.Failed)
+	if r.openNet(a) || r.st.Get().Engineers[a].Fault == "" {
+		t.Error("withdrawn company rules stay in force on an open network")
 	}
 }

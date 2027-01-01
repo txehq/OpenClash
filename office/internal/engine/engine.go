@@ -74,6 +74,7 @@ type Engine struct {
 	locks  locks
 	heavy  chan struct{}
 	access sync.Mutex // held from setting an office allow-list until it is the stored one
+	known  bool       // the stored allow-list is in force; guarded by access
 
 	// RetryEvery is the pause before a failed reconciliation runs again.
 	RetryEvery time.Duration
@@ -128,10 +129,7 @@ func (e *Engine) Start() error {
 		if e.ctx.Err() != nil || len(e.Backends.Missing()) > 0 {
 			return
 		}
-		e.access.Lock()
-		err := e.storedAccess(e.ctx)
-		e.access.Unlock()
-		if err != nil {
+		if err := e.ensureAccess(e.ctx); err != nil { // open_network tries again
 			e.Logger.Error("the office allow-list could not be set", "error", e.scrub(err.Error()))
 		}
 		for id, eng := range e.Store.Get().Engineers {
@@ -143,7 +141,12 @@ func (e *Engine) Start() error {
 				continue
 			}
 			if _, err := e.Begin(id, kind, "system", nil); err != nil {
-				e.Logger.Warn("not reconciled", "engineer", id, "reason", err.Error())
+				e.Logger.Warn("not reconciled yet", "engineer", id, "reason", err.Error())
+				if kind == "reconcile" {
+					e.reconcileLater(id, true)
+				} else {
+					e.blockLater(id, e.RetryEvery)
+				}
 			}
 		}
 	}()
@@ -151,8 +154,9 @@ func (e *Engine) Start() error {
 }
 
 // reconcileLater repeats a failed reconciliation: after a reboot the internet connection may
-// come up later than this service. It gives way to anything else that happened meanwhile.
-func (e *Engine) reconcileLater(engineer string) {
+// come up later than this service. It gives way to anything else that happened meanwhile,
+// unless the first one did not even begin.
+func (e *Engine) reconcileLater(engineer string, first bool) {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
@@ -163,7 +167,7 @@ func (e *Engine) reconcileLater(engineer string) {
 				return
 			}
 			p := eng(e, engineer)
-			if p == nil || p.State != store.Online || !strings.HasPrefix(p.Fault, "reconcile ") {
+			if p == nil || p.State != store.Online || !first && !strings.HasPrefix(p.Fault, "reconcile ") {
 				return
 			}
 			_, err := e.Begin(engineer, "reconcile", "system", nil)
@@ -262,7 +266,7 @@ var kinds = map[string]kind{
 	"reload": {from: []string{store.Online}, serves: true,
 		steps: []string{"refresh_profile", "block", "reload_instance", "apply_rules", "follow", "check_exit", "open_network"}},
 	"reconcile": {from: []string{store.Online}, serves: true, quiet: true,
-		steps: []string{"create_network", "start_instance", "apply_rules", "follow", "check_exit", "open_network"}},
+		steps: []string{"create_network", "block", "start_instance", "apply_rules", "follow", "check_exit", "open_network"}},
 	"keep_blocked": {from: []string{store.Stopped, store.Suspended}, quiet: true,
 		steps: []string{"create_network", "block"}},
 	"stop": {from: []string{store.Online}, during: store.Stopped, takesOver: true,
@@ -403,7 +407,7 @@ func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) e
 			o.State, o.Ended = store.Failed, e.Now().UTC()
 			if !kinds[o.Kind].quiet {
 				cut = append(cut, officelog.Entry{Who: eng.Name, WhoID: eng.ID, By: o.By, Action: o.Kind,
-					Result: store.Failed, Key: fmt.Sprintf("%s/%d", o.ID, o.Attempt)})
+					Result: store.Failed, Key: fmt.Sprintf("%s/%d/%s", o.ID, o.Attempt, store.Failed)})
 			}
 			for i := range o.Steps {
 				if o.Steps[i].State == store.Running {
@@ -514,24 +518,63 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 	return last.ID, nil
 }
 
-// updateOp changes a running operation. It reports false when the operation no longer
-// runs, because another took over.
-func (e *Engine) updateOp(id string, fn func(*store.State, *store.Op)) bool {
-	gone := errors.New("gone")
+// errGone: the operation no longer runs, because another took over.
+var errGone = errors.New("the operation does not run any more")
+
+// updateOp changes a running operation. It returns errGone, or why the state could not be
+// written; then nothing has changed.
+func (e *Engine) updateOp(id string, fn func(*store.State, *store.Op)) error {
 	err := e.Store.Update(func(s *store.State) error {
 		op := s.Ops[id]
 		if op == nil || op.State != store.Running {
-			return gone
+			return errGone
 		}
 		fn(s, op)
 		return nil
 	})
-	if err != nil && !errors.Is(err, gone) {
-		// the disk is full or broken: what is on it stays valid, and the step runs again
-		// after a restart
+	if err != nil && !errors.Is(err, errGone) {
+		// the disk is full or broken: what is on it stays valid
 		e.Logger.Error("the state could not be written", "error", e.scrub(err.Error()))
 	}
-	return err == nil
+	return err
+}
+
+// failLater ends an operation whose progress could not be written, as soon as the disk works
+// again. Until then it stays running, and a restart would continue it.
+func (e *Engine) failLater(op *store.Op) {
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		k := kinds[op.Kind]
+		for {
+			select {
+			case <-time.After(e.RetryEvery):
+			case <-e.ctx.Done():
+				return
+			}
+			err := e.finish(op.ID, func(s *store.State, o *store.Op) {
+				o.State = store.Failed
+				if k.blocked {
+					o.State = store.Blocked
+				}
+				at := "its end"
+				for i := range o.Steps {
+					if st := &o.Steps[i]; st.State == store.Running {
+						st.State, st.Message, at = store.Failed, "the state could not be written", st.Name
+					}
+				}
+				if p := s.Engineers[op.Engineer]; p != nil && k.serves && p.State == store.Online {
+					p.Fault = op.Kind + " failed at " + at
+				}
+			})
+			if err == nil && op.Kind == "reconcile" {
+				e.reconcileLater(op.Engineer, false)
+			}
+			if err == nil || errors.Is(err, errGone) {
+				return
+			}
+		}
+	}()
 }
 
 func (e *Engine) scrub(s string) string { return secret.Scrub(s, e.Store.Get().Secrets()...) }
@@ -585,12 +628,20 @@ func (e *Engine) run(id string) {
 			e.closeAfter(k, op.Engineer)
 		}
 	}
+	// unwritten is for a write that failed: err is not nil
+	unwritten := func(err error) {
+		giveUp()
+		if !errors.Is(err, errGone) {
+			e.failLater(op)
+		}
+	}
 	for i, st := range op.Steps {
 		if st.State == store.Done {
 			continue
 		}
-		if !e.updateOp(id, func(_ *store.State, o *store.Op) { o.Steps[i].State = store.Running }) {
-			giveUp()
+		if err := e.updateOp(id, func(_ *store.State, o *store.Op) { o.Steps[i].State = store.Running }); err != nil {
+			touched = touched || !errors.Is(err, errGone)
+			unwritten(err)
 			return
 		}
 		touched = true
@@ -608,7 +659,7 @@ func (e *Engine) run(id string) {
 			if k.during != "" {
 				text += e.cutOff(eng(e, op.Engineer), k.during != store.Stopped)
 			}
-			e.finish(id, func(s *store.State, o *store.Op) {
+			err := e.finish(id, func(s *store.State, o *store.Op) {
 				o.Steps[i].State, o.Steps[i].Message = store.Failed, text
 				o.State = store.Failed
 				if k.blocked {
@@ -618,8 +669,12 @@ func (e *Engine) run(id string) {
 					eng.Fault = op.Kind + " failed at " + st.Name
 				}
 			})
+			if err != nil {
+				unwritten(err)
+				return
+			}
 			if op.Kind == "reconcile" {
-				e.reconcileLater(op.Engineer)
+				e.reconcileLater(op.Engineer, false)
 			}
 			if op.Kind == "keep_blocked" {
 				e.blockLater(op.Engineer, e.RetryEvery)
@@ -627,7 +682,7 @@ func (e *Engine) run(id string) {
 			return
 		}
 		if i == len(op.Steps)-1 {
-			e.finish(id, func(s *store.State, o *store.Op) {
+			err := e.finish(id, func(s *store.State, o *store.Op) {
 				o.Steps[i].State, o.Steps[i].Message, o.State = store.Done, msg, store.Done
 				eng := s.Engineers[op.Engineer]
 				if op.Kind == "delete" {
@@ -647,10 +702,13 @@ func (e *Engine) run(id string) {
 					eng.Fault = ""
 				}
 			})
+			if err != nil {
+				unwritten(err)
+			}
 			return
 		}
-		if !e.updateOp(id, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = store.Done, msg }) {
-			giveUp()
+		if err := e.updateOp(id, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = store.Done, msg }); err != nil {
+			unwritten(err)
 			return
 		}
 	}
@@ -738,11 +796,11 @@ func (e *Engine) closeAfter(k kind, engineer string) {
 
 // finish logs the end of an operation and then writes it. After a crash in between, the
 // last step runs again and the log skips the second entry by its key.
-func (e *Engine) finish(id string, fn func(*store.State, *store.Op)) {
+func (e *Engine) finish(id string, fn func(*store.State, *store.Op)) error {
 	s := e.Store.Get()
 	op := s.Ops[id]
 	if op == nil || op.State != store.Running {
-		return
+		return errGone
 	}
 	// what fn will make of it, for the log, without changing the shared state
 	trial := *op
@@ -755,13 +813,13 @@ func (e *Engine) finish(id string, fn func(*store.State, *store.Op)) {
 	fn(&store.State{Engineers: people, Ops: map[string]*store.Op{}}, &trial)
 	if !kinds[op.Kind].quiet {
 		entry := officelog.Entry{By: op.By, Action: op.Kind, Result: trial.State,
-			Key: fmt.Sprintf("%s/%d", op.ID, op.Attempt)}
+			Key: fmt.Sprintf("%s/%d/%s", op.ID, op.Attempt, trial.State)}
 		if eng := s.Engineers[op.Engineer]; eng != nil {
 			entry.Who, entry.WhoID = eng.Name, eng.ID
 		}
 		e.record(entry)
 	}
-	e.updateOp(id, func(s *store.State, o *store.Op) {
+	return e.updateOp(id, func(s *store.State, o *store.Op) {
 		fn(s, o)
 		o.Ended = e.Now().UTC()
 		o.Company, o.Access, o.Selection = nil, nil, nil
@@ -845,6 +903,9 @@ func (e *Engine) step(ctx context.Context, name, engineer string) (msg string, e
 		}
 		return "", change(func(p *store.Engineer) { p.ExitIP = ip })
 	case "open_network":
+		if err := e.ensureAccess(ctx); err != nil {
+			return "", err
+		}
 		return "", b.Network.Open(ctx, a)
 	case "block":
 		return "", b.Network.Block(ctx, a)

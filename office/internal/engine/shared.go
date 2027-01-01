@@ -88,12 +88,15 @@ func (e *Engine) runShared(op *store.Op) {
 	if op.Kind == officeAccess {
 		e.access.Lock()
 		defer e.access.Unlock()
+		e.known = false
 	}
 	var mu sync.Mutex
 	failed := false
+	fails := func() { mu.Lock(); failed = true; mu.Unlock() }
 	one := func(i int) (ok bool) {
 		name := op.Steps[i].Name
-		if !e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State = store.Running }) {
+		if e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State = store.Running }) != nil {
+			fails() // it did not run, or nobody will know that it did
 			return false
 		}
 		e.Hook("before step " + name)
@@ -105,11 +108,13 @@ func (e *Engine) runShared(op *store.Op) {
 		state := store.Done
 		if err != nil {
 			state, msg = store.Failed, e.explain(err, "operation", op.Kind, "step", name)
-			mu.Lock()
-			failed = true
-			mu.Unlock()
+			fails()
 		}
-		return e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = state, msg }) && err == nil
+		if e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[i].State, o.Steps[i].Message = state, msg }) != nil {
+			fails()
+			return false
+		}
+		return err == nil
 	}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, atOnce)
@@ -135,19 +140,29 @@ func (e *Engine) runShared(op *store.Op) {
 	if e.ctx.Err() != nil {
 		return
 	}
-	if op.Kind == companyRules && failed {
-		e.restoreCompany(op)
+	restore := func() {
+		switch op.Kind {
+		case companyRules:
+			e.restoreCompany(op)
+		case officeAccess:
+			e.restoreAccess()
+		}
+	}
+	if failed {
+		restore()
 		if e.ctx.Err() != nil {
 			return
 		}
 	}
-	if op.Kind == officeAccess && failed {
-		e.restoreAccess()
-	}
-	e.finish(op.ID, func(s *store.State, o *store.Op) {
+	err := e.finish(op.ID, func(s *store.State, o *store.Op) {
 		o.State = store.Done
 		if failed {
 			o.State = store.Failed
+			for i := range o.Steps {
+				if o.Steps[i].State == store.Running {
+					o.Steps[i].State, o.Steps[i].Message = store.Failed, "the state could not be written"
+				}
+			}
 			return
 		}
 		if o.Company != nil {
@@ -157,6 +172,17 @@ func (e *Engine) runShared(op *store.Op) {
 			s.Access = *o.Access
 		}
 	})
+	switch {
+	case err == nil:
+		if op.Kind == officeAccess && !failed {
+			e.known = true
+		}
+	case !errors.Is(err, errGone):
+		if !failed {
+			restore() // what was not stored must not stay in force
+		}
+		e.failLater(op)
+	}
 }
 
 func (e *Engine) sharedStep(op *store.Op, name string) (string, error) {
@@ -251,14 +277,29 @@ func (e *Engine) setFault(engineer, fault string) {
 	}
 }
 
+// ensureAccess makes sure that the stored allow-list is in force. No network is opened
+// before: after a failure or a crash another list may be.
+func (e *Engine) ensureAccess(ctx context.Context) error {
+	e.access.Lock()
+	defer e.access.Unlock()
+	if e.known {
+		return nil
+	}
+	return e.storedAccess(ctx)
+}
+
+// storedAccess sets the stored allow-list. The caller holds access.
 func (e *Engine) storedAccess(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
 	defer cancel()
-	return e.Backends.Network.SetOfficeAccess(ctx, e.Store.Get().Access.Rules)
+	err := e.Backends.Network.SetOfficeAccess(ctx, e.Store.Get().Access.Rules)
+	e.known = err == nil
+	return err
 }
 
 // restoreAccess puts the stored allow-list back after another could not be set. When that
-// fails too nobody knows which one is in force, so it tries to have none.
+// fails too nobody knows which one is in force, so it tries to have none. When not even that
+// works, every network is closed until the stored list can be set.
 func (e *Engine) restoreAccess() {
 	err := e.storedAccess(context.WithoutCancel(e.ctx))
 	if err == nil {
@@ -269,6 +310,14 @@ func (e *Engine) restoreAccess() {
 	defer cancel()
 	if err := e.Backends.Network.SetOfficeAccess(ctx, nil); err != nil {
 		e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(err.Error()))
+		for id, p := range e.Store.Get().Engineers {
+			if p.State != store.Online {
+				continue
+			}
+			if _, err := e.Begin(id, "reconcile", "system", nil); err != nil {
+				e.reconcileLater(id, true)
+			}
+		}
 	}
 }
 
@@ -281,8 +330,13 @@ func (e *Engine) restoreCompany(op *store.Op) {
 			return
 		}
 		if eng := e.Store.Get().Engineers[engineer]; eng != nil && eng.State == store.Online {
-			if personal, err := e.Store.LoadRules(engineer); err == nil {
+			personal, err := e.Store.LoadRules(engineer)
+			if err == nil {
 				e.restore(held, eng, ruleSet(e.Store.Get().Company.Rules, personal.Rules))
+			} else {
+				e.Logger.Error("the personal rules could not be read", "engineer", engineer, "error", e.scrub(err.Error()))
+				e.closeAfter(kind{serves: true}, engineer)
+				e.setFault(engineer, "the rules could not be restored")
 			}
 		}
 		unlock()

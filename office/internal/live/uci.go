@@ -1,6 +1,7 @@
 package live
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -102,6 +103,30 @@ var instanceFile = regexp.MustCompile(`^openclash(?:_([1-9][0-9]*))?$`)
 // instanceMark is luci-app-openclash's mark and route table of instances 1 to 9.
 func instanceMark(n int) uint32 { return uint32(0x162 + n - 1) }
 
+// fakeIPLine finds the key outside comments; the value may be missing or an alias.
+var fakeIPLine = regexp.MustCompile(`(?m)^[^#\n]*?\bfake-ip-range['"]?[ \t]*:[ \t]*['"]?([^\s'"#,}]*)`)
+
+// profileFakeIP is the range a profile names, or luci-app-openclash's default. It is an error
+// when there is more than one answer or none that can be read.
+func profileFakeIP(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	out := ""
+	for _, m := range fakeIPLine.FindAllSubmatch(b, -1) {
+		v := string(m[1])
+		if _, err := netip.ParsePrefix(v); err != nil || out != "" && out != v {
+			return "", errors.New("fake-ip-range is not one plain range")
+		}
+		out = v
+	}
+	if out == "" {
+		out = "198.18.0.1/16"
+	}
+	return out, nil
+}
+
 func readInstances(dir string, snap *Snapshot) error {
 	files, err := os.ReadDir(dir)
 	if err != nil {
@@ -143,7 +168,13 @@ func readInstances(dir string, snap *Snapshot) error {
 			case n <= 9:
 				def = fmt.Sprintf("198.19.%d.1/19", (n-2)*32)
 			}
-			if v := s.Get("fakeip_range", ""); v != "" && v != "0" {
+			switch v := s.Get("fakeip_range", ""); v {
+			case "":
+			case "0":
+				if def, err = profileFakeIP(s.Get("config_path", "")); err != nil {
+					return fmt.Errorf("%s takes its fake-IP range from its profile, where it cannot be read: %w", where, err)
+				}
+			default:
 				def = v
 			}
 			if p, err := netip.ParsePrefix(def); err == nil {

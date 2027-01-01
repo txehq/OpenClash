@@ -43,7 +43,7 @@ config rule
 	option mark '0x100/0xff00'
 	option lookup '77'
 `)
-	write(t, dir, "openclash", "config openclash 'config'\n\toption dns_port '7874'\n\toption fakeip_range '0'\n")
+	write(t, dir, "openclash", "config openclash 'config'\n\toption dns_port '7874'\n")
 	write(t, dir, "openclash_3", "config openclash 'config'\n\toption dns_port '8074'\n\tlist instance_src_cidr '10.40.9.0/24'\n")
 	write(t, dir, "openclash_12", "config openclash 'config'\n\toption fakeip_range '198.19.16.1/21'\n")
 	write(t, dir, "openclash.bak", "not uci at all '")
@@ -77,6 +77,37 @@ config rule
 	write(t, dir, "network", "config interface 'x\n")
 	if err := readUCI(dir, &Snapshot{}); err == nil {
 		t.Error("a file that cannot be read was passed over")
+	}
+}
+
+// fakeip_range 0 means the range of the profile.
+func TestFakeIPRangeOfTheProfile(t *testing.T) {
+	for profile, want := range map[string]string{
+		"dns:\n  enable: true\n  # fake-ip-range: 192.0.2.0/24\n  fake-ip-range: 198.19.8.1/21 # mine\n  fake-ip-range6: fdfe::1/64\n": "198.19.8.0/21",
+		`dns: {"fake-ip-range": "198.19.8.1/21"}`:                                     "198.19.8.0/21",
+		"dns:\n  'fake-ip-range': '198.19.8.1/21'\n":                                  "198.19.8.0/21",
+		"dns:\n  enable: true\n":                                                      "198.18.0.0/16",
+		"dns:\n  fake-ip-range: *pool\n":                                              "",
+		"a:\n  fake-ip-range: 198.19.8.1/21\ndns:\n  fake-ip-range: 198.19.16.1/21\n": "",
+		"missing": "",
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "profile.yaml")
+		if profile != "missing" {
+			write(t, dir, "profile.yaml", profile)
+		}
+		write(t, dir, "openclash", "config openclash 'config'\n\toption fakeip_range '0'\n\toption config_path '"+path+"'\n")
+		var s Snapshot
+		err := readUCI(dir, &s)
+		if want == "" {
+			if err == nil {
+				t.Errorf("%q: no range can be told, and it gave %v", profile, s.Instances)
+			}
+			continue
+		}
+		if err != nil || s.Instances[0].FakeIP != netip.MustParsePrefix(want) {
+			t.Errorf("%q: %v %v, want %s", profile, s.Instances, err, want)
+		}
 	}
 }
 
