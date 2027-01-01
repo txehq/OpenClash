@@ -1,26 +1,8 @@
 #!/bin/bash
 # limits: nobody can fill the router's table of connections for the others
 . /lab/lib.sh
-L="python3 /lab/load.py"
-cores_up 60; sleep 12
-# a made-up internet behind another WAN, which can hold many connections; qemu's own cannot
-ip netns add inet; ip link add vinet type veth peer name eth0 netns inet; ip link set vinet master ocbrB up
-ip -n inet link set lo up; ip -n inet link set eth0 up; ip -n inet addr add 198.51.100.254/24 dev eth0
-ip -n inet route add local 192.0.2.0/24 dev lo; ip -n inet addr add 192.0.2.254/32 dev lo; ip -n inet route add default via 198.51.100.1
-ip -n inet route change 198.51.100.0/24 dev eth0 src 192.0.2.254 # the echo answers from there
-ns inet $L serve 9200 & ns ocA $L serve 9200 &
-r 'ip addr add 198.51.100.1/24 dev eth2; ip route replace default via 198.51.100.254 dev eth2
-   for n in 11 12; do sed -i "1a routing-mark: $((0x14000 + n - 10))" /etc/openclash_$n/e.yaml; sed -i "s/^- IP-CIDR,192.0.2.250\/32,DIRECT/&\n- IP-CIDR,192.0.2.0\/24,DIRECT/" /etc/openclash_$n/e.yaml; done; kill -9 $(for p in $(pidof clash); do tr "\0" " " < /proc/$p/cmdline | grep -q "openclash_1[12] " && echo $p; done)'
-sleep 3; cores_up 60
-table() { r "cat /proc/sys/net/netfilter/nf_conntrack_count"; }
-full() { r 'dmesg | grep -c "table full"'; }
-size() { # size <entries>: of the table, and networks that know it
-   r "echo $1 > /proc/sys/net/netfilter/nf_conntrack_max; for s in $ALL; do $P ensure \$s; $P open \$s; done" 2>/dev/null; }
-probes() { rm -f /tmp/stop.p; 
-   DNS=10.0.0.1:7874 ns ocA $L probe /tmp/stop.p whoami.test > /tmp/p.lan & PP="$!"; ns e2 $L probe /tmp/stop.p 192.0.2.2:9200 > /tmp/p.e2 & PP="$PP $!"; }
-probed() { # probed <label> [no e2]: nothing failed
-   touch /tmp/stop.p; wait $PP; want "$1: new connections of the LAN client" 'new=[0-9]{2,} failed=0 ' "$(cat /tmp/p.lan)"
-   [ -n "${2:-}" ] || want "$1: new connections of engineer 2" 'new=[0-9]{2,} failed=0 ' "$(cat /tmp/p.e2)"; }
+. /lab/limits-lib.sh
+begin
 r 'touch /etc/config/oc-office; printf "config office office\n\toption portal_host portal.office.test\nconfig portal portal\n\toption enabled 1\n" > /etc/config/oc-office'
 ALL="1 2"; put; clients; r "$P office 10.0.0.100 tcp 8088"; size 16384
 r "$P office 10.0.0.100 tcp 8088 10.0.0.100 tcp 9200"
@@ -48,12 +30,13 @@ r "$P block 1; $P open 1" 2>/dev/null
 # fewer than 512, because the kernel forgets only some of the ended ones at a time
 want "UDP up to the limit" 'sent=2000 answered=(2[0-9][0-9]|[34][0-9][0-9]|50[0-9]|51[0-2])$' "$(ns e1 $L udp 2000 192.0.2.254 9200)"
 echo "== short connections, 500 a second, from the same device"
+r "$P block 1; $P open 1" 2>/dev/null # UDP counts for a minute, and may have taken the whole limit
 F=$(full); probes; ns e1 $L short 500 25 192.0.2.1 9200 > /tmp/s1; T=$(table); echo "note: $(cat /tmp/s1), the table has $T"
 probed "a flood of short ones"; want "the table was never full" "^$F$" "$(full)"
 echo "== a gate that closes and opens, a network that goes and comes back"
 r "$P block 1; $P open 1" 2>/dev/null; want "open again, still counted for the short ones" 'refused=[5-9][0-9]$' "$(ns e1 $L short 100 1 192.0.2.1 9200)"
 r "$P remove 1; $P ensure 1; $P open 1" 2>/dev/null; want "made again: a new beginning" '^open' "$(ns e1 $E try tcp 192.0.2.1 9200)"
-want "counters that were left" '^0$' "$(r "$P remove 1 2>/dev/null; nft list table inet oc_office_limits | grep -c oceng1")"
+want "counters that were left" '^0$' "$(r "$P remove 1 2>/dev/null; sleep 3; nft list table inet oc_office_limits | grep -c oceng1")"
 
 echo "== the limits are made again while connections are open"
 r "$P ensure 1; $P open 1" 2>/dev/null

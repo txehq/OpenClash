@@ -49,7 +49,7 @@ def get(name, port):
             d += b
         return "dns=%s %s" % (ip, d.decode(errors="replace").split("\r\n\r\n")[-1].strip() or "empty")
     except OSError as e:
-        return "dns=%s %s" % (ip, type(e).__name__)
+        return "dns=%s %s" % (ip, e.strerror or type(e).__name__)
 
 
 def stream(stop):

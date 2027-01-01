@@ -142,6 +142,7 @@ port outside the router, not from what the client sees.
 | gateway-address | an engineer's gateway address from the LAN, WAN, VPN, a container network and another engineer; what a core may reach |
 | gate | closing ends open connections of that engineer only, offloaded ones too; a command that hangs; no table |
 | router | existing clients and services, refusals, DHCP, portal, removal |
+| limits-large | as limits, on a table of 262,144 with sixteen engineers: the numbers each gets, and half stays free |
 | limits | one device and then ten with as many connections as they can, TCP and UDP; the LAN and other engineers meanwhile |
 | offload | fw4's software offloading, a flow rule of someone else, a connection that becomes an office connection |
 | ways | the cores' ports from the LAN, a VPN and over IPv6; where a core can go, with several WANs, a VPN, a gateway in the LAN, internal networks behind the same gateway, and 10,000 routes |

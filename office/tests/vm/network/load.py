@@ -3,8 +3,9 @@
   load.py serve <port>                        TCP that holds every connection and UDP echo, on every address
   load.py hold <n> <ip> <port> <stop>         open n TCP connections at once and keep what opens, until the
                                               file exists; then say how many are still open. <stop>.tick: one byte through each
-  load.py udp <n> <ip> <port>                 n datagrams from n ports; how many were answered
+  load.py udp <n> <ip> <port> [<rate>]        n datagrams from n ports; how many were answered
   load.py short <rate> <seconds> <ip> <port>  open and close at this rate
+  load.py socks <ip> <port>                   a SOCKS5 server for UDP only, which answers each datagram itself
   load.py probe <stop> <name|ip:port>         a new connection 4 times a second: how many failed, the slowest
 """
 import asyncio
@@ -55,6 +56,35 @@ async def connect(ip, port, wait=6):
     return None
 
 
+async def socks(ip, port):
+    class Answer(asyncio.DatagramProtocol):
+        def connection_made(self, t):
+            self.t = t
+
+        def datagram_received(self, d, a):
+            self.t.sendto(d, a)
+
+    async def one(r, w):
+        t = None
+        try:
+            await r.readexactly((await r.readexactly(2))[1])
+            w.write(b"\x05\x00")
+            await r.readexactly(3)
+            n = {1: 4, 4: 16}.get((await r.readexactly(1))[0]) or (await r.readexactly(1))[0]
+            await r.readexactly(n + 2)
+            t, _ = await asyncio.get_running_loop().create_datagram_endpoint(Answer, (ip, 0))
+            w.write(b"\x05\x00\x00\x01" + socket.inet_aton(ip) + t.get_extra_info("sockname")[1].to_bytes(2, "big"))
+            await r.read()
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        if t:
+            t.close()
+        w.close()
+
+    async with await asyncio.start_server(one, ip, port, backlog=4096) as s:
+        await s.serve_forever()
+
+
 async def hold(n, ip, port, stop):
     got = []
     for i in range(0, n, 200):
@@ -88,7 +118,7 @@ async def short(rate, seconds, ip, port):
     print("ok=%d refused=%d" % tuple(done))
 
 
-def udp(n, ip, port):
+def udp(n, ip, port, rate=5000):
     socks = []
     for i in range(n):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -96,7 +126,7 @@ def udp(n, ip, port):
         s.sendto(b"u", (ip, port))
         socks.append(s)
         if i % 50 == 49:
-            time.sleep(0.01)
+            time.sleep(50 / rate)
     time.sleep(1)
     got = 0
     for s in socks:
@@ -109,6 +139,7 @@ def udp(n, ip, port):
 
 def probe(stop, to):
     n = bad = slow = 0
+    why, begin = "", time.time()
     while not os.path.exists(stop):
         t = time.time()
         if ":" in to:
@@ -118,26 +149,32 @@ def probe(stop, to):
                 s.settimeout(5)
                 ok = bool(s.recv(1))
                 s.close()
-            except OSError:
-                ok = False
+                got = "closed"
+            except OSError as e:
+                ok, got = False, repr(e)
         else:
-            ok = "exit=" in eng.get(to, 8099)
+            got = eng.get(to, 8099)
+            ok = "exit=" in got
         n += 1
+        if not ok:
+            why += " [%.1f s: %s, after %d ms]" % (t - begin, got, (time.time() - t) * 1000)
         bad += not ok
         slow = max(slow, time.time() - t)
         time.sleep(0.25)
-    print("new=%d failed=%d slowest=%dms" % (n, bad, slow * 1000))
+    print("new=%d failed=%d slowest=%dms%s" % (n, bad, slow * 1000, why[:400]))
 
 
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "serve":
         asyncio.run(serve(int(a[1])))
+    elif a[0] == "socks":
+        asyncio.run(socks(a[1], int(a[2])))
     elif a[0] == "hold":
         asyncio.run(hold(int(a[1]), a[2], int(a[3]), a[4]))
     elif a[0] == "short":
         asyncio.run(short(int(a[1]), int(a[2]), a[3], int(a[4])))
     elif a[0] == "udp":
-        udp(int(a[1]), a[2], int(a[3]))
+        udp(int(a[1]), a[2], int(a[3]), *map(int, a[4:]))
     else:
         probe(a[1], a[2])
