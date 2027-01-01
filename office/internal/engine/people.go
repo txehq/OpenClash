@@ -148,7 +148,7 @@ func (e *Engine) Health(ctx context.Context, eng *store.Engineer) string {
 }
 
 func (e *Engine) healthy(ctx context.Context, limit time.Duration, p *store.Engineer) error {
-	_, err := look(ctx, limit, func(ctx context.Context, a numbering.Alloc) (any, error) {
+	_, err := look(e, ctx, limit, "Healthy", p.Alloc.Instance, func(ctx context.Context, a numbering.Alloc) (any, error) {
 		return nil, e.Backends.Instances.Healthy(ctx, a)
 	}, p.Alloc)
 	return err
@@ -167,7 +167,7 @@ func (e *Engine) ControlGroups(ctx context.Context) ([]backend.Group, error) {
 	if control == nil {
 		return nil, noControl()
 	}
-	groups, err := look(ctx, readLimit, e.Backends.Follow.Groups, *control)
+	groups, err := look(e, ctx, readLimit, "Groups", control.Instance, e.Backends.Follow.Groups, *control)
 	if err != nil {
 		return nil, refuse(http.StatusConflict, "instance_down", "the control instance cannot be read: %s", e.explain(err))
 	}
@@ -214,7 +214,7 @@ func (e *Engine) forbidden(personal bool) ([]rules.Network, error) {
 			out = append(out, rules.Network{Prefix: a.CIDR, What: "an engineer network"})
 		}
 	}
-	addrs, err := look(e.ctx, readLimit, func(context.Context, struct{}) ([]netip.Addr, error) { return e.Live.RouterAddrs() }, struct{}{})
+	addrs, err := look(e, e.ctx, readLimit, "RouterAddrs", 0, func(context.Context, struct{}) ([]netip.Addr, error) { return e.Live.RouterAddrs() }, struct{}{})
 	if err != nil {
 		e.Logger.Error("the router's addresses cannot be read", "error", e.scrub(err.Error()))
 		return nil, refuse(http.StatusServiceUnavailable, "live_read_failed", "the router's addresses cannot be read")
@@ -471,7 +471,7 @@ func (e *Engine) CheckHost(ctx context.Context, eng *store.Engineer, host string
 	if layer, rule := ruleSet(e.Store.Get().Company.Rules, personal.Rules).Match(host); rule != nil {
 		return rule.Target, layer, rule, nil
 	}
-	target, err = look(ctx, readLimit, func(ctx context.Context, host string) (string, error) {
+	target, err = look(e, ctx, readLimit, "ProfileTarget", eng.Alloc.Instance, func(ctx context.Context, host string) (string, error) {
 		return e.Backends.Rules.ProfileTarget(ctx, eng.Alloc, host)
 	}, host)
 	if err != nil {

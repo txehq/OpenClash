@@ -46,6 +46,9 @@ engineers on one VLAN. Keep it in step with the interface.
   mean: look again. Do not add a second path.
 - **Work for everyone** (`shared.go`) gives each worker a job and waits for the results.
 - No lock is held during a call to the router, and every call has a time limit.
+- There is one call of a method for an instance at a time. While one hangs, the daemon starts no
+  other and the answer counts as unknown, so calls cannot pile up (`look` in `engine.go`, and the
+  gate). Every part must honour cancellation (`backend.go`).
 
 ## Trying the API
 

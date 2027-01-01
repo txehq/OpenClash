@@ -137,9 +137,10 @@ type life struct {
 	e     *engine.Engine
 	st    *store.Store
 	dir   string
-	dead  chan struct{} // closed by the kill
-	kill  int           // events until the kill; 0 is never
-	ready bool          // Start has returned
+	dead  chan struct{}  // closed by the kill
+	kill  int            // events until the kill; 0 is never
+	ready bool           // Start has returned
+	out   map[string]int // calls that have not returned, by method and instance
 	at    time.Time
 }
 
@@ -240,7 +241,13 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 	s.now++
 	me := s.now
 	s.inflight[me] = fmt.Sprintf("%s %d since %.3f", call, instance, time.Since(s.begun).Seconds())
+	key := fmt.Sprint(call, " ", instance)
+	d.out[key]++
+	out := d.out[key]
 	s.mu.Unlock()
+	if out > 1 { // however long one hangs, and whatever it ignores
+		s.wrong("calls pile up", "%d calls of %s have not returned", out, key)
+	}
 	select {
 	case <-s.healed:
 		faulty = false
@@ -269,6 +276,7 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 		trouble()
 		s.mu.Lock()
 		delete(s.inflight, me)
+		d.out[key]--
 		s.mu.Unlock()
 		d.point("called")
 	}()
@@ -408,14 +416,16 @@ func (r slowReader) Snapshot(ctx context.Context) (live.Snapshot, error) {
 	err := r.d.around(ctx, "Live.Snapshot", 0, func(ctx context.Context) error { return ctx.Err() })
 	return live.Snapshot{}, err
 }
-func (slowReader) RouterAddrs() ([]netip.Addr, error) { return nil, nil }
+func (r slowReader) RouterAddrs() ([]netip.Addr, error) {
+	return nil, r.d.around(context.Background(), "Live.RouterAddrs", 0, func(context.Context) error { return nil })
+}
 
 func (s *storm) start(dir, boot string) {
 	st, err := store.Open(filepath.Join(dir, "state"))
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	d := &life{s: s, st: st, dir: dir, dead: make(chan struct{}), at: time.Now()}
+	d := &life{s: s, st: st, dir: dir, dead: make(chan struct{}), at: time.Now(), out: map[string]int{}}
 	if s.rng.IntN(3) == 0 { // soon, such as while it starts
 		d.kill = 1 + s.rng.IntN(150)
 	}
@@ -675,6 +685,7 @@ func (s *storm) everyone(d *life) {
 			for _, eng := range state.Engineers {
 				d.e.Health(context.Background(), eng)
 			}
+			_, err = d.e.ControlGroups(context.Background())
 		}
 		s.say("%s: %v", kind, err)
 	})

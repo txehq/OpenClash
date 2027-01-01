@@ -103,13 +103,13 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 	}
 	b := e.Backends
 	for what, fn := range map[string]func(context.Context, numbering.Alloc) (bool, error){"the gate": b.Gate.IsOpen, "the network": b.Network.Inspect} {
-		if ok, err := look(ctx, readLimit, fn, p.Alloc); err != nil {
+		if ok, err := look(e, ctx, readLimit, what, p.Alloc.Instance, fn, p.Alloc); err != nil {
 			return unread(what, err)
 		} else if !ok {
 			return what + " is not as it should be"
 		}
 	}
-	run, err := look(ctx, readLimit, b.Instances.Inspect, p.Alloc)
+	run, err := look(e, ctx, readLimit, "Inspect", p.Alloc.Instance, b.Instances.Inspect, p.Alloc)
 	switch {
 	case err != nil:
 		return unread("the instance", err)
@@ -133,7 +133,7 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 		}
 	}
 	for _, c := range company {
-		same, err := look(ctx, readLimit, func(ctx context.Context, want rules.Set) (bool, error) {
+		same, err := look(e, ctx, readLimit, "InForce", p.Alloc.Instance, func(ctx context.Context, want rules.Set) (bool, error) {
 			return b.Rules.InForce(ctx, p.Alloc, want)
 		}, ruleSet(c, personal.Rules))
 		if err != nil {

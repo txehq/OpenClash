@@ -26,8 +26,9 @@ var errNewer = errors.New("something newer was decided")
 // decision is still the last one. So work that was overtaken cannot open the gate, however late
 // its call takes effect. Its lock is never held during a call.
 //
-// Closing is a decision, not a call: close returns at once, and a goroutine repeats the call
-// until it has worked or a newer decision replaces it.
+// Closing is a decision, not a call: close returns at once, and one goroutine repeats the call
+// until it has worked or a newer decision is to open. There is never a second call that closes.
+// One that hangs serves each later decision to close as well, when it takes effect at last.
 type gate struct {
 	e *Engine
 	a numbering.Alloc
@@ -35,6 +36,8 @@ type gate struct {
 	mu      sync.Mutex
 	epoch   int
 	shut    bool          // the last decision was to close
+	closing bool          // the goroutine that closes is there
+	stop    func()        // cancels its call
 	done    bool          // the router has it
 	err     error         // why it does not have it yet
 	void    bool          // the engineer is gone, and the slot may be someone else's
@@ -51,6 +54,9 @@ func (g *gate) now() (epoch int, shut bool) {
 func (g *gate) decide(shut bool) int {
 	g.epoch++
 	g.shut, g.done, g.err = shut, false, nil
+	if g.stop != nil {
+		g.stop() // it asks again at once
+	}
 	g.tell()
 	return g.epoch
 }
@@ -80,11 +86,12 @@ func (g *gate) close() int {
 // closeNow is close for a caller that holds mu.
 func (g *gate) closeNow() int {
 	epoch := g.decide(true)
-	if g.void {
+	if g.void || g.closing {
 		return epoch
 	}
+	g.closing = true
 	g.e.wg.Add(1)
-	go func() { defer g.e.wg.Done(); g.keepClosing(epoch) }()
+	go func() { defer g.e.wg.Done(); g.keepClosing() }()
 	return epoch
 }
 
@@ -97,41 +104,81 @@ func (g *gate) end() {
 	g.decide(true)
 }
 
-func (g *gate) keepClosing(epoch int) {
+func (g *gate) keepClosing() {
 	for {
-		err := g.set(context.WithoutCancel(g.e.ctx), false, epoch) // also while the daemon stops
 		g.mu.Lock()
-		if g.epoch != epoch {
+		epoch := g.epoch
+		if !g.shut || g.void || g.done {
+			g.closing = false
 			g.mu.Unlock()
 			return
+		}
+		newer := g.next()
+		ctx, cancel := context.WithCancel(context.WithoutCancel(g.e.ctx)) // also while the daemon stops
+		g.stop = cancel
+		g.mu.Unlock()
+		// the last call for someone who had the slot before may still hang
+		turn := g.e.turn("close", g.a.Instance)
+		select {
+		case turn <- struct{}{}:
+		default:
+			select {
+			case turn <- struct{}{}:
+			case <-newer:
+				cancel()
+				continue
+			case <-g.e.ctx.Done():
+				cancel()
+				g.leave()
+				return
+			}
+		}
+		err := g.set(ctx, false, func() bool {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			return g.shut && !g.void
+		})
+		<-turn
+		cancel()
+		g.mu.Lock()
+		if g.epoch != epoch { // it may have been opened since, so this says nothing
+			g.mu.Unlock()
+			continue
 		}
 		g.done, g.err = err == nil, err
 		g.tell()
 		changed := g.next()
 		g.mu.Unlock()
 		if err == nil {
-			return
+			continue
 		}
 		g.e.Logger.Error("a network could not be closed", "slot", g.a.Slot, "error", g.e.scrub(err.Error()))
-		// only a newer decision changes it now
 		if g.e.rest(changed, min(gateEvery, g.e.RetryEvery)); g.e.ctx.Err() != nil {
+			g.leave()
 			return
 		}
 	}
 }
 
-func (g *gate) set(ctx context.Context, open bool, epoch int) error {
+// leave is for the closing goroutine when the daemon stops.
+func (g *gate) leave() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closing = false
+}
+
+func (g *gate) set(ctx context.Context, open bool, current func() bool) error {
 	ctx, cancel := context.WithTimeout(ctx, min(gateLimit, g.e.StepTimeout))
 	defer cancel()
-	return g.e.Backends.Gate.Set(ctx, g.a, open, func() bool {
-		now, _ := g.now()
-		return now == epoch && (!open || g.e.access.inForce())
-	})
+	return g.e.Backends.Gate.Set(ctx, g.a, open, current)
 }
 
 // closeAt closes for someone who started from epoch, and waits for the result of a try. It
-// returns the epoch to go on from. When closing fails it goes on being tried.
+// returns the epoch to go on from. When closing fails it goes on being tried. A call that hangs
+// counts as failed after the time for two: one that had begun before, and its own.
 func (g *gate) closeAt(ctx context.Context, epoch int) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*min(gateLimit, g.e.StepTimeout))
+	defer cancel()
 	g.mu.Lock()
 	if g.epoch == epoch && !g.shut {
 		epoch = g.closeNow()
@@ -165,7 +212,10 @@ func (g *gate) openAt(ctx context.Context, epoch int) (int, error) {
 	}
 	epoch = g.decide(false)
 	g.mu.Unlock()
-	err := g.set(ctx, true, epoch)
+	err := g.set(ctx, true, func() bool {
+		now, _ := g.now()
+		return now == epoch && g.e.access.inForce()
+	})
 	if now, _ := g.now(); now != epoch && errors.Is(err, backend.ErrStale) {
 		err = errNewer
 	}

@@ -84,7 +84,8 @@ type Engine struct {
 
 	mu      sync.Mutex
 	workers map[string]*worker
-	taken   map[string]bool // company rules that are being taken back, by operation
+	turns   map[string]chan struct{} // see turn
+	taken   map[string]bool          // company rules that are being taken back, by operation
 
 	// RetryEvery is the pause before something that failed by itself is tried again.
 	RetryEvery time.Duration
@@ -100,7 +101,7 @@ type Engine struct {
 func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
-		places: make(chan struct{}, atOnce), access: access{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, taken: map[string]bool{},
+		places: make(chan struct{}, atOnce), access: access{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, turns: map[string]chan struct{}{}, taken: map[string]bool{},
 		RetryEvery: time.Minute, CheckEvery: time.Minute, StepTimeout: 2 * time.Minute, Hook: func(string) {}}
 }
 
@@ -433,13 +434,37 @@ func do[A any](e *Engine, ctx context.Context, fn func(context.Context, A) error
 	return fn(ctx, a)
 }
 
+// turn has room for one: whoever puts something in may call the method for the instance, and
+// takes it out when the call has returned.
+func (e *Engine) turn(method string, instance int) chan struct{} {
+	key := fmt.Sprint(method, " ", instance)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.turns[key] == nil {
+		e.turns[key] = make(chan struct{}, 1)
+	}
+	return e.turns[key]
+}
+
 // look makes a call that only reads. It doesn't wait for one that ignores its limit: that can do
-// no harm later.
-func look[T, A any](ctx context.Context, limit time.Duration, fn func(context.Context, A) (T, error), a A) (v T, err error) {
+// no harm later. But there is only ever one call of a method for an instance, 0 for the router.
+// While it hangs the answer is unknown, and nobody starts another. Nor is its answer used for a
+// later question: the core may have been started in between.
+func look[T, A any](e *Engine, ctx context.Context, limit time.Duration, method string, instance int, fn func(context.Context, A) (T, error), a A) (v T, err error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	turn := e.turn(method, instance)
+	select {
+	case turn <- struct{}{}:
+	case <-ctx.Done():
+		return v, context.Cause(ctx)
+	}
 	got := make(chan func(), 1)
-	go func() { x, no := fn(ctx, a); got <- func() { v, err = x, no } }()
+	go func() {
+		defer func() { <-turn }()
+		x, no := fn(ctx, a)
+		got <- func() { v, err = x, no }
+	}()
 	select {
 	case take := <-got:
 		take()
@@ -450,7 +475,7 @@ func look[T, A any](ctx context.Context, limit time.Duration, fn func(context.Co
 }
 
 func (e *Engine) snapshot(ctx context.Context) (live.Snapshot, error) {
-	return look(ctx, readLimit, func(ctx context.Context, _ struct{}) (live.Snapshot, error) { return e.Live.Snapshot(ctx) }, struct{}{})
+	return look(e, ctx, readLimit, "Snapshot", 0, func(ctx context.Context, _ struct{}) (live.Snapshot, error) { return e.Live.Snapshot(ctx) }, struct{}{})
 }
 
 // heavy runs what loads the router, two at a time. A place is lent for a limited time, so calls

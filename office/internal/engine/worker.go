@@ -201,7 +201,7 @@ func (w *worker) rested() { w.calm, w.next, w.doubt = w.at, time.Now().Add(w.e.C
 // watch looks at the core of someone who is online and for whom all was well. One that has died,
 // was replaced or twice does not answer closes the gate, and the worker begins anew.
 func (w *worker) watch(ctx context.Context, p *store.Engineer) {
-	run, err := look(ctx, readLimit, w.e.Backends.Instances.Inspect, p.Alloc)
+	run, err := look(w.e, ctx, readLimit, "Inspect", p.Alloc.Instance, w.e.Backends.Instances.Inspect, p.Alloc)
 	sure := err == nil && (p.Opened == nil || run.Process != p.Opened.Process)
 	if sure {
 		err = refuse(http.StatusConflict, "instance_down", "the instance has stopped or was started again")
@@ -359,7 +359,7 @@ func (w *worker) steps(ctx context.Context, what string, names []string) (notes 
 }
 
 func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
-	ip, err := look(ctx, w.e.StepTimeout, w.e.Backends.Profiles.ExitIP, p.Alloc)
+	ip, err := look(w.e, ctx, w.e.StepTimeout, "ExitIP", p.Alloc.Instance, w.e.Backends.Profiles.ExitIP, p.Alloc)
 	if err != nil {
 		return w.fault(ctx, "recheck failed at check_exit", err)
 	}
@@ -372,7 +372,8 @@ func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
 
 // shut closes the gate and waits for the result of a try; it is repeated until it works.
 func (w *worker) shut(ctx context.Context) (string, error) {
-	err := do(w.e, ctx, func(ctx context.Context, at int) (err error) { w.at, err = w.gate.closeAt(ctx, at); return err }, w.at)
+	var err error
+	w.at, err = w.gate.closeAt(ctx, w.at)
 	if err == nil || errors.Is(err, errNewer) {
 		return "", err
 	}
@@ -629,7 +630,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 			return "", err
 		}
 		// all checks that follow are of this process, and only this one is opened
-		now, err := look(ctx, e.StepTimeout, b.Instances.Inspect, a)
+		now, err := look(e, ctx, e.StepTimeout, "Inspect", a.Instance, b.Instances.Inspect, a)
 		w.core = now.Process
 		return "", err
 	case "stop_instance":
@@ -643,7 +644,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	case "follow", "follow_now":
 		return w.follow(ctx, p, name == "follow_now")
 	case "check_exit":
-		ip, err := look(ctx, e.StepTimeout, b.Profiles.ExitIP, a)
+		ip, err := look(e, ctx, e.StepTimeout, "ExitIP", a.Instance, b.Profiles.ExitIP, a)
 		if err != nil {
 			return "", err
 		}
@@ -684,6 +685,9 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 		return err
 	}
 	w.made = true
+	if err := e.healthy(ctx, readLimit, p); err != nil { // as watch asks, or it would close again
+		return err
+	}
 	var run backend.Running
 	for stale := true; stale; {
 		if err := do(e, ctx, waitFor, &e.access); err != nil {
@@ -709,7 +713,7 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 
 // checked is the core, if it is still the process that was checked.
 func (w *worker) checked(ctx context.Context, p *store.Engineer) (backend.Running, error) {
-	run, err := look(ctx, w.e.StepTimeout, w.e.Backends.Instances.Inspect, p.Alloc)
+	run, err := look(w.e, ctx, w.e.StepTimeout, "Inspect", p.Alloc.Instance, w.e.Backends.Instances.Inspect, p.Alloc)
 	if err == nil && (run.Process == "" || run.Process != w.core) {
 		err = refuse(http.StatusConflict, "instance_down", "the instance has stopped or was started again")
 	}

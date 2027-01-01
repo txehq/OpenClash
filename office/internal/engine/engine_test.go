@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/txehq/OpenClash/office/internal/backend"
@@ -393,10 +394,10 @@ func TestStepOrder(t *testing.T) {
 		}
 	}
 	record("stop", "Gate.Close", "Instances.Stop")
-	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
-	record("reload", "Profiles.Import", "Instances.Reload", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+	record("reload", "Profiles.Import", "Instances.Reload", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("suspend", "Gate.Close", "WiFi.Disable", "Instances.Stop")
-	record("resume", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Ensure", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+	record("resume", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("delete", "Gate.Close", "WiFi.Delete", "Instances.Remove", "Network.Remove")
 }
 
@@ -1840,7 +1841,6 @@ func TestSuspendWaitsForNobody(t *testing.T) {
 		"cleanup in the background": func(r *rig, id string, set func(before), reached func()) {
 			r.fail("Gate.Close", "nft does not answer")
 			r.want(r.do(id, "reload"), store.Failed)
-			r.fail("Gate.Close", "")
 			set(func(ctx context.Context, call string, _ int) error {
 				if call == "Gate.Close" && !r.suspended(id) {
 					reached()
@@ -1848,6 +1848,7 @@ func TestSuspendWaitsForNobody(t *testing.T) {
 				}
 				return nil
 			})
+			r.fail("Gate.Close", "") // after that, or the next try may have worked already
 		},
 		"cleanup after a failed reload": func(r *rig, id string, set func(before), reached func()) {
 			var n atomic.Int32
@@ -2103,17 +2104,12 @@ func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
 	}
 }
 
-// A stop is slow to begin. Meanwhile a suspend takes over, and a resume follows: what is left of
-// the stop must not block what the resume opens, however late it comes.
+// The call that closes for a stop hangs and ignores its limit. A suspend takes over: no second
+// call is made, the first serves the suspend too when it takes effect, and what is left of the stop
+// does not block what a resume opens.
 func TestSupersededStopBlocksNothing(t *testing.T) {
 	r := open(t, t.TempDir(), false)
-	begin := make(chan struct{})
 	var closes atomic.Int32
-	r.e.Hook = func(p string) {
-		if p == "run stop" {
-			<-begin
-		}
-	}
 	late := make(chan struct{})
 	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
 		if call == "Gate.Close" && closes.Add(1) == 2 { // that of the stop; the first is at the setup
@@ -2129,11 +2125,16 @@ func TestSupersededStopBlocksNothing(t *testing.T) {
 	r.do(id, "stop")
 	eventually(t, "the stop closes", func() bool { return closes.Load() == 2 })
 	suspend := r.do(id, "suspend")
-	eventually(t, "closed past the stuck call", func() bool { return !r.openNet(id) })
-	close(begin)
-	r.want(suspend, store.Done)
-	r.want(r.do(id, "resume"), store.Done)
+	time.Sleep(20 * time.Millisecond)
+	if n := closes.Load(); n != 2 {
+		t.Errorf("%d calls that close, want the 2 from before", n)
+	}
 	close(late)
+	r.want(suspend, store.Done)
+	if r.openNet(id) {
+		t.Error("still open")
+	}
+	r.want(r.do(id, "resume"), store.Done)
 	time.Sleep(20 * time.Millisecond)
 	r.idle()
 	if !r.openNet(id) {
@@ -2315,4 +2316,54 @@ func TestJobsDoNotHideABrokenCore(t *testing.T) {
 	eventually(t, "closed", func() bool { return slices.Contains(r.calls(), fmt.Sprintf("Gate.Close %d", n)) })
 	close(stop)
 	wg.Wait()
+}
+
+// A call hangs for a long time and ignores its limit. No second one is made, the engineer is cut
+// off with a reason, and all is well by itself soon after it returns.
+func TestHungCallIsMadeOnce(t *testing.T) {
+	for _, hung := range []string{"Instances.Inspect", "Instances.Healthy"} {
+		t.Run(hung, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				r := open(t, dir, false)
+				var armed atomic.Bool
+				var mu sync.Mutex
+				out, most, back := 0, 0, make(chan struct{})
+				r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+					if call == hung && armed.Load() {
+						mu.Lock()
+						out++
+						most = max(most, out)
+						mu.Unlock()
+						defer func() { mu.Lock(); out--; mu.Unlock() }()
+						<-back
+					}
+					return land(ctx)
+				}
+				if err := r.e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				id := r.create("Alex", false)
+				armed.Store(true)
+				for minute := range 30 {
+					time.Sleep(time.Minute)
+					p := r.st.Get().Engineers[id]
+					r.e.Health(context.Background(), p)
+					if minute > 2 && (r.openNet(id) || p.Fault == "") {
+						t.Fatalf("after %d minutes: open=%v, fault %q", minute, r.openNet(id), p.Fault)
+					}
+				}
+				mu.Lock()
+				if most != 1 {
+					t.Errorf("%d calls at the same time, want 1", most)
+				}
+				mu.Unlock()
+				close(back)
+				time.Sleep(3 * time.Minute)
+				if !r.openNet(id) || r.st.Get().Engineers[id].Fault != "" {
+					t.Error("not back although the call has returned")
+				}
+			})
+		})
+	}
 }

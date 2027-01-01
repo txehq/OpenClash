@@ -8,11 +8,16 @@
 //     again, so "make it so" on something that is already so must succeed and disturb
 //     nothing, and removing what is gone must succeed.
 //   - Return nil only when the result was read back and is right.
-//   - Obey ctx: every call has a time limit, and the daemon cancels it when something newer is
-//     wanted. It cannot give up a call that changes something and ignores that: it waits, and
-//     does nothing else for that engineer but close their gate.
+//   - Every call must honour cancellation: when ctx ends, it returns soon, whatever it waits
+//     for. Give ctx to each command, request and lock, and a deadline to each socket. Every call
+//     has a time limit, and the daemon cancels it when something newer is wanted.
+//   - The daemon makes one call of a method for an instance at a time, and starts no other while
+//     one hangs. So a call that ignores ctx costs that engineer their network: a read counts as
+//     unknown, after one that changes something nothing else is done for them, and while
+//     Gate.Set hangs on closing nothing but stopping the core cuts them off.
 //   - Calls that change something for one engineer come one after another. Those of Gate are the
-//     exception: they come at any time and must not wait for any other call.
+//     exception: they come at any time and must not wait for any other call. Closing can come
+//     while opening still runs.
 //   - Never put a secret in an error. Return *Error for text an administrator should read;
 //     any other error is shown as "internal error" and only logged, scrubbed.
 //   - Touch only what belongs to the given allocation.
