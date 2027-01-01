@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -30,6 +31,11 @@ var files embed.FS
 
 const (
 	maxForm = 256 << 10 // 200 rules are at most 60 KB
+
+	// The slowest request looks (two questions to the daemon), applies and looks again. All of it
+	// ends by this, whatever the daemon does, and sending the page has its own time after it.
+	answerIn = applyFor + 4*readFor
+	sendFor  = 20 * time.Second
 
 	// __Host-: only over HTTPS, only for this host, and no other name can set it
 	sessionCookie = "__Host-office"
@@ -48,13 +54,14 @@ type server struct {
 	busy     places
 	changes  places
 	pages    *template.Template
+	answerIn time.Duration // what a request may take, without sending the page
 	static   map[string][]byte
 }
 
 func newServer(set Settings, socket string, log *slog.Logger, now func() time.Time) *server {
 	s := &server{set: set, host: strings.TrimPrefix(set.Origin, "https://"), daemon: newDaemon(socket),
 		provider: newProvider(set), log: log, now: now, signIns: attempts{now: now}, busy: places{perNet: atOncePerNet}, changes: places{perNet: changesPerNet},
-		static: map[string][]byte{}}
+		static: map[string][]byte{}, answerIn: answerIn}
 	version := sha256.New()
 	for _, f := range []string{"style.css", "icon.svg"} {
 		b, err := files.ReadFile(f)
@@ -98,8 +105,8 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.home)
 	mux.HandleFunc("POST /rules", s.edit)
 	mux.HandleFunc("GET /rules", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/", http.StatusSeeOther) })
-	mux.HandleFunc("GET /signin", s.limitSignIn(s.signIn))
-	mux.HandleFunc("GET /callback", s.limitSignIn(s.callback))
+	mux.HandleFunc("GET /signin", s.signIn)
+	mux.HandleFunc("GET /callback", s.callback)
 	mux.HandleFunc("POST /signout", s.signOut)
 	for name := range s.static {
 		mux.HandleFunc("GET "+name, s.file)
@@ -137,6 +144,9 @@ func (s *server) guard(next http.Handler) http.Handler {
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxForm)
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), s.answerIn)
+		defer cancel()
+		r = r.WithContext(ctx)
 		free := s.busy.take(network(r.RemoteAddr))
 		if free == nil {
 			if r.Method == http.MethodPost && r.URL.Path == "/rules" && r.ParseForm() == nil {
@@ -329,14 +339,26 @@ func cookie(r *http.Request, name string) string {
 
 // --- sign-in
 
-func (s *server) limitSignIn(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.signIns.allow(network(r.RemoteAddr)) {
-			s.tooMany(w, "Too many sign-in attempts")
-			return
-		}
-		next(w, r)
+// maySignIn counts an attempt. It comes after every check that costs nothing, so that a page of
+// someone else cannot make a browser use up the attempts of its network.
+func (s *server) maySignIn(w http.ResponseWriter, r *http.Request) bool {
+	if s.signIns.allow(network(r.RemoteAddr)) {
+		return true
 	}
+	s.tooMany(w, "Too many sign-in attempts")
+	return false
+}
+
+// ours says that our own page or the person leads here, not another site. Browsers before 2023 may
+// not send Sec-Fetch-Site; with them it must be a link of ours, which sends the Referer.
+func (s *server) ours(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return true
+	case "":
+		return strings.HasPrefix(r.Referer(), s.set.Origin+"/")
+	}
+	return false
 }
 
 func (s *server) signInDown(w http.ResponseWriter, err error) {
@@ -353,8 +375,11 @@ func (s *server) signInFailed(w http.ResponseWriter) {
 
 func (s *server) signIn(w http.ResponseWriter, r *http.Request) {
 	// another site cannot start a sign-in, only open the first page
-	if site := r.Header.Get("Sec-Fetch-Site"); site == "cross-site" || site == "same-site" {
+	if !s.ours(r) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	if !s.maySignIn(w, r) {
 		return
 	}
 	e, err := s.provider.find(r.Context())
@@ -374,11 +399,15 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 		s.signInFailed(w)
 		return
 	}
-	clearCookie(w, signInCookie) // one try
 	if q.Get("error") != "" || q.Get("code") == "" {
+		clearCookie(w, signInCookie)
 		s.signInFailed(w)
 		return
 	}
+	if !s.maySignIn(w, r) { // the cookie stays: reloading the page in a minute goes on
+		return
+	}
+	clearCookie(w, signInCookie) // one try
 	token, err := s.provider.exchange(r.Context(), q.Get("code"), a)
 	if errors.Is(err, errRefused) {
 		s.signInFailed(w)
@@ -590,7 +619,13 @@ func (s *server) change(r *http.Request, ask func(context.Context) (ruleBook, er
 		return ruleBook{}, &refusal{Status: http.StatusConflict, Code: "busy"}
 	}
 	defer free()
-	return ask(context.WithoutCancel(r.Context()))
+	ctx := context.WithoutCancel(r.Context())
+	if end, ok := r.Context().Deadline(); ok { // that one stays
+		var cancel func()
+		ctx, cancel = context.WithDeadline(ctx, end)
+		defer cancel()
+	}
+	return ask(ctx)
 }
 
 func fresh(session string, b ruleBook) draft {
@@ -751,20 +786,24 @@ func redirect(origin string) http.Handler {
 	})
 }
 
+func (s *server) web(cert func(*tls.ClientHelloInfo) (*tls.Certificate, error), quiet *stdlog.Logger) *http.Server {
+	one := &http.Protocols{}
+	one.SetHTTP1(true)
+	return &http.Server{Handler: s.handler(), Protocols: one, ErrorLog: quiet, MaxHeaderBytes: 32 << 10,
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
+		WriteTimeout: s.answerIn + sendFor,
+		TLSConfig:    &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: cert}}
+}
+
 // Serve runs the portal on listeners that are open already, until ctx ends.
 func Serve(ctx context.Context, set Settings, socket string, secure, plain []net.Listener, log *slog.Logger) error {
 	s := newServer(set, socket, log, time.Now)
 	cert := &certificate{cert: set.Cert, key: set.Key, log: log, now: time.Now}
 	_, _ = cert.get(nil) // so that the log says at the start what is wrong
 	quiet := slog.NewLogLogger(log.Handler(), slog.LevelDebug)
-	one := &http.Protocols{}
-	one.SetHTTP1(true)
 	conns := &places{perNet: connsPerNet, inAll: connsInAll}
-	web := &http.Server{Handler: s.handler(), Protocols: one, ErrorLog: quiet, MaxHeaderBytes: 32 << 10,
-		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
-		WriteTimeout: applyFor + 2*readFor + 10*time.Second, // what the slowest request may take
-		TLSConfig:    &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: cert.get}}
-	http80 := &http.Server{Handler: redirect(set.Origin), Protocols: one, ErrorLog: quiet, MaxHeaderBytes: 8 << 10,
+	web := s.web(cert.get, quiet)
+	http80 := &http.Server{Handler: redirect(set.Origin), Protocols: web.Protocols, ErrorLog: quiet, MaxHeaderBytes: 8 << 10,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second}
 	failed := make(chan error, len(secure)+len(plain))
 	for _, l := range secure {

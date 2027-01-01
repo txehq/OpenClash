@@ -136,7 +136,7 @@ check "with the strict policy" pages "frame-ancestors 'none'" https://network.ex
 check "plain HTTP only redirects" pages "ocation: https://network.example.com/" http://network.example.com/callback?code=x
 check "another name is refused" pages "421" -H "Host: router.lan" https://network.example.com/
 check "a change from another site is refused" pages "403" -X POST -H "Origin: https://evil.example.org" https://network.example.com/rules
-check "without a sign-in service it says so" pages "Sign-in is unavailable" https://network.example.com/signin
+check "without a sign-in service it says so" pages "Sign-in is unavailable" -H "Sec-Fetch-Site: same-origin" https://network.example.com/signin
 vm "pidof oc-portal" > /work/portal.pid
 portal_cert second
 sleep 6

@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	signInsPerMinute = 30 // from one network, sign-in and callback together
+	signInsPerMinute = 30 // from one network, sign-in and callback together, without those refused at sight
 	atOncePerNet     = 8  // requests from one network that are being answered
 	changesPerNet    = 2  // changes of rules, which the daemon finishes even when the browser has gone
 	connsPerNet      = 32

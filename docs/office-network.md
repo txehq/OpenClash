@@ -141,7 +141,8 @@ share: if the daemon cannot set it, it blocks everyone, because nobody knows whi
   the profile to the issuer and subject of the token. From then on only these count.
 - The portal passes the ID token to `oc-officed`, which checks signature, algorithm (RS256 or
   ES256), issuer, audience, expiry and nonce, and accepts each token once, also across
-  restarts. It answers with a
+  restarts and when the router starts with its clock behind. It accepts 20 sign-ins of one account
+  within about an hour and remembers 5,120 in all (about 400 KB). It answers with a
   random session handle. Each later call carries the handle, and the daemon finds the engineer
   from it. The portal never names an engineer, so a portal that was taken over cannot pick
   another person.
@@ -183,7 +184,10 @@ The section `portal` of `/etc/config/oc-office` turns it on:
   `resolv.conf`, all read-only. So it cannot read the configuration or the API secret of any core.
 - **Limits.** 256 KB for a form, 30 sign-in steps a minute, 8 requests and 2 changes at once and 32
   connections for each engineer network, 256 connections in all. A change keeps its place until the
-  daemon has answered, even when the browser has gone.
+  daemon has answered, even when the browser has gone. A request has 340 seconds, and sending its
+  page 20 more.
+- **Links from other pages** lead to `https://<portal_host>/`. `/signin` opens only from the portal's
+  own pages or when typed; from elsewhere it leads to the first page and does not count as a step.
 - **Two windows.** A change made elsewhere is shown next to the person's own, and nothing is
   replaced until they apply one of the two. The same happens with a page from an earlier
   sign-in, which may have been another person's.

@@ -28,6 +28,7 @@ func TestKeycloak(t *testing.T) {
 	enter := func(b *browser, from, user string) *page {
 		t.Helper()
 		req, _ := http.NewRequest("GET", at+from, nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		p := b.send(req)
 		m := regexp.MustCompile(`<form id="kc-form-login"[^>]* action="([^"]*)"`).FindStringSubmatch(p.body)
 		if m == nil {
@@ -45,6 +46,7 @@ func TestKeycloak(t *testing.T) {
 	b.send(req).want(t, 200, "You are signed out here")
 	// Keycloak still knows the browser: no password this time
 	req, _ = http.NewRequest("GET", at+"/signin", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	b.send(req).want(t, 200, "Alex Example")
 
 	enter(r.browserAt(u.Host), "/signin", "stranger").want(t, 403, "You don’t have an office network profile")

@@ -368,7 +368,7 @@ func (b *browser) press(do string, change ...string) *page {
 func (b *browser) signIn(user string) *page {
 	b.r.t.Helper()
 	b.r.idp.set(func() { b.r.idp.user = user })
-	return b.get("/signin")
+	return b.get("/signin", "Sec-Fetch-Site", "same-origin")
 }
 
 var (
@@ -529,7 +529,7 @@ func TestSignInRefused(t *testing.T) {
 	}
 	// other=login asks again who it is
 	c.c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if l := c.get("/signin?account=other").header.Get("Location"); !strings.Contains(l, "prompt=login") {
+	if l := c.get("/signin?account=other", "Sec-Fetch-Site", "same-origin").header.Get("Location"); !strings.Contains(l, "prompt=login") {
 		t.Error(l)
 	}
 }
@@ -605,7 +605,7 @@ func TestHeadersAndCookies(t *testing.T) {
 	}
 	check(b.get("/"))
 	check(b.get("/nothing").want(t, 404))
-	p := b.get("/signin")
+	p := b.get("/signin", "Sec-Fetch-Site", "none")
 	for p.status/100 == 3 && p.url.Path != "/" {
 		if p.url.Host == "network.example.com" {
 			check(p)
@@ -964,8 +964,9 @@ func TestLimits(t *testing.T) {
 	wg.Wait()
 
 	last := 0
+	b.c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for range signInsPerMinute + 1 {
-		last = b.get("/callback?state=x").status
+		last = b.get("/signin", "Sec-Fetch-Site", "same-origin").status
 	}
 	if last != 429 {
 		t.Errorf("sign-in attempts are not limited: %d", last)
@@ -1109,4 +1110,102 @@ func TestStoppedWhileApplying(t *testing.T) {
 		return err
 	}
 	b.press("apply", "value", "a.example.com").want(t, 502, "Not applied. Your network is not working right now.", "a.example.com").not(t, "still working")
+}
+
+// Requests that another page makes this browser send, and that cannot become a sign-in, do not
+// use up the sign-ins of this network.
+func TestOthersCannotUseUpTheSignIns(t *testing.T) {
+	r := newRig(t)
+	r.add("alex", "Alex")
+	b := r.browser()
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	b.c.CheckRedirect = stay
+	hostile := [][]string{{"Sec-Fetch-Site", "cross-site"}, {"Sec-Fetch-Site", "same-site"},
+		{"Referer", "https://evil.example.org/"}, {}} // and browsers too old for Sec-Fetch-Site
+	for i := range signInsPerMinute + 1 {
+		for _, h := range hostile[:min(len(hostile), 2+i/signInsPerMinute*2)] {
+			if p := b.get("/signin", h...); p.status != 303 || p.header.Get("Location") != "/" || p.header.Get("Set-Cookie") != "" {
+				t.Fatalf("/signin with %v: %d %v", h, p.status, p.header)
+			}
+		}
+		for _, q := range []string{"", "?state=x&code=x", "?state=x&error=x"} {
+			b.get("/callback"+q, "Sec-Fetch-Site", "cross-site").want(t, 400, "Sign-in did not finish")
+		}
+	}
+	// a browser too old for Sec-Fetch-Site, from our own page
+	to := b.get("/signin", "Referer", origin+"/").header.Get("Location")
+	resp, err := b.c.Get(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	query := strings.TrimPrefix(resp.Header.Get("Location"), origin)
+	secret := signInCookie + "=" + b.cookie(signInCookie)
+	b.c.CheckRedirect = nil
+	b.get(query, "Sec-Fetch-Site", "cross-site").want(t, 200, "Alex") // as it comes back from Keycloak
+
+	// with a state of their own someone can ask the sign-in service, and that is counted
+	c := r.browser()
+	u, _ := url.Parse(query)
+	last, before := 0, len(r.idp.posts)
+	for range signInsPerMinute {
+		last = c.get("/callback?code=wrong&state="+url.QueryEscape(u.Query().Get("state")), "Cookie", secret).status
+	}
+	if asked := len(r.idp.posts) - before; last != 429 || asked != signInsPerMinute-2 {
+		t.Errorf("status %d after %d questions to the sign-in service", last, asked)
+	}
+}
+
+// A slow daemon uses up the time of a request, never the time to send the page.
+func TestThePageIsSentInTime(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "s")
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	failed := false
+	daemon := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hang := failed
+		failed = failed || r.Method == "PUT"
+		mu.Unlock()
+		switch {
+		case r.Method == "PUT":
+			w.WriteHeader(502)
+			fmt.Fprint(w, `{"error":{"code":"apply_failed_restored","message":"no"}}`)
+		case hang: // the second look
+			<-r.Context().Done()
+		case r.URL.Path == "/v1/me":
+			fmt.Fprint(w, `{"name":"Alex","state":"online"}`)
+		default:
+			fmt.Fprint(w, `{"rev":0}`)
+		}
+	})}
+	go func() { _ = daemon.Serve(l) }()
+	defer daemon.Close()
+
+	s := newServer(Settings{Origin: origin}, socket, slog.New(slog.DiscardHandler), time.Now)
+	if web := s.web(nil, nil); web.WriteTimeout < s.answerIn+10*time.Second {
+		t.Errorf("a request may take %v and its answer must be out after %v", s.answerIn, web.WriteTimeout)
+	}
+	s.answerIn = 500 * time.Millisecond
+	form := url.Values{"who": {whose("s")}, "rev": {"0"}, "rule": {"domain kept.example.com direct"}, "do": {"apply"}}
+	req := httptest.NewRequest("POST", origin+"/rules", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", origin)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: "s"})
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { s.handler().ServeHTTP(w, req); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no page after 5 s, and the time for it was 0.5 s")
+	}
+	p := &page{status: w.Code, body: w.Body.String()}
+	p.want(t, 503, "Your changes are still on this page.")
+	if got := p.form().Get("rule"); got != "domain kept.example.com direct" {
+		t.Errorf("kept %q", got)
+	}
 }
