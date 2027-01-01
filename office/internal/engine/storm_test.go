@@ -78,11 +78,11 @@ func TestStorm(t *testing.T) {
 const (
 	closeCall, openCall = "Gate.Close", "Gate.Open"
 
-	crashBound = 3 * time.Minute  // until a core that broke by itself is noticed and the network closed
-	gateBound  = 15 * time.Second // from an accepted stop, or the last trouble with the gate, until it is closed
-	startBound = time.Minute      // for a daemon that starts
-	cleanBound = 90 * time.Second // for one operation on an engineer without faults
-	calmBound  = 6 * time.Minute  // for everything, once the faults stop
+	crashBound = 3 * time.Minute   // until a core that broke by itself is noticed and the network closed
+	gateBound  = 15 * time.Second  // from an accepted stop, or the last trouble with the gate, until it is closed
+	startBound = time.Minute       // for a daemon that starts
+	cleanBound = 150 * time.Second // for one operation on an engineer without faults; a reload waits twice behind others
+	calmBound  = 6 * time.Minute   // for everything, once the faults stop
 )
 
 type storm struct {
@@ -123,6 +123,7 @@ type person struct {
 	reason   int       // event that last gave a reason to close it
 	crashed  time.Time // when the core last broke by itself
 	openAt   time.Time // when the network was last opened
+	paused   time.Time // until then the core refuses connections, because it applies a profile
 }
 
 type watched struct {
@@ -297,6 +298,15 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 		return ctx.Err()
 	}
 	no := &backend.Error{Message: call + " failed on purpose"}
+	if p != nil && slices.Contains([]string{"Instances.Healthy", "Rules.InForce", "Profiles.ExitIP"}, call) {
+		s.mu.Lock()
+		paused := time.Now().Before(p.paused)
+		s.mu.Unlock()
+		if paused { // this is no reason to close anything
+			s.say("  %s %d refused for a moment", call, instance)
+			return errors.New("connection refused")
+		}
+	}
 	switch pl.fault {
 	case "fails":
 		return no
@@ -307,6 +317,13 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 		select {
 		case <-ctx.Done():
 		case <-s.healed:
+		}
+		if call == "Instances.Load" { // it was cut off halfway
+			s.router.Edit(func(w *fake.World) {
+				if i := w.Instances[instance]; i != nil {
+					i.Torn = true
+				}
+			})
 		}
 		return errors.Join(no, ctx.Err())
 	case "ignores":
@@ -336,11 +353,25 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		return err
 	}
 	s.say("  %s %d landed", call, instance)
-	broke := false // on the way; never ask the router under s.mu
-	if call == openCall {
-		s.router.Edit(func(w *fake.World) { i := w.Instances[instance]; broke = i != nil && i.Checked != i.Starts })
+	broke, unchecked, bad, stiff := false, false, false, false // on the way; never ask the router under s.mu
+	s.router.Edit(func(w *fake.World) {
+		if i := w.Instances[instance]; i != nil {
+			broke = call == openCall && i.Checked != i.Starts
+			unchecked = call == openCall && i.Good != i.Loaded
+			bad = i.Working != 0 && i.Working == i.Bad
+			stiff = i.Stiff != 0 && (i.Stiff == i.New || i.Stiff == i.Loaded)
+		}
+	})
+	if unchecked {
+		s.wrong("opened on a profile nobody checked", "%s", p.name)
+	}
+	if bad {
+		s.wrong("a bad profile was kept", "%s", p.name)
 	}
 	s.mu.Lock()
+	if call == "Instances.Load" {
+		p.paused = time.Now().Add(time.Duration(s.now%4000) * time.Millisecond)
+	}
 	s.now++
 	reason, opened, crashed := p.reason, p.opened, p.crashed
 	if p.openAt.After(crashed) && p.openAt.Sub(crashed) < 2*crashBound {
@@ -359,7 +390,7 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 	if call == openCall && wasCut {
 		s.wrong("opened after a stop", "%s was stopped, suspended or deleted before, and %s takes effect", p.name, call)
 	}
-	if eng := d.st.Get().Engineers[p.id]; call == closeCall && wasOpen && !wasCut && reason < opened && !s.disk && eng != nil &&
+	if eng := d.st.Get().Engineers[p.id]; call == closeCall && wasOpen && !wasCut && reason < opened && !s.disk && !stiff && eng != nil &&
 		eng.State == store.Online && !s.waiting(d, p.id) {
 		s.wrong("closed for no reason", "%s was online and healthy, and nothing has happened since the network was opened", p.name)
 	}
@@ -378,7 +409,7 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 // waiting says that something an administrator asked for still has to be done for id.
 func (s *storm) waiting(d *life, id string) bool {
 	for _, o := range d.st.Get().Ops {
-		if o.State != store.Running || o.By == "system" {
+		if o.State != store.Running || o.By == "system" || o.Kind == "reload" || o.Kind == "reload_all" { // they leave it open
 			continue
 		}
 		if o.Engineer == id {
@@ -565,7 +596,15 @@ func (s *storm) request() {
 	if last := state.Ops[state.Engineers[id].LastOp]; kind == "retry" && last != nil {
 		opens = last.Kind == "start" || last.Kind == "resume"
 	}
-	s.giveReason(p)
+	gentle := kind == "reload"
+	if last := state.Ops[state.Engineers[id].LastOp]; kind == "retry" && last != nil {
+		gentle = last.Kind == "reload"
+	}
+	if gentle {
+		s.nextProfile(p)
+	} else {
+		s.giveReason(p)
+	}
 	s.mu.Lock()
 	was, wasAt := p.cut, p.cutAt
 	if opens {
@@ -596,11 +635,29 @@ func (s *storm) request() {
 				w.over = w.over || w.id == id // it took over
 			}
 		}
-		s.now++
-		p.reason = s.now
+		if !gentle {
+			s.now++
+			p.reason = s.now
+		}
 		s.mu.Unlock()
 		s.watch(op, id, err)
 	})
+}
+
+// nextProfile decides what is wrong with the profile that is prepared next, if anything.
+func (s *storm) nextProfile(p *person) {
+	what := s.rng.IntN(6)
+	s.router.Edit(func(w *fake.World) {
+		if i := w.Instances[p.instance]; i != nil && i.Made > 0 && i.Working > 0 {
+			switch what {
+			case 0:
+				i.Bad = i.Made + 1
+			case 1:
+				i.Stiff = i.Made + 1
+			}
+		}
+	})
+	s.say("the next profile of %s: %d", p.name, what)
 }
 
 func (s *storm) giveReason(p *person) {
@@ -660,13 +717,15 @@ func (s *storm) crash() {
 
 // everyone is a request that concerns all engineers.
 func (s *storm) everyone(d *life) {
-	s.mu.Lock()
-	for _, p := range s.people {
-		s.now++
-		p.reason = s.now
-	}
-	s.mu.Unlock()
 	kind := s.pick("reload all", "reload all", "company rules", "company rules", "allow-list", "select", "look")
+	if kind != "reload all" {
+		s.mu.Lock()
+		for _, p := range s.people {
+			s.now++
+			p.reason = s.now
+		}
+		s.mu.Unlock()
+	}
 	v := s.rng.IntN(250)
 	s.ask(d, 15*time.Minute, kind, func() {
 		state := d.st.Get()
@@ -765,7 +824,7 @@ func (s *storm) check() {
 		if o.State == store.Running && ready && time.Since(w.at) > cleanBound {
 			s.wrong("delayed by others", "after %v: %s", time.Since(w.at), text)
 		}
-		if (o.State == store.Failed || o.State == store.Blocked) && !strings.Contains(text, "took over") {
+		if (o.State == store.Failed || o.State == store.Blocked) && !strings.Contains(text, "took over") && !strings.Contains(text, "no answer through instance") {
 			s.wrong("failed because of others", "%s", text)
 		}
 	}
@@ -800,6 +859,9 @@ func (s *storm) settled() (left []string) {
 			}
 			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) || eng.Fault != "" && up {
 				no("%s is %s, fault %q, but open=%v running=%v wifi=%v", eng.Name, eng.State, eng.Fault, net.Open, inst.Running, wifi.Enabled)
+			}
+			if up && (inst.Loaded != inst.Working || inst.Torn) {
+				no("%s runs profile %d, and %d is the working one", eng.Name, inst.Loaded, inst.Working)
 			}
 			p, err := d.st.LoadRules(id)
 			if err != nil {

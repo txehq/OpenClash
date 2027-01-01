@@ -162,7 +162,7 @@ func (e *Engine) runShared(id string) {
 		}}
 		limit := 2 * e.StepTimeout
 		if j.whole {
-			limit = 5 * e.StepTimeout
+			limit = 10 * e.StepTimeout
 		}
 		wg.Go(func() {
 			begun, r := e.ask(engineer, limit, j)
@@ -263,7 +263,7 @@ func (e *Engine) selectControl(op *store.Op) error {
 func (w *worker) share(ctx context.Context, what string) (string, error) {
 	switch what {
 	case "reload":
-		return w.steps(ctx, what, kinds["reload"].steps)
+		return w.reload(ctx)
 	case "follow":
 		return w.step(ctx, "follow_now")
 	}

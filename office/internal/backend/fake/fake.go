@@ -31,7 +31,9 @@ type Instance struct {
 	Working int               `json:"working"` // the one that was kept; 0 is none
 	Loaded  int               `json:"loaded"`  // the one the running core has loaded
 	Bad     int               `json:"bad"`     // one with which no exit works
-	Stiff   int               `json:"stiff"`   // one that the core takes only with a restart
+	Stiff   int               `json:"stiff"`   // one that the core takes only with a restart; -1 is every one
+	Good    int               `json:"good"`    // the one whose exit was last found good
+	Torn    bool              `json:"torn"`    // a Load was cut off: what is loaded is not known
 	Rules   rules.Set         `json:"rules"`
 	Now     map[string]string `json:"now"`
 	Nodes   []string          `json:"nodes"` // nodes of its one group, "Main"
@@ -223,7 +225,7 @@ func (f instances) Start(ctx context.Context, a numbering.Alloc) error {
 		if err != nil {
 			return err
 		}
-		if i.Running && i.Loaded == i.Working {
+		if i.Running && i.Loaded == i.Working && !i.Torn {
 			return nil
 		}
 		return w.restart(a, backend.Working)
@@ -255,7 +257,7 @@ func (w *World) restart(a numbering.Alloc, v backend.Version) error {
 		return bad("instance %d is restarted while its network is open", a.Instance)
 	}
 	i := w.Instances[a.Instance]
-	i.Running, i.Loaded = true, n
+	i.Running, i.Loaded, i.Torn = true, n, false
 	i.Starts++
 	return nil
 }
@@ -274,10 +276,10 @@ func (f instances) Load(ctx context.Context, a numbering.Alloc, v backend.Versio
 		if err != nil {
 			return err
 		}
-		if n == i.Stiff || i.Loaded == i.Stiff && i.Stiff != 0 {
+		if i.Stiff == -1 || n == i.Stiff || i.Loaded == i.Stiff {
 			return backend.ErrRestart
 		}
-		i.Loaded, i.Rules = n, s
+		i.Loaded, i.Rules, i.Torn = n, s, false
 		return nil
 	})
 }
@@ -302,6 +304,9 @@ func (f instances) Inspect(ctx context.Context, a numbering.Alloc) (out backend.
 	err = f.call(ctx, "Instances.Inspect", a.Instance, func(w *World) error {
 		if i, ok := w.Instances[a.Instance]; ok && i.Running {
 			out = backend.Running{Process: fmt.Sprintf("start %d", i.Starts), Config: fmt.Sprintf("profile %d, %v", i.Loaded, i.Alloc)}
+			if i.Torn {
+				out.Config = ""
+			}
 		}
 		return nil
 	})
@@ -458,7 +463,7 @@ func (f profiles) ExitIP(ctx context.Context, a numbering.Alloc) (string, error)
 			err = bad("no answer through instance %d", a.Instance)
 		}
 		if err == nil {
-			i.Checked = i.Starts
+			i.Checked, i.Good = i.Starts, i.Loaded
 		}
 		return err
 	})

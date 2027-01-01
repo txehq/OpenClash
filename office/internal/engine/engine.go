@@ -94,6 +94,9 @@ type Engine struct {
 	// StepTimeout bounds each call that changes something.
 	StepTimeout time.Duration
 
+	// PauseLimit is how long a core may refuse new connections while it applies a profile.
+	PauseLimit time.Duration
+
 	// Hook is called at each step; the crash tests end the process in it.
 	Hook func(point string)
 }
@@ -102,7 +105,7 @@ func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
 		places: make(chan struct{}, atOnce), access: access{wake: make(chan struct{}, 1)}, workers: map[string]*worker{}, turns: map[string]chan struct{}{}, taken: map[string]bool{},
-		RetryEvery: time.Minute, CheckEvery: time.Minute, StepTimeout: 2 * time.Minute, Hook: func(string) {}}
+		RetryEvery: time.Minute, CheckEvery: time.Minute, StepTimeout: 2 * time.Minute, PauseLimit: 10 * time.Second, Hook: func(string) {}}
 }
 
 // again marks the steps of a retry or a recovery as not done. An operation that ends with an
@@ -148,7 +151,7 @@ var kinds = map[string]kind{
 	"resume": {from: []string{store.Suspended}, after: store.Online, serves: true,
 		steps: []string{"start_instance", "apply_rules", "follow", "check_exit", "create_wifi", "open_network"}},
 	"reload": {from: []string{store.Online}, serves: true,
-		steps: []string{"refresh_profile", "block", "reload_instance", "apply_rules", "follow", "check_exit", "open_network"}},
+		steps: []string{"prepare_profile", "load_profile", "follow", "check_profile", "keep_profile", "open_network"}},
 	"stop": {from: []string{store.Online}, during: store.Stopped,
 		steps: []string{"block", "stop_instance"}},
 	"suspend": {from: []string{store.Online, store.Stopped}, during: store.Suspended, blocked: true,
@@ -318,8 +321,11 @@ func (e *Engine) accepted(engineer, name string) {
 	w, k := e.worker(engineer), kinds[name]
 	switch {
 	case w == nil:
-	case k.during != "" || name == "reload":
+	case k.during != "":
 		w.redo()
+	case name == "reload": // the network stays open, and a change of rules is not cut in half
+		_, shut := w.gate.now()
+		w.again(shut)
 	default:
 		w.again(!k.light)
 	}

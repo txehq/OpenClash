@@ -69,6 +69,7 @@ func openBoot(t testing.TB, dir string, start bool, boot string) *rig {
 	r.e = engine.New(engine.Options{BootID: boot, Store: st, Log: officelog.Open(filepath.Join(dir, "state", "log.jsonl"), time.Now),
 		Config: config.Default(), Backends: r.router.Backends(), Live: r.live, Now: time.Now,
 		Logger: slog.New(slog.NewTextHandler(&syncWriter{b: r.log}, nil))})
+	r.e.PauseLimit = 50 * time.Millisecond
 	if start {
 		if err := r.e.Start(); err != nil {
 			t.Fatal(err)
@@ -149,6 +150,14 @@ func (r *rig) openNet(id string) bool {
 	a := r.st.Get().Engineers[id].Alloc
 	r.router.Edit(func(w *fake.World) { n := w.Nets[a.CIDR.String()]; open = n != nil && n.Open })
 	return open
+}
+
+// stiff makes the engineer's core take no profile without a restart.
+func (r *rig) stiff(id string) { r.instance(id, func(i *fake.Instance) { i.Stiff = -1 }) }
+
+func (r *rig) instance(id string, fn func(*fake.Instance)) {
+	n := r.st.Get().Engineers[id].Alloc.Instance
+	r.router.Edit(func(w *fake.World) { fn(w.Instances[n]) })
 }
 
 func (r *rig) fail(call, message string) {
@@ -375,13 +384,6 @@ func TestStepOrder(t *testing.T) {
 		r.router.Edit(func(w *fake.World) { w.Calls = nil })
 		r.want(r.do(id, kind), store.Done)
 		r.router.Edit(func(w *fake.World) { calls = append([]string(nil), w.Calls...) })
-		if kind == "reload" { // the gate closes at once, beside the first step
-			i := slices.Index(calls, "Gate.Close "+strconv.Itoa(a.Instance))
-			if i < 0 || i > slices.Index(calls, "Instances.Restart "+strconv.Itoa(a.Instance)) {
-				t.Errorf("the core is reloaded behind an open gate: %v", calls)
-			}
-			calls = slices.Delete(calls, i, i+1)
-		}
 		for i := range want {
 			n := a.Instance
 			if strings.HasPrefix(want[i], "WiFi") {
@@ -395,7 +397,10 @@ func TestStepOrder(t *testing.T) {
 	}
 	record("stop", "Gate.Close", "Instances.Stop")
 	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
-	record("reload", "Profiles.Prepare", "Profiles.Keep", "Instances.Restart", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+	record("reload", "Profiles.Prepare", "Instances.Load", "Instances.Healthy", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Profiles.Keep", "Instances.Inspect")
+	r.router.Edit(func(w *fake.World) { i := w.Instances[a.Instance]; i.Stiff = i.Made + 1 })
+	record("reload", "Profiles.Prepare", "Instances.Load", "Gate.Close", "Instances.Restart", "Instances.Inspect", "Rules.Apply", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Profiles.Keep",
+		"Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("suspend", "Gate.Close", "WiFi.Disable", "Instances.Stop")
 	record("resume", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("delete", "Gate.Close", "WiFi.Delete", "Instances.Remove", "Network.Remove")
@@ -491,7 +496,7 @@ func TestSuspendTakesOver(t *testing.T) {
 	id := r.create("Alex", false)
 	reached := make(chan struct{})
 	r.router.Before = func(ctx context.Context, call string, _ int) error {
-		if call == "Instances.Restart" {
+		if call == "Instances.Load" {
 			close(reached)
 			<-ctx.Done() // a reload that hangs
 			return ctx.Err()
@@ -518,7 +523,7 @@ func TestLateLoserTouchesNothing(t *testing.T) {
 	hold := make(chan struct{})
 	var held atomic.Int32
 	r.router.Before = func(_ context.Context, call string, n int) error {
-		if call == "Instances.Restart" && n != 13 {
+		if call == "Instances.Load" && n != 13 {
 			held.Add(1)
 			<-hold
 		}
@@ -550,7 +555,7 @@ func TestReloadAllTwoAtATimeWithEachResult(t *testing.T) {
 	r.want(r.do(ids[5], "stop"), store.Done)
 	var now, most atomic.Int32
 	r.router.Before = func(_ context.Context, call string, n int) error {
-		if call != "Instances.Restart" {
+		if call != "Instances.Load" {
 			return nil
 		}
 		v := now.Add(1)
@@ -563,6 +568,7 @@ func TestReloadAllTwoAtATimeWithEachResult(t *testing.T) {
 		}
 		return nil
 	}
+	r.router.Edit(func(w *fake.World) { w.Calls = nil })
 	op, err := r.e.ReloadAll("admin")
 	if err != nil {
 		t.Fatal(err)
@@ -583,17 +589,15 @@ func TestReloadAllTwoAtATimeWithEachResult(t *testing.T) {
 	if len(o.Steps) != 5 {
 		t.Errorf("%d steps: a stopped engineer must not be reloaded", len(o.Steps))
 	}
-	// the one that failed has no internet and says so; the others are fine
-	eng := r.st.Get().Engineers[ids[2]]
-	if r.openNet(ids[2]) || r.e.Health(context.Background(), eng) != store.Unhealthy {
-		t.Error("the failed engineer is not closed and unhealthy")
+	// nobody was interrupted, and the one that failed runs the last working profile
+	for _, c := range r.calls() {
+		if strings.HasPrefix(c, "Gate.Close") {
+			t.Errorf("%s was called", c)
+		}
 	}
-	r.router.Before = nil
-	op, err = r.e.Retry(ids[2], "admin")
-	if err != nil {
-		t.Fatal(err)
+	if eng := r.st.Get().Engineers[ids[2]]; eng.Warning == "" || !strings.Contains(o.Steps[2].Message, "stayed open") {
+		t.Errorf("warning %q, message %q", eng.Warning, o.Steps[2].Message)
 	}
-	r.want(op, store.Done)
 	r.consistent()
 }
 
@@ -601,11 +605,11 @@ func TestFailedRefreshKeepsTheProfile(t *testing.T) {
 	r := open(t, t.TempDir(), true)
 	id := r.create("Alex", false)
 	r.fail("Profiles.Prepare", "no answer from "+link)
-	o := r.want(r.do(id, "reload"), store.Done)
+	o := r.want(r.do(id, "reload"), store.Failed)
 	if r.st.Get().Engineers[id].Warning != "profile_refresh_failed" || !r.openNet(id) {
 		t.Error("no warning, or not online")
 	}
-	if m := o.Steps[0].Message; !strings.Contains(m, "last working profile") || strings.Contains(m, "tok3n") || strings.Contains(m, "sub.example.net") {
+	if m := o.Steps[0].Message; !strings.Contains(m, "not interrupted") || strings.Contains(m, "tok3n") || strings.Contains(m, "sub.example.net") {
 		t.Errorf("message: %s", m)
 	}
 }
@@ -893,7 +897,7 @@ func TestNoSecretGetsOut(t *testing.T) {
 	pw := r.st.Get().Engineers[id].WiFiPassword.Reveal()
 	// a careless part: a plain error and a shown one, both with the link and the password
 	r.router.Before = func(_ context.Context, call string, _ int) error {
-		if call == "Instances.Restart" {
+		if call == "Instances.Load" {
 			return fmt.Errorf("Get %q: dial tcp: refused, path /feed/tok3n-Alpha-9f8e7d, password %s", link, pw)
 		}
 		if call == "Gate.Close" {
@@ -903,7 +907,7 @@ func TestNoSecretGetsOut(t *testing.T) {
 	}
 	r.want(r.do(id, "reload"), store.Failed)
 	r.router.Before = nil
-	r.fail("Instances.Restart", "cannot fetch "+link+" with "+pw)
+	r.fail("Instances.Load", "cannot fetch "+link+" with "+pw)
 	op, err := r.e.Retry(id, "admin")
 	if err != nil {
 		t.Fatal(err)
@@ -1477,7 +1481,7 @@ func TestRestartBlocksOnlyWhoDoesNotMatch(t *testing.T) {
 			}
 			for _, c := range r.calls() {
 				for _, other := range []string{ids[0], ids[2]} {
-					for _, call := range []string{"Gate.Close", "Gate.Open", "Instances.Start", "Instances.Stop", "Instances.Restart", "Rules.Apply"} {
+					for _, call := range []string{"Gate.Close", "Gate.Open", "Instances.Start", "Instances.Stop", "Instances.Restart", "Instances.Load", "Rules.Apply"} {
 						if c == r.call(call, other) {
 							t.Errorf("another engineer: %s", c)
 						}
@@ -1546,8 +1550,7 @@ func TestKillInTheMiddleBlocksOnlyThatEngineer(t *testing.T) {
 		call string
 		act  func(r *rig, id string)
 	}{
-		"reload":                       {"Instances.Restart", func(r *rig, id string) { r.do(id, "reload") }},
-		"before the block of a reload": {"Profiles.Prepare", func(r *rig, id string) { r.do(id, "reload") }},
+		"reload with a restart": {"Instances.Restart", func(r *rig, id string) { r.stiff(id); r.do(id, "reload") }},
 		"follow": {"Follow.Copy", func(r *rig, id string) {
 			_, err := r.e.Begin(id, "follow_on", "admin", func(p *store.Engineer) error { p.Follow = true; return nil })
 			if err != nil {
@@ -1653,6 +1656,7 @@ func TestFailedCleanupIsRepeated(t *testing.T) {
 	r := open(t, t.TempDir(), true)
 	r.e.RetryEvery = 20 * time.Millisecond
 	id := r.create("Alex", false)
+	r.stiff(id)
 	r.fail("Gate.Close", "nft does not answer")
 	r.want(r.do(id, "reload"), store.Failed)
 	if !r.openNet(id) {
@@ -1839,6 +1843,7 @@ func TestSuspendWaitsForNobody(t *testing.T) {
 	hang := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 	for name, hold := range map[string]func(r *rig, id string, set func(before), reached func()){
 		"cleanup in the background": func(r *rig, id string, set func(before), reached func()) {
+			r.stiff(id)
 			r.fail("Gate.Close", "nft does not answer")
 			r.want(r.do(id, "reload"), store.Failed)
 			set(func(ctx context.Context, call string, _ int) error {
@@ -1852,6 +1857,7 @@ func TestSuspendWaitsForNobody(t *testing.T) {
 		},
 		"cleanup after a failed reload": func(r *rig, id string, set func(before), reached func()) {
 			var n atomic.Int32
+			r.stiff(id)
 			set(func(ctx context.Context, call string, _ int) error {
 				if call == "Instances.Restart" {
 					return errors.New("no")
@@ -1985,6 +1991,7 @@ func TestSuspendOvertakesWhoeverWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := r.create("Alex", false)
+	r.stiff(id)
 	r.fail("Gate.Close", "nft does not answer")
 	r.want(r.do(id, "reload"), store.Failed) // its cleanup is repeated
 	armed.Store(true)
@@ -2020,8 +2027,8 @@ func TestLateFailureIsNotPutOnANewerReload(t *testing.T) {
 		}
 		return nil
 	}
+	r.stiff(id)
 	reload := r.do(id, "reload")
-	eventually(t, "closed", func() bool { return !r.openNet(id) })
 	repair := <-full
 	time.Sleep(30 * time.Millisecond)
 	repair()
@@ -2054,6 +2061,7 @@ func TestFaultIsWrittenLater(t *testing.T) {
 		}
 		return nil
 	}
+	r.stiff(id)
 	op, err := r.e.ReloadAll("admin")
 	if err != nil {
 		t.Fatal(err)
@@ -2160,7 +2168,7 @@ func TestContinuedReloadThatCannotOpenIsReconciled(t *testing.T) {
 	r.e.RetryEvery = 20 * time.Millisecond
 	err := r.st.Update(func(s *store.State) error {
 		op := &store.Op{ID: "op_x", Kind: "reload", Engineer: id, State: store.Running, Attempt: 1, Created: time.Now()}
-		for _, n := range []string{"refresh_profile", "block", "reload_instance", "apply_rules", "follow", "check_exit", "open_network"} {
+		for _, n := range []string{"prepare_profile", "load_profile", "follow", "check_profile", "keep_profile", "open_network"} {
 			op.Steps = append(op.Steps, store.Step{Name: n, State: store.Pending})
 		}
 		s.Ops["op_x"], s.Engineers[id].LastOp = op, "op_x"
@@ -2169,6 +2177,7 @@ func TestContinuedReloadThatCannotOpenIsReconciled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.stiff(id)
 	var failed atomic.Bool
 	r.router.Before = func(_ context.Context, call string, _ int) error {
 		if call == "Gate.Open" && !failed.Swap(true) {

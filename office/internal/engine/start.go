@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 
@@ -73,11 +74,12 @@ func (e *Engine) Start() error {
 	return nil
 }
 
-// midOperation names the engineers something was being done to when the last process ended.
+// midOperation names the engineers something was being done to when the last process ended. A
+// reload does not count: it leaves the network open, and serve sees which profile is loaded.
 func midOperation(s *store.State) map[string]bool {
 	out := map[string]bool{}
 	for _, op := range s.Ops {
-		if op.State != store.Running {
+		if op.State != store.Running || op.Kind == "reload" || op.Kind == reloadAll {
 			continue
 		}
 		if op.Engineer != "" {
@@ -90,6 +92,19 @@ func midOperation(s *store.State) map[string]bool {
 		}
 	}
 	return out
+}
+
+const otherConfig = "the instance runs another configuration"
+
+// reloading says that a reload of an engineer has begun and not ended.
+func reloading(s *store.State, id string) bool {
+	for _, op := range s.Ops {
+		if op.State == store.Running && (op.Kind == "reload" && op.Engineer == id ||
+			op.Kind == reloadAll && slices.ContainsFunc(op.Steps, func(st store.Step) bool { return st.Name == "reload:"+id && st.State == store.Running })) {
+			return true
+		}
+	}
+	return false
 }
 
 // mismatch says why an online engineer's network is not open exactly as recorded, or "".
@@ -115,8 +130,6 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 		return unread("the instance", err)
 	case p.Opened == nil || run.Process == "" || run.Process != p.Opened.Process:
 		return "the instance is another process"
-	case run.Config != p.Opened.Config:
-		return "the instance runs another configuration"
 	}
 	if err := e.healthy(ctx, readLimit, p); err != nil {
 		return "the instance is not healthy: " + e.scrub(err.Error())
@@ -138,6 +151,9 @@ func (e *Engine) mismatch(ctx context.Context, p *store.Engineer) string {
 		}, ruleSet(c, personal.Rules))
 		if err != nil {
 			return unread("the rules", err)
+		}
+		if same && (run.Config == "" || run.Config != p.Opened.Config) {
+			return otherConfig // and that is all
 		}
 		if same {
 			return ""

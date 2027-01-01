@@ -95,6 +95,16 @@ func (g *gate) closeNow() int {
 	return epoch
 }
 
+// closeFrom is close for someone who watches since epoch. It does nothing after a newer decision.
+func (g *gate) closeFrom(epoch int) (int, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.epoch != epoch || g.shut {
+		return epoch, false
+	}
+	return g.closeNow(), true
+}
+
 // end is for an engineer who was deleted: a call that is still on its way changes nothing, and
 // none follows.
 func (g *gate) end() {
