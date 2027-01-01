@@ -349,6 +349,9 @@ func (r *rig) consistent() {
 				continue
 			}
 			up := eng.State == store.Online
+			if net.Portal != (up || eng.State == store.Stopped) {
+				r.t.Errorf("%s is %s, but portal=%v", eng.Name, eng.State, net.Portal)
+			}
 			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) {
 				r.t.Errorf("%s is %s, but open=%v running=%v wifi=%v", eng.Name, eng.State, net.Open, inst.Running, wifi.Enabled)
 			}
@@ -396,11 +399,11 @@ func TestStepOrder(t *testing.T) {
 		}
 	}
 	record("stop", "Gate.Close", "Instances.Stop")
-	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+	record("start", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "Network.Ensure", "Gate.State", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("reload", "Profiles.Prepare", "Instances.Load", "Instances.Healthy", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Instances.Inspect", "Profiles.Keep", "Instances.Inspect")
 	r.router.Edit(func(w *fake.World) { i := w.Instances[a.Instance]; i.Stiff = i.Made + 1 })
 	record("reload", "Profiles.Prepare", "Instances.Load", "Gate.Close", "Instances.Restart", "Instances.Inspect", "Rules.Apply", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP", "Instances.Inspect", "Profiles.Keep",
-		"Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
+		"Network.Ensure", "Gate.State", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("suspend", "Gate.Close", "WiFi.Disable", "Instances.Stop")
 	record("resume", "Instances.Start", "Instances.Inspect", "Rules.Apply", "Profiles.ExitIP", "WiFi.Ensure", "Network.Ensure", "Instances.Healthy", "Instances.Inspect", "Gate.Open", "Instances.Inspect")
 	record("delete", "Gate.Close", "WiFi.Delete", "Instances.Remove", "Network.Remove")
@@ -1402,7 +1405,7 @@ func TestRestartLeavesHealthyEngineersAlone(t *testing.T) {
 		r.idle()
 		for _, c := range r.calls() {
 			name, _, _ := strings.Cut(c, " ")
-			if !slices.Contains([]string{"Network.SetOfficeAccess", "Gate.IsOpen", "Network.Inspect", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP"}, name) {
+			if !slices.Contains([]string{"Network.SetOfficeAccess", "Gate.State", "Network.Inspect", "Instances.Inspect", "Instances.Healthy", "Rules.InForce", "Profiles.ExitIP"}, name) {
 				t.Errorf("a restart called %s", c)
 			}
 		}
@@ -2122,8 +2125,8 @@ func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
 }
 
 // The call that closes for a stop hangs and ignores its limit. A suspend takes over: no second
-// call is made, the first serves the suspend too when it takes effect, and what is left of the stop
-// does not block what a resume opens.
+// call is made meanwhile. That of the stop changes nothing any more, because it would leave the
+// portal, and what is left of the stop does not block what a resume opens.
 func TestSupersededStopBlocksNothing(t *testing.T) {
 	r := open(t, t.TempDir(), false)
 	var closes atomic.Int32
@@ -2148,6 +2151,9 @@ func TestSupersededStopBlocksNothing(t *testing.T) {
 	}
 	close(late)
 	r.want(suspend, store.Done)
+	if n := closes.Load(); n != 3 {
+		t.Errorf("%d calls that close, want one more for the suspend", n)
+	}
 	if r.openNet(id) {
 		t.Error("still open")
 	}

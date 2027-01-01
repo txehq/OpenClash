@@ -34,7 +34,7 @@ engineers on one VLAN. Keep it in step with the interface.
 
 ## How the engine works
 
-- **The gate** (`gate.go`) is one switch for each engineer: may their traffic pass. Each decision
+- **The gate** (`gate.go`) is one switch for each engineer: open, portal only or blocked. Each decision
   raises its epoch. Opening needs the current epoch, which the router's part asks for inside its
   own lock, so late work cannot open what was closed after it began. A close that fails is
   repeated until it works or something newer is decided. It depends on nothing else, so keep

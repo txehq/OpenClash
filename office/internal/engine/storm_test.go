@@ -118,6 +118,7 @@ type person struct {
 	faulty   bool
 	cut      bool      // a stop, suspend or delete was accepted, and no start or resume since
 	cutAt    time.Time // when, or when the daemon started
+	barred   bool      // it was a suspend or delete, so the portal is closed too
 	trouble  time.Time // the last fault of a call that closes the network
 	opened   int       // event at which the network was last opened
 	reason   int       // event that last gave a reason to close it
@@ -342,14 +343,14 @@ func (d *life) around(ctx context.Context, call string, instance int, land func(
 
 // hit lets a call take effect, and looks at what it did.
 func (s *storm) hit(d *life, p *person, call string, instance int, land func() error) error {
-	wasCut, wasOpen := false, false
+	wasCut, wasBarred, wasOpen, hadPortal := false, false, false, false
 	s.mu.Lock()
 	if p != nil {
-		wasCut = p.cut
+		wasCut, wasBarred = p.cut, p.barred
 	}
 	s.mu.Unlock()
 	if p != nil {
-		wasOpen = s.isOpen(p.id)
+		wasOpen, hadPortal = s.reach(p.id)
 	}
 	err := land()
 	if err != nil || p == nil {
@@ -390,6 +391,9 @@ func (s *storm) hit(d *life, p *person, call string, instance int, land func() e
 		}
 	}
 	s.mu.Unlock()
+	if _, portal := s.reach(p.id); wasBarred && portal && !hadPortal {
+		s.wrong("portal after a suspend", "%s was suspended or deleted before, and %s lets them reach the portal", p.name, call)
+	}
 	if call == openCall && wasCut {
 		s.wrong("opened after a stop", "%s was stopped, suspended or deleted before, and %s takes effect", p.name, call)
 	}
@@ -427,14 +431,16 @@ func (s *storm) waiting(d *life, id string) bool {
 	return false
 }
 
-func (s *storm) isOpen(id string) bool {
-	eng := s.life().st.Get().Engineers[id]
-	if eng == nil {
-		return false
+// reach says what someone can reach now.
+func (s *storm) reach(id string) (open, portal bool) {
+	if eng := s.life().st.Get().Engineers[id]; eng != nil {
+		s.router.Edit(func(w *fake.World) {
+			if n := w.Nets[eng.Alloc.CIDR.String()]; n != nil {
+				open, portal = n.Open, n.Portal
+			}
+		})
 	}
-	open := false
-	s.router.Edit(func(w *fake.World) { n := w.Nets[eng.Alloc.CIDR.String()]; open = n != nil && n.Open })
-	return open
+	return open, portal
 }
 
 func (s *storm) life() *life {
@@ -484,6 +490,7 @@ func (s *storm) start(dir, boot string) {
 				p.cut = false
 			}
 		}
+		p.barred = p.cut && eng.State != store.Stopped
 	}
 	for _, w := range s.ops {
 		w.at = time.Now()
@@ -609,9 +616,9 @@ func (s *storm) request() {
 		s.giveReason(p)
 	}
 	s.mu.Lock()
-	was, wasAt := p.cut, p.cutAt
+	was, wasAt, wasBarred := p.cut, p.cutAt, p.barred
 	if opens {
-		p.cut = false
+		p.cut, p.barred = false, false
 	}
 	s.mu.Unlock()
 	s.ask(d, time.Second, kind, func() {
@@ -631,9 +638,9 @@ func (s *storm) request() {
 		s.mu.Lock()
 		switch {
 		case err != nil:
-			p.cut, p.cutAt = was, wasAt
+			p.cut, p.cutAt, p.barred = was, wasAt, wasBarred
 		case kind == "stop" || kind == "suspend" || kind == "delete":
-			p.cut, p.cutAt = true, time.Now()
+			p.cut, p.cutAt, p.barred = true, time.Now(), kind != "stop"
 			for _, w := range s.ops {
 				w.over = w.over || w.id == id // it took over
 			}
@@ -656,7 +663,7 @@ func (s *storm) nextProfile(p *person) {
 			case 0:
 				i.Bad = i.Made + 1
 			case 1:
-				if i.Stiff != i.New { // or it may be on its way into the core
+				if i.Stiff != i.New && i.Stiff != i.Loaded { // or it may be on its way in or out of the core
 					i.Stiff = i.Made + 1
 				}
 			}
@@ -810,9 +817,15 @@ func (s *storm) check() {
 		if p.trouble.After(since) {
 			since = p.trouble
 		}
-		if p.cut && ready && !troubled[p.instance] && time.Since(since) > gateBound && s.isOpen(p.id) {
-			s.wrong("still open", "%s was stopped, suspended or deleted %v ago and is still online; closing could have worked for %v",
-				p.name, time.Since(p.cutAt), time.Since(since))
+		if p.cut && ready && !troubled[p.instance] && time.Since(since) > gateBound {
+			open, portal := s.reach(p.id)
+			if open {
+				s.wrong("still open", "%s was stopped, suspended or deleted %v ago and is still online; closing could have worked for %v",
+					p.name, time.Since(p.cutAt), time.Since(since))
+			}
+			if p.barred && portal {
+				s.wrong("portal still open", "%s was suspended or deleted %v ago; closing could have worked for %v", p.name, time.Since(p.cutAt), time.Since(since))
+			}
 		}
 	}
 	s.router.Edit(func(w *fake.World) {
@@ -873,8 +886,8 @@ func (s *storm) settled() (left []string) {
 	s.router.Edit(func(w *fake.World) {
 		for id, eng := range state.Engineers {
 			if eng.State == store.SetupIncomplete || eng.State == store.Deleting { // they wait for a retry
-				if n := w.Nets[eng.Alloc.CIDR.String()]; n != nil && n.Open {
-					no("%s is %s and open", eng.Name, eng.State)
+				if n := w.Nets[eng.Alloc.CIDR.String()]; n != nil && (n.Open || n.Portal) {
+					no("%s is %s, but open=%v portal=%v", eng.Name, eng.State, n.Open, n.Portal)
 				}
 				continue
 			}
@@ -886,6 +899,9 @@ func (s *storm) settled() (left []string) {
 			up := eng.State == store.Online
 			if net.VLAN != eng.Alloc.VLAN {
 				no("%s has VLAN %d, not %d", eng.Name, net.VLAN, eng.Alloc.VLAN)
+			}
+			if net.Portal != (eng.State != store.Suspended) {
+				no("%s is %s, but portal=%v", eng.Name, eng.State, net.Portal)
 			}
 			if net.Open != up || inst.Running != up || wifi.Enabled != (eng.State != store.Suspended) || eng.Fault != "" && up {
 				no("%s is %s, fault %q, but open=%v running=%v wifi=%v", eng.Name, eng.State, eng.Fault, net.Open, inst.Running, wifi.Enabled)

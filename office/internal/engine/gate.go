@@ -18,7 +18,8 @@ const (
 // errNewer: something newer was decided, so what was being done does not count any more.
 var errNewer = errors.New("something newer was decided")
 
-// gate is the switch of one engineer. It knows nothing of states, operations or other parts, but
+// gate is the switch of one engineer, with three positions: open, portal only, blocked. Closing
+// is going down to one of the last two, and never goes up. It knows nothing of states, operations or other parts, but
 // that nothing opens while nobody knows which office allow-list is in force.
 //
 // Every decision to close or open gives it a new epoch. Whoever wants to open must name the
@@ -28,32 +29,33 @@ var errNewer = errors.New("something newer was decided")
 //
 // Closing is a decision, not a call: close returns at once, and one goroutine repeats the call
 // until it has worked or a newer decision is to open. There is never a second call that closes.
-// One that hangs serves each later decision to close as well, when it takes effect at last.
+// One that hangs serves each later decision for the same position as well, when it takes effect at
+// last. After one for a lower position it must change nothing: it might go up by then.
 type gate struct {
 	e *Engine
 	a numbering.Alloc
 
 	mu      sync.Mutex
 	epoch   int
-	shut    bool          // the last decision was to close
-	closing bool          // the goroutine that closes is there
-	stop    func()        // cancels its call
-	done    bool          // the router has it
-	err     error         // why it does not have it yet
-	void    bool          // the engineer is gone, and the slot may be someone else's
-	changed chan struct{} // closed at the next change of the above
+	want    backend.Access // the last decision
+	closing bool           // the goroutine that closes is there
+	stop    func()         // cancels its call
+	done    bool           // the router has it
+	err     error          // why it does not have it yet
+	void    bool           // the engineer is gone, and the slot may be someone else's
+	changed chan struct{}  // closed at the next change of the above
 }
 
 func (g *gate) now() (epoch int, shut bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.epoch, g.shut
+	return g.epoch, g.want != backend.Open
 }
 
 // decide starts a new epoch. The caller holds mu.
-func (g *gate) decide(shut bool) int {
+func (g *gate) decide(want backend.Access) int {
 	g.epoch++
-	g.shut, g.done, g.err = shut, false, nil
+	g.want, g.done, g.err = want, false, nil
 	if g.stop != nil {
 		g.stop() // it asks again at once
 	}
@@ -76,16 +78,17 @@ func (g *gate) next() chan struct{} {
 	return g.changed
 }
 
-// close decides that nothing passes any more, whatever else is going on.
-func (g *gate) close() int {
+// close decides that no more than to passes from now on, whatever else is going on. Where less was
+// allowed already, it stays so.
+func (g *gate) close(to backend.Access) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.closeNow()
+	return g.closeNow(to)
 }
 
 // closeNow is close for a caller that holds mu.
-func (g *gate) closeNow() int {
-	epoch := g.decide(true)
+func (g *gate) closeNow(to backend.Access) int {
+	epoch := g.decide(min(to, g.want))
 	if g.void || g.closing {
 		return epoch
 	}
@@ -99,10 +102,10 @@ func (g *gate) closeNow() int {
 func (g *gate) closeFrom(epoch int) (int, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.epoch != epoch || g.shut {
+	if g.epoch != epoch || g.want != backend.Open {
 		return epoch, false
 	}
-	return g.closeNow(), true
+	return g.closeNow(backend.PortalOnly), true
 }
 
 // end is for an engineer who was deleted: a call that is still on its way changes nothing, and
@@ -111,14 +114,14 @@ func (g *gate) end() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.void = true
-	g.decide(true)
+	g.decide(backend.Blocked)
 }
 
 func (g *gate) keepClosing() {
 	for {
 		g.mu.Lock()
-		epoch := g.epoch
-		if !g.shut || g.void || g.done {
+		epoch, to := g.epoch, g.want
+		if to == backend.Open || g.void || g.done {
 			g.closing = false
 			g.mu.Unlock()
 			return
@@ -143,10 +146,10 @@ func (g *gate) keepClosing() {
 				return
 			}
 		}
-		err := g.set(ctx, false, func() bool {
+		err := g.set(ctx, to, func() bool {
 			g.mu.Lock()
 			defer g.mu.Unlock()
-			return g.shut && !g.void
+			return g.want == to && !g.void
 		})
 		<-turn
 		cancel()
@@ -177,21 +180,21 @@ func (g *gate) leave() {
 	g.closing = false
 }
 
-func (g *gate) set(ctx context.Context, open bool, current func() bool) error {
+func (g *gate) set(ctx context.Context, access backend.Access, current func() bool) error {
 	ctx, cancel := context.WithTimeout(ctx, min(gateLimit, g.e.StepTimeout))
 	defer cancel()
-	return g.e.Backends.Gate.Set(ctx, g.a, open, current)
+	return g.e.Backends.Gate.Set(ctx, g.a, access, current)
 }
 
 // closeAt closes for someone who started from epoch, and waits for the result of a try. It
 // returns the epoch to go on from. When closing fails it goes on being tried. A call that hangs
 // counts as failed after the time for two: one that had begun before, and its own.
-func (g *gate) closeAt(ctx context.Context, epoch int) (int, error) {
+func (g *gate) closeAt(ctx context.Context, epoch int, to backend.Access) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*min(gateLimit, g.e.StepTimeout))
 	defer cancel()
 	g.mu.Lock()
-	if g.epoch == epoch && !g.shut {
-		epoch = g.closeNow()
+	if g.epoch == epoch && g.want > to {
+		epoch = g.closeNow(to)
 	}
 	g.mu.Unlock()
 	for {
@@ -212,6 +215,17 @@ func (g *gate) closeAt(ctx context.Context, epoch int) (int, error) {
 	}
 }
 
+// renewAt carries out the last decision to close once more, for someone who started from epoch:
+// the network was created anew, and a new one is blocked.
+func (g *gate) renewAt(ctx context.Context, epoch int) (int, error) {
+	g.mu.Lock()
+	if g.epoch == epoch && g.want != backend.Open {
+		epoch = g.closeNow(g.want)
+	}
+	g.mu.Unlock()
+	return g.closeAt(ctx, epoch, backend.PortalOnly)
+}
+
 // openAt opens for someone who started from epoch, unless something newer was decided. It returns
 // backend.ErrStale when only the office allow-list stood in the way.
 func (g *gate) openAt(ctx context.Context, epoch int) (int, error) {
@@ -220,9 +234,9 @@ func (g *gate) openAt(ctx context.Context, epoch int) (int, error) {
 		g.mu.Unlock()
 		return epoch, errNewer
 	}
-	epoch = g.decide(false)
+	epoch = g.decide(backend.Open)
 	g.mu.Unlock()
-	err := g.set(ctx, true, func() bool {
+	err := g.set(ctx, backend.Open, func() bool {
 		now, _ := g.now()
 		return now == epoch && g.e.access.inForce()
 	})

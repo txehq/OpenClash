@@ -26,7 +26,7 @@
 //     may open, or stay open, because the daemon is not there to close it (see Network).
 //
 // On its start the daemon takes over what it finds. An engineer stays open without any call
-// that changes something when the boot is the same, Gate.IsOpen and Network.Inspect
+// that changes something when the boot is the same, Gate.State and Network.Inspect
 // say so, Instances.Inspect gives the process and configuration recorded when the network was opened,
 // and Rules.InForce confirms the stored rules. Everybody else is blocked and checked, but for
 // one case: when a reload was cut off and only the configuration differs, the working profile is
@@ -106,18 +106,33 @@ type Instances interface {
 	Remove(ctx context.Context, a numbering.Alloc) error
 }
 
-// Gate says whether an engineer's traffic may pass, and nothing else: one element in a set of the
+// Access is what an engineer's network may reach. A higher one allows more.
+type Access int
+
+const (
+	// Blocked is nothing at all: suspended, being deleted, or not set up yet.
+	Blocked Access = iota
+	// PortalOnly is the portal, with the DHCP and DNS it needs, and no internet or office service:
+	// stopped, starting, or something is wrong, and the person can see what.
+	PortalOnly
+	// Open adds the engineer's own instance and the office allow-list.
+	Open
+)
+
+func (a Access) String() string { return [...]string{"blocked", "portal only", "open"}[a] }
+
+// Gate says what an engineer's traffic may reach, and nothing else: one element in a set of the
 // feature's firewall table, for example. It is the only thing that cuts a person off at once, so
 // it is small, local and fast, and needs nothing of the other parts.
 type Gate interface {
-	// Set opens or closes the gate. Closing ends all internet and office traffic of the network
-	// and its connections. Opening lets the network reach its own instance and the office
-	// allow-list. current must be asked after every wait, under the same lock as the write: when
+	// Set changes the access. Going down ends at once what is no longer allowed, open connections
+	// too: to PortalOnly those to the internet and the office, to Blocked all. For a network that
+	// does not exist, Blocked and PortalOnly succeed and change nothing. current must be asked after every wait, under the same lock as the write: when
 	// it says false, something newer was decided, and Set must change nothing and return
 	// ErrStale. current is quick and never waits.
-	Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error
-	// IsOpen looks at the router. It changes nothing.
-	IsOpen(ctx context.Context, a numbering.Alloc) (bool, error)
+	Set(ctx context.Context, a numbering.Alloc, access Access, current func() bool) error
+	// State looks at the router. It changes nothing. A network that does not exist is Blocked.
+	State(ctx context.Context, a numbering.Alloc) (Access, error)
 }
 
 // ErrStale is the answer of Gate.Set when current says false.
@@ -127,8 +142,8 @@ var ErrStale = errors.New("something newer was decided for this gate")
 // instance's core sends itself leaves from the router, not from the engineer's interface:
 // the filter must keep that away from private networks as well (see Rules).
 //
-// Blocked and open are states of the kernel, not of a program. While the daemon is down:
-//   - a blocked network stays blocked and an open one stays as limited as it was. No timer,
+// The access is a state of the kernel, not of a program. While the daemon is down:
+//   - a blocked network stays blocked, and another one stays as limited as it was. No timer,
 //     lease or helper process is needed to keep the filter in force;
 //   - an open network leads only into its own instance and to the allow-list. When the core
 //     dies or is replaced there is no internet, never another way out;
@@ -136,7 +151,7 @@ var ErrStale = errors.New("something newer was decided for this gate")
 //     table is removed all the same, the networks have no forwarding left;
 //   - after a boot no engineer network exists or forwards anything until the daemon opens it.
 type Network interface {
-	// Ensure creates the VLAN interface, DHCP and filter. The gate of a new network is closed;
+	// Ensure creates the VLAN interface, DHCP and filter. The gate of a new network is Blocked;
 	// that of one that exists stays as it is.
 	Ensure(ctx context.Context, a numbering.Alloc) error
 	// Inspect reports whether interface, addresses and filter are complete and exactly as Ensure

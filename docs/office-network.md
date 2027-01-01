@@ -22,7 +22,7 @@ refuses to set anyone up.
 4. No shared service restarts. dnsmasq, other DNS services, firewall4 and the other instances
    keep their process ids, and firewall4 is never flushed or fully reloaded.
 5. Fail closed. An engineer whose instance is stopped, crashed, starting or unhealthy has no
-   internet. A reload alone is no reason to block: their traffic still leaves only through their
+   internet. They can only open the portal, to see why. A reload alone is no reason to block: their traffic still leaves only through their
    own core, with the company rules in force. They never reach another profile, instance 1 or a direct route.
 
 ## Parts
@@ -44,7 +44,7 @@ crash or reboot the daemon goes on from the step that was cut off; every step ca
 An operation that ends with an open network starts over from its first step, because a reboot may
 have undone the earlier ones.
 
-A restart of the daemon interrupts nobody. Blocked and open are states of the kernel, so they hold
+A restart of the daemon interrupts nobody. The access is a state of the kernel, so it holds
 while the daemon is down. When it starts it takes over what is there. An engineer stays online,
 untouched, when the kernel's boot id is the one their network was opened under, the network is open,
 the core is the same process with the same configuration, and the stored rules are in force. Only
@@ -216,6 +216,9 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
 
 ## Stop, suspend, delete
 
+- The firewall gives each engineer network one of three kinds of access: open, portal only, or
+  blocked. Stopped, starting and every fault are portal only. Suspended, being deleted and not set
+  up yet are blocked. Going down never waits, and only what was decided last can go up.
 - Stop: no internet; the Wi-Fi password stays; the portal shows and changes nothing.
 - Suspend: no internet, Wi-Fi password off, portal blocked, data kept.
 - Delete: block traffic and close connections, end sessions, delete the Wi-Fi password, erase

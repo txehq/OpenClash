@@ -41,8 +41,9 @@ type Instance struct {
 }
 
 type Net struct {
-	VLAN int  `json:"vlan"`
-	Open bool `json:"open"`
+	VLAN   int  `json:"vlan"`
+	Open   bool `json:"open"`   // everything an engineer may have
+	Portal bool `json:"portal"` // the portal; open includes it
 }
 
 type WiFiUser struct {
@@ -323,8 +324,8 @@ func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
 
 type gate struct{ *Router }
 
-func (f gate) Set(ctx context.Context, a numbering.Alloc, open bool, current func() bool) error {
-	name := "Gate.Close"
+func (f gate) Set(ctx context.Context, a numbering.Alloc, access backend.Access, current func() bool) error {
+	name, open := "Gate.Close", access == backend.Open
 	if open {
 		name = "Gate.Open"
 	}
@@ -342,19 +343,23 @@ func (f gate) Set(ctx context.Context, a numbering.Alloc, open bool, current fun
 			}
 		}
 		if ok {
-			n.Open = open
+			n.Open, n.Portal = open, access >= backend.PortalOnly
 		}
 		return nil
 	})
 }
 
-func (f gate) IsOpen(ctx context.Context, a numbering.Alloc) (open bool, err error) {
-	err = f.call(ctx, "Gate.IsOpen", a.Instance, func(w *World) error {
-		n, ok := w.Nets[a.CIDR.String()]
-		open = ok && n.Open
+func (f gate) State(ctx context.Context, a numbering.Alloc) (access backend.Access, err error) {
+	err = f.call(ctx, "Gate.State", a.Instance, func(w *World) error {
+		switch n := w.Nets[a.CIDR.String()]; {
+		case n != nil && n.Open:
+			access = backend.Open
+		case n != nil && n.Portal:
+			access = backend.PortalOnly
+		}
 		return nil
 	})
-	return open, err
+	return access, err
 }
 
 type network struct{ *Router }

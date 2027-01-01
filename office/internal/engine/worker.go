@@ -69,7 +69,7 @@ type result struct {
 const skipped = "skipped: stopped, suspended, deleted or changed meanwhile"
 
 func (e *Engine) addWorker(p *store.Engineer) *worker {
-	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc}, wake: make(chan struct{}, 1), looked: func() {}, calm: -1, tried: -1}
+	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc, want: backend.Open}, wake: make(chan struct{}, 1), looked: func() {}, calm: -1, tried: -1}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.workers[p.ID] = w
@@ -111,9 +111,18 @@ func (w *worker) again(stop bool) {
 	}
 }
 
+// shutTo is what an engineer may reach while they have no internet. Who was suspended or deleted,
+// or was never set up, doesn't reach the portal either.
+func shutTo(p *store.Engineer) backend.Access {
+	if p != nil && (p.State == store.Online || p.State == store.Stopped) {
+		return backend.PortalOnly
+	}
+	return backend.Blocked
+}
+
 // redo cuts the engineer off at once and makes the worker begin anew.
 func (w *worker) redo() {
-	w.gate.close()
+	w.gate.close(shutTo(eng(w.e, w.id)))
 	w.again(true)
 }
 
@@ -317,7 +326,7 @@ func (w *worker) upkeep(ctx context.Context, p *store.Engineer) error {
 	}
 	_, err := w.cutOff(ctx, p)
 	if !w.made && p.State != store.Deleting && context.Cause(ctx) == nil { // a reboot removes it
-		no := do(w.e, ctx, w.e.Backends.Network.Ensure, p.Alloc)
+		no := w.network(ctx, p)
 		w.made = no == nil
 		err = errors.Join(err, no)
 	}
@@ -541,10 +550,25 @@ func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
 	return nil
 }
 
+// network makes the network there. One that is new is blocked, so who may reach the portal gets that.
+func (w *worker) network(ctx context.Context, p *store.Engineer) error {
+	if err := do(w.e, ctx, w.e.Backends.Network.Ensure, p.Alloc); err != nil {
+		return err
+	}
+	if _, shut := w.gate.now(); !shut || shutTo(p) == backend.Blocked {
+		return nil
+	}
+	access, err := w.e.accessOf(ctx, p)
+	if err == nil && access == backend.Blocked {
+		w.at, err = w.gate.renewAt(ctx, w.at)
+	}
+	return err
+}
+
 // shut closes the gate and waits for the result of a try; it is repeated until it works.
 func (w *worker) shut(ctx context.Context) (string, error) {
 	var err error
-	w.at, err = w.gate.closeAt(ctx, w.at)
+	w.at, err = w.gate.closeAt(ctx, w.at, shutTo(eng(w.e, w.id)))
 	if err == nil || errors.Is(err, errNewer) {
 		return "", err
 	}
@@ -814,7 +838,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 		}
 		return "", nil
 	case "create_network":
-		return "", do(e, ctx, b.Network.Ensure, a)
+		return "", w.network(ctx, p)
 	case "create_wifi":
 		return "", do(e, ctx, b.WiFi.Ensure, wifiUser(p))
 	case "disable_wifi":
@@ -1006,7 +1030,7 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 		return nil
 	}
 	// it may be gone since a reboot
-	if err := do(e, ctx, e.Backends.Network.Ensure, p.Alloc); err != nil {
+	if err := w.network(ctx, p); err != nil {
 		return err
 	}
 	w.made = true
