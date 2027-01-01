@@ -22,7 +22,7 @@ check() { # check <name> <command...>: PASS when it succeeds
 has() { local out; out=$(vm "$2" 2>&1); grep -qF -- "$1" <<< "$out" || { echo "no '$1' in: $out"; return 1; }; }
 refused() { ! vm "$1" || { echo "this worked: $1"; return 1; }; }
 until_ok() { # until_ok <seconds> <command on the VM>
-   local i; for i in $(seq 1 "$(($1 * 2))"); do vm "$2" >/dev/null 2>&1 && return 0; sleep 0.5; done
+   local _; for _ in $(seq 1 "$(($1 * 2))"); do vm "$2" >/dev/null 2>&1 && return 0; sleep 0.5; done
    echo "not within $1 s: $2"; vm "$2; logread | grep -i 'oc-\|FAKE' | tail -15"; return 1
 }
 
