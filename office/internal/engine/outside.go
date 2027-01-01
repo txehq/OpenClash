@@ -199,7 +199,7 @@ func (e *Engine) complete(ctx context.Context, p *store.Engineer) (bool, error) 
 // mend makes the network complete again, and gives who is cut off the access they should have.
 func (w *worker) mend(ctx context.Context, p *store.Engineer) error {
 	calm := w.calm == w.at
-	err := w.network(ctx, p, true)
+	err := w.network(ctx, p)
 	if err == nil && calm {
 		w.calm = w.at
 	}

@@ -142,7 +142,8 @@ The portal's own section is [below](#portal).
   and the daemon tries to empty the list. Networks that are open stay so for the ten seconds this
   may take. If it fails or gives no answer, everyone is blocked until one of the two lists is set.
 - When something outside has changed a network, the allow-list may have changed with it. So nothing opens,
-  not that network nor any other, before the list was set again after that.
+  not that network nor any other, before the list was set again after that. Any network that was not
+  there counts as such a change, also a new engineer's.
 - An online engineer for whom something failed is blocked, the page says why, and the daemon tries
   to bring them back every minute until it works. A failed reload alone is not such a case.
 - The office allow-list: when the daemon starts, or after a change that failed, it sets the stored

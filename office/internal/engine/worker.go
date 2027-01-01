@@ -373,7 +373,7 @@ func (w *worker) upkeep(ctx context.Context, p *store.Engineer) error {
 	}
 	_, err := w.cutOff(ctx, p)
 	if !w.made && p.State != store.Deleting && context.Cause(ctx) == nil { // a reboot removes it
-		no := w.network(ctx, p, p.Opened != nil)
+		no := w.network(ctx, p)
 		w.made = no == nil
 		err = errors.Join(err, no)
 	}
@@ -609,21 +609,20 @@ func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
 }
 
 // network makes the network there. It must be complete, and what is asked of it later must have an
-// answer now, or it would be opened and then closed for want of one. expected says that it was there. One that is new is blocked, so who may reach the portal gets that.
-func (w *worker) network(ctx context.Context, p *store.Engineer, expected bool) error {
-	there := false
-	if expected {
-		there, _ = w.e.complete(ctx, p)
-	}
+// answer now, or it would be opened and then closed for want of one. One that was not there is blocked,
+// so who may reach the portal gets that, and the allow-list is set again before anything opens.
+func (w *worker) network(ctx context.Context, p *store.Engineer) error {
+	there, _ := w.e.complete(ctx, p)
 	err := do(w.e, ctx, w.e.Backends.Network.Ensure, p.Alloc)
-	if err == nil && !there {
+	if !there {
 		var complete bool
-		if complete, err = w.e.complete(ctx, p); err == nil && !complete {
-			err = refuse(http.StatusInternalServerError, "failed", "the network is not complete after it was made")
+		if err == nil {
+			if complete, err = w.e.complete(ctx, p); err == nil && !complete {
+				err = refuse(http.StatusInternalServerError, "failed", "the network is not complete after it was made")
+			}
 		}
-		if expected { // something outside took it away, and perhaps changed the allow-list too
-			w.e.access.lost()
-		}
+		// something outside may have taken it away, and changed the allow-list too
+		w.e.access.lost()
 	}
 	if _, shut := w.gate.now(); !shut || err != nil {
 		return err
@@ -936,7 +935,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	case "keep_profile":
 		return "", w.keep(ctx, p)
 	case "create_network":
-		return "", w.network(ctx, p, w.made || p.Opened != nil)
+		return "", w.network(ctx, p)
 	case "create_wifi":
 		return "", w.ensureWiFi(ctx, p)
 	case "replace_wifi":
@@ -1206,7 +1205,7 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 		return nil
 	}
 	// it may be gone since a reboot
-	if err := w.network(ctx, p, true); err != nil {
+	if err := w.network(ctx, p); err != nil {
 		return err
 	}
 	w.made = true

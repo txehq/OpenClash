@@ -13,6 +13,7 @@ import (
 
 	"github.com/txehq/OpenClash/office/internal/backend"
 	"github.com/txehq/OpenClash/office/internal/backend/fake"
+	"github.com/txehq/OpenClash/office/internal/engine"
 	"github.com/txehq/OpenClash/office/internal/store"
 )
 
@@ -88,28 +89,52 @@ func TestNothingOpensOnADoubtfulList(t *testing.T) {
 
 // The same while an engineer is being set up: their network was made, and is gone before it is opened.
 func TestSetupOnADoubtfulList(t *testing.T) {
-	var mu sync.Mutex
-	done := false
-	inBubble(t, func(r *rig, ctx context.Context, call string, _ int, land func(context.Context) error) error {
-		if call == "Network.SetOfficeAccess" {
-			time.Sleep(7 * time.Second)
-		}
-		if call == "Gate.Open" {
-			r.router.Edit(func(w *fake.World) {
-				if slices.Contains(w.Access, foreign) {
-					t.Error("opened with the foreign list")
+	for _, after := range []string{"Profiles.ExitIP", "Network.Ensure", "a failed Network.Ensure"} {
+		t.Run("after "+after, func(t *testing.T) {
+			var mu sync.Mutex
+			done := false
+			inBubble(t, func(r *rig, ctx context.Context, call string, _ int, land func(context.Context) error) error {
+				if call == "Network.SetOfficeAccess" {
+					time.Sleep(7 * time.Second)
 				}
+				if call == "Gate.Open" {
+					r.router.Edit(func(w *fake.World) {
+						if slices.Contains(w.Access, foreign) {
+							t.Error("opened with the foreign list")
+						}
+					})
+				}
+				err := land(ctx)
+				mu.Lock()
+				defer mu.Unlock()
+				if strings.HasSuffix(after, call) && !done {
+					done = true
+					failed := after != call // it has worked all the same
+					r.router.Edit(func(w *fake.World) {
+						if w.Access = []backend.AccessRule{office1, foreign}; !failed {
+							clear(w.Nets)
+						}
+					})
+					if failed {
+						err = errors.New("no answer")
+					}
+				}
+				return err
+			}, func(r *rig) {
+				id, op, err := r.e.Create(context.Background(), "admin", engine.NewEngineer{Name: "Alex", Email: "alex@example.com", Link: link})
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(3 * time.Second)
+				if r.st.Get().Ops[op].State == store.Failed {
+					if _, err := r.e.Retry(id, "admin"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.want(op, store.Done)
 			})
-		}
-		err := land(ctx)
-		mu.Lock()
-		defer mu.Unlock()
-		if call == "Profiles.ExitIP" && !done {
-			done = true
-			r.router.Edit(func(w *fake.World) { clear(w.Nets); w.Access = []backend.AccessRule{office1, foreign} })
-		}
-		return err
-	}, func(r *rig) { r.create("Alex", false) })
+		})
+	}
 }
 
 // The stored list cannot be set three times, and then the emptying hangs and ignores its limit. From
