@@ -1,6 +1,7 @@
 package live
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -107,10 +108,39 @@ func instanceMark(n int) uint32 { return uint32(0x162 + n - 1) }
 var fakeIPLine = regexp.MustCompile(`(?m)^[^#\n]*?\bfake-ip-range['"]?[ \t]*:[ \t]*['"]?([^\s'"#,}]*)`)
 
 var (
-	commentLine = regexp.MustCompile(`(?m)^[ \t]*#.*$`)
-	escapedKey  = regexp.MustCompile(`"([^"\\\n]*\\(?:[^"\\\n]|\\.)*)"[ \t]*:`)
-	fakeIPKey   = regexp.MustCompile(`fake-ip-range(?:[^6]|$)`)
+	escapedKey = regexp.MustCompile(`"([^"\\\n]*\\(?:[^"\\\n]|\\.)*)"[ \t]*:`)
+	fakeIPKey  = regexp.MustCompile(`fake-ip-range(?:[^6]|$)`)
 )
+
+// withoutComments removes YAML comments. A # starts one at the beginning of a line or after
+// a space, outside quotes. A quote counts where a text can begin, not inside a word.
+func withoutComments(b []byte) []byte {
+	var out []byte
+	for _, line := range bytes.SplitAfter(b, []byte("\n")) {
+		quote, begins := byte(0), true // begins: a text can begin here
+	scan:
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			switch {
+			case quote != 0:
+				if c == '\\' && quote == '"' {
+					i++
+				} else if c == quote {
+					quote, begins = 0, false
+				}
+			case c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t'):
+				line = append(bytes.Clone(line[:i]), '\n')
+				break scan
+			case (c == '"' || c == '\'') && begins:
+				quote = c
+			case c != ' ' && c != '\t':
+				begins = strings.IndexByte(":,[{-?", c) >= 0
+			}
+		}
+		out = append(out, line...)
+	}
+	return out
+}
 
 // profileFakeIP is the range a profile names, or luci-app-openclash's default. It is an error
 // when there is more than one answer or none that can be read.
@@ -119,8 +149,9 @@ func profileFakeIP(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	b = withoutComments(b)
 	// the key anywhere the pattern did not read it, such as twice in a line: do not guess
-	if len(fakeIPKey.FindAll(commentLine.ReplaceAll(b, nil), -1)) != len(fakeIPLine.FindAll(b, -1)) {
+	if len(fakeIPKey.FindAll(b, -1)) != len(fakeIPLine.FindAll(b, -1)) {
 		return "", errors.New("fake-ip-range is written in a way that is not understood")
 	}
 	for _, m := range escapedKey.FindAllSubmatch(b, -1) {

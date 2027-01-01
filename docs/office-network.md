@@ -47,7 +47,8 @@ A restart of the daemon interrupts nobody. Blocked and open are states of the ke
 while the daemon is down. When it starts it takes over what is there. An engineer stays online,
 untouched, when the kernel's boot id is the one their network was opened under, the network is open,
 the core is the same process with the same configuration, and the stored rules are in force. Only
-their exit is checked again, in the background, and only they are blocked if that fails. An engineer
+their exit is checked again, in the background, and only they are blocked if that fails. A full disk
+is no such failure: what cannot be written is logged, and the network stays as it is. An engineer
 for whom something differs, cannot be read or was in the middle of a change is blocked until they
 have been checked. After a reboot that is everyone. The office allow-list is the one thing all
 share: if the daemon cannot set it, it blocks everyone, because nobody knows which list is in force.
@@ -200,7 +201,8 @@ Codes: `invalid_token`, `sign_in_unavailable`, `no_profile`, `suspended`, `sessi
   retry succeeds. The sign-in account and shared settings are never deleted.
 - When blocking the traffic fails, the core is still stopped and, for suspend and delete, the
   Wi-Fi password still turned off. The block is repeated every minute until it works.
-- These three do not wait for an operation that is running for the person: they cancel it.
+- These three do not wait for whatever is running for the person, work in the background included:
+  they cancel it. If it does not stop at once, the traffic is blocked before it has.
 - What stays after a deletion is a log for 90 days: who, by whom, when, the action and its result.
   No link, password, rule or profile.
 

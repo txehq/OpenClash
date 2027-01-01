@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -78,12 +79,14 @@ func (r *Router) Snapshot(ctx context.Context) (Snapshot, error) {
 		if err != nil {
 			return snap, fmt.Errorf("read the firewall rules: %w", err)
 		}
-		if nftNamedMark.Match(out) {
+		if nftNeedsSets.Match(out) {
 			if out, err = exec.CommandContext(ctx, r.NFT, "list", "ruleset").Output(); err != nil {
 				return snap, fmt.Errorf("read the firewall sets: %w", err)
 			}
 		}
-		parseMarks(&snap, string(out))
+		if err := parseMarks(&snap, string(out)); err != nil {
+			return snap, err
+		}
 	}
 	return snap, nil
 }
@@ -245,18 +248,30 @@ func readPorts(snap *Snapshot, path, proto string) error {
 	return sc.Err()
 }
 
-// The terse listing leaves out what named sets and maps hold; when a rule compares a mark with
-// one of them, parseMarks needs the full listing.
+// The terse listing leaves out what named sets and maps hold; when one holds marks, or a rule
+// compares a mark with one, parseMarks needs the full listing.
 var (
-	nftMark = regexp.MustCompile(`\b(?:meta|ct) mark (?:(?:&|and) (0x[0-9a-f]+) )?(?:set |== |!= )?(0x[0-9a-f]+)(?:-(0x[0-9a-f]+))?`)
-	// "meta mark [& mask] ... { values }" and "... @name", within one rule
-	nftMarkSet   = regexp.MustCompile(`\b(?:meta|ct) mark (?:(?:&|and) (0x[0-9a-f]+) )?[^\n{@]*(?:\{([^}]*)\}|@(\w+))`)
-	nftHex       = regexp.MustCompile(`\b(0x[0-9a-f]+)(?:-(0x[0-9a-f]+))?`)
-	nftNamed     = regexp.MustCompile(`(?m)^\s*(?:set|map) (\w+) \{\n((?:[^}]|\}[^\n])*?elements = \{[^}]*\})`)
-	nftNamedMark = regexp.MustCompile(`\b(?:meta|ct) mark [^\n{@]*@\w+`)
+	nftNeedsSets = regexp.MustCompile(`(?m)^\s*type(?:of)? .*\bmark\b|\b(?:meta|ct) mark\b.*@`)
+	nftQuoted    = regexp.MustCompile(`"[^"\n]*"`)
+	nftWrapped   = regexp.MustCompile(`,[ \t]*\n\s*`)
+	nftBlock     = regexp.MustCompile(`^(set|map|flowtable|meter) (\S+) \{$`)
+	nftElements  = regexp.MustCompile(`^elements = \{(.*)\}$`)
+	nftType      = regexp.MustCompile(`^type(?:of)? `)
+	nftMarkWord  = regexp.MustCompile(`\bmark\b`)
+	nftMark      = regexp.MustCompile(`\b(?:meta|ct) mark\b`)
+	// what follows "meta mark": a mask, then a value, a range, a list or a named set
+	nftMask   = regexp.MustCompile(`^ (?:&|and) (0x[0-9a-f]+)`)
+	nftBits   = regexp.MustCompile(`^ (?:\||\^|or|xor) (0x[0-9a-f]+)`)
+	nftValue  = regexp.MustCompile(`^ (?:(?:set|==|!=) )?(0x[0-9a-f]+)(?:-(0x[0-9a-f]+)|/([0-9]+))?`)
+	nftDirect = regexp.MustCompile(`^ (?:(?:==|!=|vmap) )?\{`)
+	nftList   = regexp.MustCompile(`\{([^}]*)\}`)
+	nftRef    = regexp.MustCompile(`@([\w./\\-]+)(,?)`)
+	nftHex    = regexp.MustCompile(`\b(0x[0-9a-f]+)(?:-(0x[0-9a-f]+)|/([0-9]+))?`)
 )
 
-func addMarks(snap *Snapshot, mask, from, to string) {
+// addMarks adds one mark, the range from-to, or from/bits, which is how nft prints a range
+// that is one block. What is no number cannot come here.
+func addMarks(snap *Snapshot, mask, from, to, bits string) {
 	m := uint64(0xffffffff)
 	if mask != "" {
 		var err error
@@ -266,6 +281,11 @@ func addMarks(snap *Snapshot, mask, from, to string) {
 	}
 	a, err := strconv.ParseUint(from, 0, 32)
 	if err != nil {
+		return
+	}
+	if n, err := strconv.Atoi(bits); err == nil && n <= 32 {
+		m &= 0xffffffff << (32 - n) & 0xffffffff
+		snap.Marks = append(snap.Marks, Mark{uint32(a & m), uint32(m), fmt.Sprintf("a firewall rule with marks %#x/%d", a, n)})
 		return
 	}
 	if to == "" {
@@ -288,18 +308,115 @@ func addMarks(snap *Snapshot, mask, from, to string) {
 	}
 }
 
-func parseMarks(snap *Snapshot, ruleset string) {
-	for _, m := range nftMark.FindAllStringSubmatch(ruleset, -1) {
-		addMarks(snap, m[1], m[2], m[3])
-	}
-	named := map[string]string{}
-	for _, m := range nftNamed.FindAllStringSubmatch(ruleset, -1) {
-		_, values, _ := strings.Cut(m[2], "elements = {")
-		named[m[1]] += values
-	}
-	for _, m := range nftMarkSet.FindAllStringSubmatch(ruleset, -1) {
-		for _, v := range nftHex.FindAllStringSubmatch(m[2]+" "+named[m[3]], -1) {
-			addMarks(snap, m[1], v[1], v[2])
+// nftSet is a declared set or map, or several of one name in different tables.
+type nftSet struct {
+	marks    bool // its keys or values are marks
+	elements string
+}
+
+// readSets finds the declared sets and maps. What holds marks must be readable.
+func readSets(lines []string) (map[string]*nftSet, error) {
+	sets := map[string]*nftSet{}
+	for i := 0; i < len(lines); i++ {
+		m := nftBlock.FindStringSubmatch(strings.TrimSpace(lines[i]))
+		if m == nil {
+			continue
+		}
+		name, typed, marks, elements := m[2], m[1] == "flowtable", false, ""
+		for i++; i < len(lines) && strings.TrimSpace(lines[i]) != "}"; i++ {
+			l := strings.TrimSpace(lines[i])
+			if nftType.MatchString(l) {
+				typed, marks = true, nftMarkWord.MatchString(l)
+			}
+			if el := nftElements.FindStringSubmatch(l); el != nil {
+				elements = el[1]
+			} else if strings.HasPrefix(l, "elements") {
+				return nil, fmt.Errorf("the elements of the firewall set %s cannot be read", name)
+			}
+		}
+		if !typed {
+			return nil, fmt.Errorf("the firewall set %s has no type that can be read", name)
+		}
+		if marks && !allMarks(elements) {
+			return nil, fmt.Errorf("the firewall set %s holds a mark that cannot be read", name)
+		}
+		if sets[name] == nil {
+			sets[name] = &nftSet{}
+		}
+		if marks {
+			sets[name].marks = true
+			sets[name].elements += "," + elements
 		}
 	}
+	return sets, nil
+}
+
+// allMarks says that each element has a number. A mark can also be shown as a name.
+func allMarks(elements string) bool {
+	for _, el := range strings.Split(elements, ",") {
+		el = strings.TrimSpace(el)
+		if el != "" && !strings.HasPrefix(el, "*") && !nftHex.MatchString(el) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseMarks adds every mark that a firewall rule or set names. It is an error when one
+// cannot be told: a mark in use must not be given to an engineer.
+func parseMarks(snap *Snapshot, ruleset string) error {
+	ruleset = nftWrapped.ReplaceAllString(nftQuoted.ReplaceAllString(ruleset, `""`), ", ")
+	lines := strings.Split(ruleset, "\n")
+	sets, err := readSets(lines)
+	if err != nil {
+		return err
+	}
+	addAll := func(mask, values string) {
+		for _, v := range nftHex.FindAllStringSubmatch(values, -1) {
+			addMarks(snap, mask, v[1], v[2], v[3])
+		}
+	}
+	for _, s := range sets {
+		addAll("", s.elements)
+	}
+	for _, line := range lines {
+		at := nftMark.FindAllStringIndex(line, -1)
+		for i, m := range at {
+			end := len(line)
+			if i+1 < len(at) {
+				end = at[i+1][0]
+			}
+			rest, mask := strings.NewReplacer("(", "", ")", "").Replace(line[m[1]:end]), ""
+			if k := nftMask.FindStringSubmatch(rest); k != nil {
+				mask, rest = k[1], rest[len(k[0]):]
+			}
+			if b := nftBits.FindStringSubmatch(rest); b != nil {
+				addMarks(snap, b[1], b[1], "", "") // every packet gets these bits
+			}
+			if v := nftValue.FindStringSubmatch(rest); v != nil {
+				addMarks(snap, mask, v[1], v[2], v[3])
+			}
+			direct := nftDirect.MatchString(rest)
+			for _, l := range nftList.FindAllStringSubmatch(rest, -1) {
+				if direct && !allMarks(l[1]) {
+					return errors.New("a firewall rule names a mark that cannot be read")
+				}
+				direct = false
+				addAll(mask, l[1])
+			}
+			for _, r := range nftRef.FindAllStringSubmatch(rest, -1) {
+				if r[2] != "" {
+					continue // a piece of the packet, such as @nh,96,32
+				}
+				s := sets[r[1]]
+				if s == nil {
+					return fmt.Errorf("a firewall rule compares a mark with the set %s, which cannot be found", r[1])
+				}
+				if mask != "" {
+					addAll(mask, s.elements)
+				}
+			}
+		}
+	}
+	return nil
 }

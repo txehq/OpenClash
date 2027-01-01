@@ -1707,3 +1707,369 @@ func TestReconcileGivesWayToAReload(t *testing.T) {
 		t.Errorf("after the reload: %v", late)
 	}
 }
+
+// ---- old knowledge and full disks ----
+
+// The check in the background passes, but what it found cannot be written.
+func TestFullDiskDoesNotBlockTheHealthy(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.close()
+	r = open(t, dir, false)
+	r.e.RetryEvery = 20 * time.Millisecond
+	repair := breakDisk(t, dir)
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the exit is checked", func() bool { return slices.Contains(r.calls(), r.call("Profiles.ExitIP", id)) })
+	time.Sleep(60 * time.Millisecond)
+	if !r.openNet(id) {
+		t.Error("a healthy engineer was blocked because the disk is full")
+	}
+	repair()
+	r.idle()
+	if c := r.call("Network.Block", id); slices.Contains(r.calls(), c) {
+		t.Errorf("%s was called", c)
+	}
+	r.consistent()
+}
+
+// The exit is really down and the disk is full: blocked now, and back once both work.
+func TestFailedRecheckOnAFullDiskRecovers(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id := r.create("Alex", false)
+	r.close()
+	r = open(t, dir, false)
+	r.e.RetryEvery = 20 * time.Millisecond
+	repair := breakDisk(t, dir)
+	r.fail("Profiles.ExitIP", "no answer")
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "blocked", func() bool { return !r.openNet(id) })
+	time.Sleep(60 * time.Millisecond)
+	repair()
+	eventually(t, "the fault is written", func() bool { return r.st.Get().Engineers[id].Fault != "" })
+	r.fail("Profiles.ExitIP", "")
+	eventually(t, "open again", func() bool { return r.openNet(id) && r.st.Get().Engineers[id].Fault == "" })
+}
+
+// While the daemon still continues another operation, an administrator reloads Alex. The
+// reconciliation planned for Alex at the start must not come after it.
+func TestStaleReconcileLeavesAReloadAlone(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	id, other := r.create("Alex", false), r.create("Blake", false)
+	r.close()
+	r = openBoot(t, dir, false, "boot-2")
+	r.e.RetryEvery = 100 * time.Millisecond
+	err := r.st.Update(func(s *store.State) error { // Blake's reload was cut off
+		s.Ops["op_x"] = &store.Op{ID: "op_x", Kind: "follow_on", Engineer: other, State: store.Running, Attempt: 1,
+			Created: time.Now(), Steps: []store.Step{{Name: "follow_now", State: store.Pending}}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blake, opening, goOn := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	r.e.Hook = func(p string) {
+		if p == "before step follow_now" {
+			<-blake
+		}
+	}
+	n := r.st.Get().Engineers[id].Alloc.Instance
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, i int) error {
+		if call == "Network.Open" && i == n {
+			once.Do(func() { close(opening); <-goOn })
+		}
+		return nil
+	}
+	if err := r.e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reload := r.do(id, "reload")
+	<-opening
+	close(blake)
+	time.Sleep(60 * time.Millisecond) // the start comes to Alex and finds them busy
+	close(goOn)
+	r.want(reload, store.Done)
+	block := r.call("Network.Block", id)
+	count := func() (c int) {
+		for _, x := range r.calls() {
+			if x == block {
+				c++
+			}
+		}
+		return c
+	}
+	before := count()
+	time.Sleep(300 * time.Millisecond)
+	r.idle()
+	if now := count(); now != before {
+		t.Errorf("the network was blocked %d more times after the reload was done", now-before)
+	}
+	r.consistent()
+}
+
+// before is the fake router's hook.
+type before = func(ctx context.Context, call string, instance int) error
+
+// Whatever holds an engineer, a suspend gets its turn at once and ends the traffic.
+func TestSuspendWaitsForNobody(t *testing.T) {
+	hang := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	for name, hold := range map[string]func(r *rig, id string, set func(before), reached func()){
+		"cleanup in the background": func(r *rig, id string, set func(before), reached func()) {
+			r.fail("Network.Block", "nft does not answer")
+			r.want(r.do(id, "reload"), store.Failed)
+			r.fail("Network.Block", "")
+			set(func(ctx context.Context, call string, _ int) error {
+				if call == "Network.Block" && !r.suspended(id) {
+					reached()
+					return hang(ctx)
+				}
+				return nil
+			})
+		},
+		"cleanup after a failed reload": func(r *rig, id string, set func(before), reached func()) {
+			var n atomic.Int32
+			set(func(ctx context.Context, call string, _ int) error {
+				if call == "Instances.Reload" {
+					return errors.New("no")
+				}
+				if call == "Network.Block" && !r.suspended(id) && n.Add(1) == 2 { // the first is the step
+					reached()
+					return hang(ctx)
+				}
+				return nil
+			})
+			r.do(id, "reload")
+		},
+		"old rules being restored": func(r *rig, id string, set func(before), reached func()) {
+			var n atomic.Int32
+			set(func(ctx context.Context, call string, _ int) error {
+				if call != "Rules.Apply" {
+					return nil
+				}
+				if n.Add(1) == 1 {
+					return errors.New("no")
+				}
+				reached()
+				return hang(ctx)
+			})
+			go func() { _, _ = r.e.SetPersonal(id, 0, rule("mine.example.com"), false) }()
+		},
+		"the allow-list being set": func(r *rig, id string, set func(before), reached func()) {
+			setting := make(chan struct{})
+			var once sync.Once
+			set(func(ctx context.Context, call string, _ int) error {
+				switch call {
+				case "Network.SetOfficeAccess":
+					once.Do(func() { close(setting) })
+					return hang(ctx)
+				case "Instances.Inspect": // the last thing before the network is opened
+					reached()
+				}
+				return nil
+			})
+			if _, err := r.e.SetOfficeAccess("admin", store.OfficeAccess{}); err != nil {
+				r.t.Fatal(err)
+			}
+			<-setting
+			r.do(id, "reload")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := open(t, t.TempDir(), true)
+			r.e.RetryEvery, r.e.StepTimeout = 20*time.Millisecond, 1500*time.Millisecond
+			var now atomic.Value
+			now.Store(before(func(context.Context, string, int) error { return nil }))
+			r.router.Before = func(ctx context.Context, call string, n int) error { return now.Load().(before)(ctx, call, n) }
+			id := r.create("Alex", false)
+			held := make(chan struct{})
+			var once sync.Once
+			hold(r, id, func(b before) { now.Store(b) }, func() { once.Do(func() { close(held) }) })
+			<-held
+			time.Sleep(20 * time.Millisecond)
+			begin := time.Now()
+			r.want(r.do(id, "suspend"), store.Done)
+			if d := time.Since(begin); d > time.Second {
+				t.Errorf("the suspend took %v", d)
+			}
+			r.router.Edit(func(w *fake.World) {
+				if w.WiFi[id].Enabled {
+					t.Error("the Wi-Fi password still works")
+				}
+			})
+			if r.openNet(id) {
+				t.Error("the network is open")
+			}
+		})
+	}
+}
+
+func (r *rig) suspended(id string) bool { return r.st.Get().Engineers[id].State == store.Suspended }
+
+// A call that does not obey its context holds the engineer. The traffic ends nevertheless.
+func TestSuspendBlocksPastAStuckCall(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	id := r.create("Alex", false)
+	stuck, goOn := make(chan struct{}), make(chan struct{})
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Profiles.Import" {
+			close(stuck)
+			<-goOn
+		}
+		return nil
+	}
+	r.do(id, "reload")
+	<-stuck
+	op := r.do(id, "suspend")
+	for end := time.Now().Add(time.Second); r.openNet(id) && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if r.openNet(id) {
+		t.Error("the network stays open until the stuck call returns")
+	}
+	close(goOn)
+	r.want(op, store.Done)
+	r.idle()
+	r.consistent()
+}
+
+// Cleanup that waits behind a reload gets the engineer before the suspend that took over the
+// reload. It must not keep the suspend waiting.
+func TestSuspendOvertakesWhoeverWaits(t *testing.T) {
+	r := open(t, t.TempDir(), true)
+	r.e.RetryEvery, r.e.StepTimeout = 20*time.Millisecond, 1500*time.Millisecond
+	id := r.create("Alex", false)
+	r.fail("Network.Block", "nft does not answer")
+	r.want(r.do(id, "reload"), store.Failed) // its cleanup is repeated
+	r.fail("Network.Block", "")
+	stuck, goOn := make(chan struct{}), make(chan struct{})
+	var wifi atomic.Bool
+	r.router.Before = func(ctx context.Context, call string, _ int) error {
+		switch call {
+		case "Profiles.Import":
+			close(stuck)
+			<-goOn
+		case "WiFi.Disable":
+			wifi.Store(true)
+		case "Instances.Stop": // the suspend does this after the Wi-Fi, the cleanup before
+			if !wifi.Load() {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	op, err := r.e.Retry(id, "admin")
+	if err != nil {
+		t.Skip("the cleanup was faster:", err)
+	}
+	<-stuck
+	time.Sleep(60 * time.Millisecond) // the cleanup waits for its turn now
+	begin := time.Now()
+	suspend := r.do(id, "suspend")
+	close(goOn)
+	r.want(suspend, store.Done)
+	r.want(op, store.Failed)
+	if d := time.Since(begin); d > time.Second {
+		t.Errorf("the suspend took %v", d)
+	}
+}
+
+// A reconciliation could not write its end. While that waits for the disk, everyone is
+// reloaded. Its old failure must not be put on an engineer who is online again.
+func TestLateFailureIsNotPutOnANewerReload(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.e.RetryEvery = 300 * time.Millisecond
+	id := r.create("Alex", false)
+	full := make(chan func(), 1)
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Instances.Reload" {
+			once.Do(func() { full <- breakDisk(t, dir) })
+		}
+		return nil
+	}
+	reload := r.do(id, "reload")
+	eventually(t, "closed", func() bool { return !r.openNet(id) })
+	repair := <-full
+	time.Sleep(30 * time.Millisecond)
+	repair()
+	all, err := r.e.ReloadAll("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.want(all, store.Done)
+	if r.st.Get().Ops[reload].State != store.Running {
+		t.Skip("the old reload ended first")
+	}
+	r.want(reload, store.Failed)
+	if f := r.st.Get().Engineers[id].Fault; f != "" || !r.openNet(id) {
+		t.Errorf("open %v, fault %q", r.openNet(id), f)
+	}
+}
+
+// A reload of everyone fails for one, and the disk is full: the fault is written later.
+func TestFaultIsWrittenLater(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	id := r.create("Alex", false)
+	full := make(chan func(), 1)
+	r.router.Before = func(_ context.Context, call string, _ int) error {
+		if call == "Instances.Reload" {
+			full <- breakDisk(t, dir)
+			return errors.New("no")
+		}
+		return nil
+	}
+	op, err := r.e.ReloadAll("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repair := <-full
+	eventually(t, "closed", func() bool { return !r.openNet(id) })
+	time.Sleep(50 * time.Millisecond)
+	repair()
+	r.want(op, store.Failed)
+	eventually(t, "a fault", func() bool { return r.st.Get().Engineers[id].Fault != "" })
+}
+
+// New company rules could not be recorded for anyone, so nobody has them. Taking them back
+// must not touch, and on a failure block, those who never got them.
+func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
+	dir := t.TempDir()
+	r := open(t, dir, true)
+	r.e.RetryEvery = 20 * time.Millisecond
+	ids := []string{r.create("Alex", false), r.create("Blake", false), r.create("Casey", false)}
+	last := ids[2]
+	n := r.st.Get().Engineers[last].Alloc.Instance
+	full := make(chan func(), 1)
+	var once sync.Once
+	r.router.Before = func(_ context.Context, call string, i int) error {
+		if call == "Rules.Apply" {
+			once.Do(func() { full <- breakDisk(t, dir) })
+			if i == n {
+				return errors.New("no")
+			}
+		}
+		return nil
+	}
+	op, err := r.e.SetCompanyRules("admin", 0, rule("one.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repair := <-full
+	time.Sleep(60 * time.Millisecond)
+	repair()
+	r.want(op, store.Failed)
+	if !r.openNet(last) {
+		t.Error("someone who never got the new rules was blocked")
+	}
+}

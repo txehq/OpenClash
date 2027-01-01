@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +80,12 @@ func (e *Engine) carryOn(cutShort []string, kept map[string]bool) {
 	var left sync.WaitGroup
 	for _, id := range cutShort {
 		if op := e.Store.Get().Ops[id]; op != nil && op.State == store.Running {
+			e.admit.Lock()
+			now := e.Store.Get().Ops[id]
+			if kinds[op.Kind].takesOver && now != nil && now.State == store.Running {
+				e.locks.takeOver(op.Engineer, id)
+			}
+			e.admit.Unlock()
 			left.Add(1)
 			e.wg.Add(1)
 			go func() { defer e.wg.Done(); defer left.Done(); e.run(id) }()
@@ -94,26 +99,51 @@ func (e *Engine) carryOn(cutShort []string, kept map[string]bool) {
 			return
 		}
 		for id := range e.Store.Get().Engineers {
-			opened := e.opened.of(id)
 			p := eng(e, id)
 			if p == nil {
 				continue
 			}
 			switch p.State {
 			case store.Online:
-				if kept[id] || e.mismatch(p) == "" { // or a continued operation opened it
+				if kept[id] {
 					continue
 				}
-				if err := e.reconcile(id, opened, false); err != nil {
+				// takeOver closed it when nothing had been opened yet; any other count
+				// means that an operation has opened it since
+				if err := e.reconcile(id, 0, false); !settled(err) {
 					e.Logger.Warn("not reconciled yet", "engineer", id, "reason", e.scrub(err.Error()))
-					e.reconcileLater(id, false)
+					e.reconcileLater(id, 0, false)
 				}
 			case store.Stopped, store.Suspended:
-				if _, err := e.Begin(id, "keep_blocked", "system", nil); err != nil {
-					e.closeLater(id, e.RetryEvery)
-				}
+				e.keepBlocked(id)
 			case store.Deleting: // its deletion failed and waits for a retry
 				e.closeLater(id, 0)
+			}
+		}
+	}()
+}
+
+// keepBlocked begins keep_blocked as soon as it can. takeOver has blocked the network already.
+// Once the engineer is in another state there is nothing to do.
+func (e *Engine) keepBlocked(engineer string) {
+	begin := func() bool {
+		_, err := e.Begin(engineer, "keep_blocked", "system", nil)
+		return settled(err)
+	}
+	if begin() {
+		return
+	}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		for {
+			select {
+			case <-time.After(e.RetryEvery):
+			case <-e.ctx.Done():
+				return
+			}
+			if begin() {
+				return
 			}
 		}
 	}()
@@ -173,10 +203,10 @@ func (e *Engine) takeOver(inMiddle map[string]bool) map[string]bool {
 			}
 			e.Logger.Info("blocked until it is checked", "engineer", id, "reason", why)
 			if p.State == store.Online || p.State == store.SetupIncomplete {
-				e.closeAfter(kind{serves: true}, id)
+				e.closeAfter(e.ctx, kind{serves: true}, id)
 				return
 			}
-			err := e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+			err := e.alone(e.ctx, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
 			if err != nil {
 				e.Logger.Error("the network could not be blocked", "engineer", id, "error", e.scrub(err.Error()))
 				e.closeLater(id, e.RetryEvery)
@@ -267,13 +297,32 @@ func (e *Engine) recheck(engineer string) {
 		if p := eng(e, engineer); p == nil || p.State != store.Online || p.Fault != "" {
 			return
 		}
-		_, err = e.step(ctx, "check_exit", engineer)
-		if err == nil || e.ctx.Err() != nil || errors.Is(context.Cause(ctx), errTakenOver) {
+		ip, err := e.exitIP(ctx, engineer)
+		if e.ctx.Err() != nil || takenOver(ctx) {
+			return
+		}
+		if err == nil {
+			// only for the page: when it cannot be written, the network is as healthy as before
+			err = e.Store.Update(func(s *store.State) error {
+				if p := s.Engineers[engineer]; p != nil {
+					p.ExitIP = ip
+				}
+				return nil
+			})
+			if err != nil {
+				e.Logger.Warn("the exit address could not be written", "engineer", engineer, "error", e.scrub(err.Error()))
+			}
 			return
 		}
 		e.Logger.Warn("blocked: the exit check after the start failed", "engineer", engineer, "reason", e.explain(err, "step", "check_exit"))
-		e.closeAfter(kind{serves: true}, engineer)
+		e.closeAfter(ctx, kind{serves: true}, engineer)
 		e.setFault(engineer, "recheck failed at check_exit")
-		e.reconcileLater(engineer, true)
+		e.reconcileLater(engineer, e.opened.of(engineer), true)
 	}()
+}
+
+func (e *Engine) exitIP(ctx context.Context, engineer string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.StepTimeout)
+	defer cancel()
+	return e.Backends.Profiles.ExitIP(ctx, eng(e, engineer).Alloc)
 }

@@ -74,8 +74,9 @@ type Engine struct {
 	locks  locks
 	heavy  chan struct{}
 	opened openings
-	access sync.Mutex // held from setting an office allow-list until it is the stored one
-	known  bool       // the stored allow-list is in force; guarded by access
+	faults openings      // counts setFault, so that only the last one is written later
+	access chan struct{} // one place, held from setting an office allow-list until it is the stored one
+	known  bool          // the stored allow-list is in force; guarded by access
 
 	// RetryEvery is the pause before a failed reconciliation runs again.
 	RetryEvery time.Duration
@@ -89,7 +90,7 @@ type Engine struct {
 func New(o Options) *Engine {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Engine{Options: o, Sessions: newSessions(o.Now), ctx: ctx, cancel: cancel,
-		heavy: make(chan struct{}, atOnce), RetryEvery: time.Minute, StepTimeout: 2 * time.Minute, Hook: func(string) {}}
+		heavy: make(chan struct{}, atOnce), access: make(chan struct{}, 1), RetryEvery: time.Minute, StepTimeout: 2 * time.Minute, Hook: func(string) {}}
 }
 
 // again marks the steps of a retry or a recovery as not done. An operation that ends with an
@@ -105,11 +106,16 @@ func again(op *store.Op) {
 
 // reconcile begins a reconciliation, unless the network was opened since opened was read. That
 // is decided in the write that accepts it. waiting limits it to someone whose last
-// reconciliation or exit check failed, and who still waits for the next.
+// reconciliation or exit check failed, and who still waits for the next; the fault may be
+// missing when the disk was full.
+//
+// The caller must know that the network was closed while the count was opened: it closed it,
+// under the engineer's lock or that of the allow-list. The count alone then tells for ever
+// whether somebody opened it again. A count read later, such as after a refusal, does not.
 func (e *Engine) reconcile(engineer string, opened int, waiting bool) error {
 	_, err := e.Begin(engineer, "reconcile", "system", func(p *store.Engineer) error {
 		if e.opened.of(engineer) != opened ||
-			waiting && !strings.HasPrefix(p.Fault, "reconcile ") && !strings.HasPrefix(p.Fault, "recheck ") {
+			waiting && p.Fault != "" && !strings.HasPrefix(p.Fault, "reconcile ") && !strings.HasPrefix(p.Fault, "recheck ") {
 			return refuse(http.StatusConflict, "superseded", "something newer has happened")
 		}
 		return nil
@@ -118,9 +124,8 @@ func (e *Engine) reconcile(engineer string, opened int, waiting bool) error {
 }
 
 // reconcileLater repeats a reconciliation that failed or could not begin: after a reboot the
-// internet connection may come up later than this service.
-func (e *Engine) reconcileLater(engineer string, waiting bool) {
-	opened := e.opened.of(engineer)
+// internet connection may come up later than this service. See reconcile for opened.
+func (e *Engine) reconcileLater(engineer string, opened int, waiting bool) {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
@@ -130,13 +135,17 @@ func (e *Engine) reconcileLater(engineer string, waiting bool) {
 			case <-e.ctx.Done():
 				return
 			}
-			err := e.reconcile(engineer, opened, waiting)
-			var no *Error
-			if err == nil || errors.As(err, &no) && no.Code != "busy" {
+			if settled(e.reconcile(engineer, opened, waiting)) {
 				return // when it fails again, it comes back here by itself
 			}
 		}
 	}()
+}
+
+// settled says that Begin need not be tried again: it accepted, or something newer happened.
+func settled(err error) bool {
+	var no *Error
+	return err == nil || errors.As(err, &no) && no.Code != "busy"
 }
 
 // Close stops after the current step; the journal continues at the next Start.
@@ -152,7 +161,8 @@ func (e *Engine) Close() {
 	}
 }
 
-// locks is one lock per engineer. Whoever holds it can be cancelled by takeOver.
+// locks is one lock per engineer. takeOver cancels whoever holds it, and whoever gets it
+// before the operation that took over.
 type locks struct {
 	mu sync.Mutex
 	m  map[string]*lock
@@ -161,6 +171,7 @@ type locks struct {
 type lock struct {
 	sem    chan struct{}
 	cancel context.CancelCauseFunc // of the holder
+	next   string                  // the operation that took over and has not had the lock yet
 }
 
 func (l *locks) get(id string) *lock {
@@ -176,6 +187,10 @@ func (l *locks) get(id string) *lock {
 }
 
 func (l *locks) acquire(ctx context.Context, id string) (context.Context, func(), error) {
+	return l.acquireFor(ctx, id, "")
+}
+
+func (l *locks) acquireFor(ctx context.Context, id, op string) (context.Context, func(), error) {
 	k := l.get(id)
 	select {
 	case k.sem <- struct{}{}:
@@ -185,6 +200,13 @@ func (l *locks) acquire(ctx context.Context, id string) (context.Context, func()
 	held, cancel := context.WithCancelCause(ctx)
 	l.mu.Lock()
 	k.cancel = cancel
+	switch k.next {
+	case "":
+	case op:
+		k.next = ""
+	default:
+		cancel(errTakenOver)
+	}
 	l.mu.Unlock()
 	return held, func() {
 		l.mu.Lock()
@@ -195,13 +217,44 @@ func (l *locks) acquire(ctx context.Context, id string) (context.Context, func()
 	}, nil
 }
 
-func (l *locks) takeOver(id string) {
+func (l *locks) takeOver(id, op string) {
 	k := l.get(id)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	k.next = op
 	if k.cancel != nil {
 		k.cancel(errTakenOver)
 	}
+}
+
+func (l *locks) busy(id string) bool { return len(l.get(id).sem) > 0 }
+
+func takenOver(ctx context.Context) bool { return errors.Is(context.Cause(ctx), errTakenOver) }
+
+// acquire gives an operation its engineer. One that takes over may have to wait for a call
+// that does not stop at once, so the traffic is blocked before that. The operation blocks
+// again when it has its turn: what it waited for may have opened the network in between.
+func (e *Engine) acquire(op *store.Op) (context.Context, func(), error) {
+	p := eng(e, op.Engineer)
+	if !kinds[op.Kind].takesOver || p == nil || !e.locks.busy(op.Engineer) {
+		return e.locks.acquireFor(e.ctx, op.Engineer, op.ID)
+	}
+	turn, mine := context.WithCancelCause(context.Background())
+	defer mine(nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		err := e.alone(turn, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+		if err != nil && !takenOver(turn) {
+			e.Logger.Error("the network could not be blocked yet", "engineer", p.ID, "error", e.scrub(err.Error()))
+		}
+	}()
+	ctx, unlock, err := e.locks.acquireFor(e.ctx, op.Engineer, op.ID)
+	if err == nil {
+		mine(errTakenOver) // by this operation's own step
+	}
+	<-done // it must not come after whatever is next
+	return ctx, unlock, err
 }
 
 // kind says when an operation on one engineer is allowed and what it does.
@@ -397,7 +450,7 @@ func (e *Engine) Begin(engineer, name, by string, change func(*store.Engineer) e
 		e.Sessions.EndAll(engineer) // at once, not when the step comes
 	}
 	if k.takesOver {
-		e.locks.takeOver(engineer)
+		e.locks.takeOver(engineer, op.ID)
 	}
 	e.launch(op.ID)
 	return op.ID, nil
@@ -474,6 +527,9 @@ func (e *Engine) Retry(engineer, by string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if kinds[last.Kind].takesOver { // cleanup in the background may hold the engineer
+		e.locks.takeOver(engineer, last.ID)
+	}
 	e.launch(last.ID)
 	return last.ID, nil
 }
@@ -502,6 +558,7 @@ func (e *Engine) updateOp(id string, fn func(*store.State, *store.Op)) error {
 // failLater ends an operation whose progress could not be written, as soon as the disk works
 // again. Until then it stays running, and a restart would continue it.
 func (e *Engine) failLater(op *store.Op) {
+	opened := e.opened.of(op.Engineer)
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
@@ -523,12 +580,13 @@ func (e *Engine) failLater(op *store.Op) {
 						st.State, st.Message, at = store.Failed, "the state could not be written", st.Name
 					}
 				}
-				if p := s.Engineers[op.Engineer]; p != nil && k.serves && p.State == store.Online {
+				if p := s.Engineers[op.Engineer]; p != nil && k.serves && p.State == store.Online &&
+					e.opened.of(op.Engineer) == opened { // or a reload of everyone has opened it meanwhile
 					p.Fault = op.Kind + " failed at " + at
 				}
 			})
 			if err == nil && op.Kind == "reconcile" {
-				e.reconcileLater(op.Engineer, true)
+				e.reconcileLater(op.Engineer, opened, true)
 			}
 			if err == nil || errors.Is(err, errGone) {
 				return
@@ -575,7 +633,7 @@ func (e *Engine) run(id string) {
 			return
 		}
 	}
-	ctx, unlock, err := e.locks.acquire(e.ctx, op.Engineer)
+	ctx, unlock, err := e.acquire(op)
 	if err != nil {
 		return
 	}
@@ -585,7 +643,7 @@ func (e *Engine) run(id string) {
 	touched := false
 	giveUp := func() {
 		if touched {
-			e.closeAfter(k, op.Engineer)
+			e.closeAfter(ctx, k, op.Engineer)
 		}
 	}
 	// unwritten is for a write that failed: err is not nil
@@ -596,7 +654,7 @@ func (e *Engine) run(id string) {
 		}
 		switch {
 		case k.during != "": // accepted, so the person must be offline
-			_ = e.cutOff(op.Engineer)
+			_ = e.cutOff(ctx, op.Engineer)
 		case op.Kind == "keep_blocked":
 			e.closeLater(op.Engineer, e.RetryEvery)
 		}
@@ -617,14 +675,13 @@ func (e *Engine) run(id string) {
 			return // it stays running and is continued at the next start
 		}
 		if err != nil {
-			if errors.Is(context.Cause(ctx), errTakenOver) {
-				giveUp()
-				return
+			if takenOver(ctx) {
+				return // what took over closes the network
 			}
 			text := e.explain(err, "operation", op.Kind, "step", st.Name, "engineer", op.Engineer)
 			giveUp()
 			if k.during != "" {
-				text += e.cutOff(op.Engineer)
+				text += e.cutOff(ctx, op.Engineer)
 			}
 			err := e.finish(id, func(s *store.State, o *store.Op) {
 				o.Steps[i].State, o.Steps[i].Message = store.Failed, text
@@ -641,7 +698,7 @@ func (e *Engine) run(id string) {
 				return
 			}
 			if op.Kind == "reconcile" {
-				e.reconcileLater(op.Engineer, true)
+				e.reconcileLater(op.Engineer, e.opened.of(op.Engineer), true)
 			}
 			if op.Kind == "keep_blocked" {
 				e.closeLater(op.Engineer, e.RetryEvery)
@@ -684,26 +741,35 @@ func (e *Engine) run(id string) {
 func eng(e *Engine, id string) *store.Engineer { return e.Store.Get().Engineers[id] }
 
 // alone runs one call on the router with a time limit of its own. It goes on while the
-// daemon stops: what closes a network must not be cut short.
-func (e *Engine) alone(call func(context.Context) error) error {
+// daemon stops: what closes a network must not be cut short. Only a suspend, stop or delete
+// that takes over from held ends it, because that closes the network itself.
+func (e *Engine) alone(held context.Context, call func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), e.StepTimeout)
 	defer cancel()
+	defer context.AfterFunc(held, func() {
+		if takenOver(held) {
+			cancel()
+		}
+	})()
+	if takenOver(held) {
+		return errTakenOver
+	}
 	return call(ctx)
 }
 
 // cut takes a person who is stopped, suspended or being deleted offline by every means, each
 // tried whatever became of the others.
-func (e *Engine) cut(p *store.Engineer) (blocked, stopped, wifi error) {
-	blocked = e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
-	stopped = e.alone(func(ctx context.Context) error { return e.Backends.Instances.Stop(ctx, p.Alloc) })
+func (e *Engine) cut(held context.Context, p *store.Engineer) (blocked, stopped, wifi error) {
+	blocked = e.alone(held, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+	stopped = e.alone(held, func(ctx context.Context) error { return e.Backends.Instances.Stop(ctx, p.Alloc) })
 	u := backend.WiFiUser{ID: p.ID, Name: p.Name, VLAN: p.Alloc.VLAN, Password: p.WiFiPassword}
 	switch p.State {
 	case store.Suspended:
-		wifi = e.alone(func(ctx context.Context) error { return e.Backends.WiFi.Disable(ctx, u) })
+		wifi = e.alone(held, func(ctx context.Context) error { return e.Backends.WiFi.Disable(ctx, u) })
 	case store.Deleting:
-		wifi = e.alone(func(ctx context.Context) error { return e.Backends.WiFi.Delete(ctx, u) })
+		wifi = e.alone(held, func(ctx context.Context) error { return e.Backends.WiFi.Delete(ctx, u) })
 	}
-	if err := errors.Join(blocked, stopped, wifi); err != nil {
+	if err := errors.Join(blocked, stopped, wifi); err != nil && !takenOver(held) {
 		e.Logger.Error("not cut off completely", "engineer", p.ID, "error", e.scrub(err.Error()))
 	}
 	return blocked, stopped, wifi
@@ -711,13 +777,13 @@ func (e *Engine) cut(p *store.Engineer) (blocked, stopped, wifi error) {
 
 // cutOff is for a stop, suspend or delete that failed: the person must be offline even when
 // one way of doing it does not work. What fails is repeated; the text says so.
-func (e *Engine) cutOff(engineer string) string {
+func (e *Engine) cutOff(held context.Context, engineer string) string {
 	p := eng(e, engineer)
 	if p == nil {
 		return ""
 	}
-	blocked, stopped, wifi := e.cut(p)
-	if blocked == nil && stopped == nil && wifi == nil {
+	blocked, stopped, wifi := e.cut(held, p)
+	if blocked == nil && stopped == nil && wifi == nil || takenOver(held) {
 		return ""
 	}
 	e.closeLater(engineer, e.RetryEvery)
@@ -732,25 +798,26 @@ func (e *Engine) cutOff(engineer string) string {
 }
 
 // closeAfter makes sure that an operation that did not get to its end leaves no open network.
-func (e *Engine) closeAfter(k kind, engineer string) {
+func (e *Engine) closeAfter(held context.Context, k kind, engineer string) {
 	p := eng(e, engineer)
 	if !k.serves || p == nil {
 		return
 	}
-	err := e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
-	if err == nil {
+	err := e.alone(held, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) })
+	if err == nil || takenOver(held) {
 		return
 	}
 	e.Logger.Error("the network could not be blocked", "engineer", engineer, "error", e.scrub(err.Error()))
 	e.closeLater(engineer, e.RetryEvery)
-	err = e.alone(func(ctx context.Context) error { return e.Backends.Instances.Stop(ctx, p.Alloc) })
-	if err != nil {
+	err = e.alone(held, func(ctx context.Context) error { return e.Backends.Instances.Stop(ctx, p.Alloc) })
+	if err != nil && !takenOver(held) {
 		e.Logger.Error("nor could the instance be stopped", "engineer", engineer, "error", e.scrub(err.Error()))
 	}
 }
 
 // openings counts how often each network was opened. What is repeated later keeps the number
-// it began with, and gives way when a newer operation has opened the network since.
+// it began with, and gives way when a newer operation has opened the network since. It is
+// counted before the network opens.
 type openings struct {
 	mu sync.Mutex
 	n  map[string]int
@@ -772,7 +839,8 @@ func (o *openings) add(engineer string) {
 }
 
 // closeLater repeats closing a network, the first time after the given pause, until it works
-// or a newer operation has opened it.
+// or a newer operation has opened it. The caller must know that it has to be closed, as with
+// reconcile.
 func (e *Engine) closeLater(engineer string, pause time.Duration) {
 	opened := e.opened.of(engineer)
 	e.wg.Add(1)
@@ -784,11 +852,11 @@ func (e *Engine) closeLater(engineer string, pause time.Duration) {
 			case <-e.ctx.Done():
 				return
 			}
-			_, unlock, err := e.locks.acquire(e.ctx, engineer)
+			held, unlock, err := e.locks.acquire(e.ctx, engineer)
 			if err != nil {
 				return
 			}
-			done := e.closeAgain(engineer, opened)
+			done := e.closeAgain(held, engineer, opened) || takenOver(held)
 			unlock()
 			if done {
 				return
@@ -797,15 +865,15 @@ func (e *Engine) closeLater(engineer string, pause time.Duration) {
 	}()
 }
 
-func (e *Engine) closeAgain(engineer string, opened int) (done bool) {
+func (e *Engine) closeAgain(held context.Context, engineer string, opened int) (done bool) {
 	p := eng(e, engineer)
 	switch {
 	case p == nil || e.opened.of(engineer) != opened:
 		return true
 	case p.State == store.Online || p.State == store.SetupIncomplete:
-		return e.alone(func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) }) == nil
+		return e.alone(held, func(ctx context.Context) error { return e.Backends.Network.Block(ctx, p.Alloc) }) == nil
 	}
-	blocked, stopped, wifi := e.cut(p)
+	blocked, stopped, wifi := e.cut(held, p)
 	return blocked == nil && stopped == nil && wifi == nil
 }
 

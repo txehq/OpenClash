@@ -8,7 +8,10 @@
 //     again, so "make it so" on something that is already so must succeed and disturb
 //     nothing, and removing what is gone must succeed.
 //   - Return nil only when the result was read back and is right.
-//   - Obey ctx. The daemon cancels it when a suspend or delete takes over.
+//   - Obey ctx. The daemon cancels it when a stop, suspend or delete takes over.
+//   - Calls for one engineer come one after another, with one exception: Network.Block may
+//     come while another call runs, because a suspend does not wait. It must not wait for that
+//     call either.
 //   - Never put a secret in an error. Return *Error for text an administrator should read;
 //     any other error is shown as "internal error" and only logged, scrubbed.
 //   - Touch only what belongs to the given allocation.
