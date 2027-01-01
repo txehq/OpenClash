@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"net/http"
+	"math"
 	"sync"
 	"time"
 
@@ -28,19 +28,52 @@ import (
 // unreadAfter is how many looks in a row may get no answer. The next ones come after sureAfter.
 const unreadAfter = 3
 
+// The looks are spread over the time between two of them, and only readsAtOnce are made at the same time.
+// One that takes longer than readFor does not count any more, so those that hang keep nobody else out.
+const (
+	readsAtOnce = 16
+	readFor     = time.Second
+)
+
 const (
 	outsideClosed   = "closed_after_outside_change"
 	outsideRepaired = "repaired_after_outside_change"
+	outsideUnread   = "network_unreadable"
 
 	netChanged = "something outside changed this network"
 	netUnread  = "the network cannot be read"
 )
 
+// reading makes a look when there is a place for it. Waiting for one is no answer that is missing.
+func (e *Engine) reading(ctx context.Context, look func()) {
+	select {
+	case e.reads <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	free := sync.OnceFunc(func() { <-e.reads })
+	defer free()
+	defer time.AfterFunc(readFor, free).Stop()
+	look()
+}
+
+// share is which part of a time the engineer waits, so that not all look at once: neighbouring slots are
+// far apart, and any number of them is spread evenly.
+func share(of time.Duration, slot int, plus float64) time.Duration {
+	_, part := math.Modf(float64(slot)*0.618034 + plus)
+	return time.Duration(part * float64(of))
+}
+
+// soon is the pause before a look that got no answer is repeated.
+func (w *worker) soon() time.Duration {
+	return min(sureAfter+share(sureAfter, w.gate.a.Slot, 0), w.e.CheckEvery)
+}
+
 // guard closes again what something outside has opened. It runs beside the worker, which can be busy
 // for long with something that hangs.
 func (w *worker) guard() {
 	e := w.e
-	said, unread, pause := "", 0, e.CheckEvery
+	said, unread, pause := "", 0, share(e.CheckEvery, w.gate.a.Slot, 0.5)
 	for {
 		select {
 		case <-time.After(pause):
@@ -55,25 +88,37 @@ func (w *worker) guard() {
 		if p == nil || p.Alloc.Reserved || want == backend.Open || !done { // or it is being closed anyway
 			continue
 		}
-		access, err := e.accessOf(e.ctx, p)
+		var access backend.Access
+		var err error
+		e.reading(e.ctx, func() { access, err = e.accessOf(e.ctx, p) })
 		if now, _ := w.gate.now(); now != epoch || e.ctx.Err() != nil {
 			continue
 		}
 		why := netChanged
 		if err != nil {
 			if unread++; unread < unreadAfter {
-				pause = min(sureAfter, e.CheckEvery)
+				pause = w.soon()
 				continue
 			}
 			why = netUnread
 		}
 		unread = 0
+		if err == nil && access > want {
+			e.access.lost()
+		}
 		if err == nil && access <= want {
 			said = ""
 			w.setOutside(0, "")
 			continue
 		}
 		if err = w.gate.again(e.ctx, epoch); errors.Is(err, errNewer) || e.ctx.Err() != nil {
+			continue
+		}
+		if why == netUnread { // the worker says that
+			if err == nil {
+				why = ""
+			}
+			w.setOutside(0, why)
 			continue
 		}
 		w.told(0, &said, p, outsideClosed, why, err)
@@ -99,6 +144,10 @@ func (w *worker) lookOutside(ctx context.Context, p *store.Engineer) {
 	}
 	less := accessErr == nil && access < want || netErr == nil && !complete
 	err := errors.Join(accessErr, netErr)
+	kept := open || p.State == store.Stopped || p.State == store.Suspended // or there need not be a network
+	if less && kept {
+		e.access.lost()
+	}
 	switch {
 	case less && open:
 		w.unread = 0
@@ -109,7 +158,7 @@ func (w *worker) lookOutside(ctx context.Context, p *store.Engineer) {
 		} else {
 			w.torn, w.tried = false, -1 // at once
 		}
-	case less && (p.State == store.Stopped || p.State == store.Suspended):
+	case less && kept && p.State != store.Online:
 		w.unread = 0
 		err := w.mend(ctx, p)
 		if context.Cause(ctx) == nil && !errors.Is(err, errNewer) {
@@ -118,13 +167,16 @@ func (w *worker) lookOutside(ctx context.Context, p *store.Engineer) {
 	case less: // the next try, or the operation that goes on, does it
 	case err != nil:
 		if w.unread++; w.unread < unreadAfter {
-			pause = min(sureAfter, e.CheckEvery)
+			pause = w.soon()
 			return
 		}
-		if w.unread = 0; open {
+		if open {
+			w.unread = 0
 			_ = w.fault(ctx, netUnread, err)
 			w.torn = true
 			w.tell(&w.said, p, outsideClosed, nil)
+		} else {
+			w.told(1, &w.said, p, outsideUnread, netUnread, err)
 		}
 	default:
 		w.unread, w.said = 0, ""
@@ -134,29 +186,22 @@ func (w *worker) lookOutside(ctx context.Context, p *store.Engineer) {
 
 func (w *worker) readNet(ctx context.Context, p *store.Engineer) (access backend.Access, complete bool, accessErr, netErr error) {
 	var both sync.WaitGroup
-	both.Go(func() { access, accessErr = w.e.accessOf(ctx, p) })
-	both.Go(func() {
-		complete, netErr = look(w.e, ctx, readLimit, "Network", p.Alloc.Instance, w.e.Backends.Network.Inspect, p.Alloc)
-	})
+	both.Go(func() { w.e.reading(ctx, func() { access, accessErr = w.e.accessOf(ctx, p) }) })
+	both.Go(func() { w.e.reading(ctx, func() { complete, netErr = w.e.complete(ctx, p) }) })
 	both.Wait()
 	return access, complete, accessErr, netErr
+}
+
+func (e *Engine) complete(ctx context.Context, p *store.Engineer) (bool, error) {
+	return look(e, ctx, readLimit, "Network", p.Alloc.Instance, e.Backends.Network.Inspect, p.Alloc)
 }
 
 // mend makes the network complete again, and gives who is cut off the access they should have.
 func (w *worker) mend(ctx context.Context, p *store.Engineer) error {
 	calm := w.calm == w.at
-	err := w.network(ctx, p)
-	if err == nil {
-		var complete bool
-		if complete, err = look(w.e, ctx, readLimit, "Network", p.Alloc.Instance, w.e.Backends.Network.Inspect, p.Alloc); err == nil && !complete {
-			err = refuse(http.StatusInternalServerError, "failed", "the network is not complete after it was made again")
-		}
-	}
-	if err == nil {
-		w.e.access.lost() // it may have gone with the table
-		if calm {
-			w.calm = w.at
-		}
+	err := w.network(ctx, p, true)
+	if err == nil && calm {
+		w.calm = w.at
 	}
 	return err
 }

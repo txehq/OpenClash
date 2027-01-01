@@ -429,3 +429,41 @@ func TestOutsideSlowRepairLeavesRoom(t *testing.T) {
 		r.close()
 	})
 }
+
+// As long as nobody can read a network it stays closed. It isn't opened and closed in turn.
+func TestOutsideUnreadableStaysClosed(t *testing.T) {
+	for _, call := range []string{"Gate.State", "Network.Inspect"} {
+		t.Run(call, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				r := open(t, dir, false)
+				var hung atomic.Bool
+				r.router.Before = func(ctx context.Context, c string, _ int) error {
+					if c == call && hung.Load() {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return nil
+				}
+				if err := r.e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				id := r.create("Alex", false)
+				r.want(r.do(id, "suspend"), store.Done)
+				hung.Store(true)
+				r.net(id, func(*fake.World, string) {})
+				r.do(id, "resume")
+				time.Sleep(15 * time.Minute)
+				for _, c := range r.calls() {
+					if c == r.call("Gate.Open", id) {
+						t.Error("opened although nobody can read it")
+						break
+					}
+				}
+				hung.Store(false)
+				time.Sleep(time.Minute)
+				r.close()
+			})
+		})
+	}
+}

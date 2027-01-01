@@ -33,3 +33,6 @@ func (e *Engine) SetFaults(id string, texts ...string) (later func() error) {
 	}
 	return w.owed
 }
+
+// Redo cuts an engineer off and lets their worker begin anew, as closing everyone does.
+func (e *Engine) Redo(id string) { e.worker(id).redo() }

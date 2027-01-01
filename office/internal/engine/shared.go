@@ -343,15 +343,24 @@ func (e *Engine) takeBack(id string) {
 // Nobody reaches the office then, and everyone keeps their internet. That is safe, because
 // SetOfficeAccess succeeds only when the list was read back, an empty list allows less than any
 // other, and a later try for the stored one leaves one of these two, because it is one step.
+//
+// Something outside can change the list too. As soon as there is a sign of that, or after unreadAfter
+// failures in a row, nothing opens until one of the two lists was set after that moment. Networks that
+// are open stay open meanwhile, but when not even an empty list can be set within emptyLimit they close.
 type access struct {
-	wake   chan struct{}
-	failed int       // how often that did not work, one after the other; keepAccess only
-	next   time.Time // when the stored list is set again, whatever is known; keepAccess only
+	wake chan struct{}
+	busy chan struct{} // holds one call, for as long as it has not returned
+
+	// only its own goroutine uses these
+	held   bool      // a list of ours was in force, so networks may be open
+	failed int       // tries that did not work since then
+	next   time.Time // when the stored list is set again, whatever is known
 
 	mu      sync.Mutex
 	known   bool  // the stored list is in force, or an empty one
 	limited bool  // as far as is known it is the empty one
 	err     error // why neither is
+	doubts  int   // how often there was a reason to doubt it
 	changed chan struct{}
 }
 
@@ -362,25 +371,45 @@ func (a *access) again() {
 	}
 }
 
-func (a *access) set(known, limited bool, err error) {
+// confirmed says that a list was set by a call that began when there were so many doubts. After a newer
+// one that says nothing.
+func (a *access) confirmed(doubts int, limited bool) {
+	a.held, a.failed = true, 0
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.doubts == doubts {
+		a.change(true, limited, nil)
+	}
+}
+
+func (a *access) doubtsNow() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.doubts
+}
+
+// doubt forbids every opening until a list is confirmed. With err nobody waits for that.
+func (a *access) doubt(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.doubts++
+	a.change(false, false, err)
+}
+
+// lost is doubt for who has found that something outside changed a network: the list may have changed
+// with it. It is set again at once.
+func (a *access) lost() {
+	a.doubt(nil)
+	a.again()
+}
+
+// change is for a caller that holds mu.
+func (a *access) change(known, limited bool, err error) {
 	a.known, a.limited, a.err = known, limited, err
 	if a.changed != nil {
 		close(a.changed)
 		a.changed = nil
 	}
-}
-
-// lost says that the list may have been taken away from outside. That leaves an empty one, so gates may
-// open, and the stored one is set again.
-func (a *access) lost() {
-	a.mu.Lock()
-	if a.known {
-		a.limited = true
-	}
-	a.mu.Unlock()
-	a.again()
 }
 
 func (a *access) inForce() bool {
@@ -427,46 +456,77 @@ func (e *Engine) startAccess() {
 	}()
 }
 
+// setAccess sets a list and waits no longer than limit, whatever the call does. There is never a second
+// call: as long as one has not returned, the next fails.
+func (e *Engine) setAccess(list []backend.AccessRule, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(e.ctx, min(limit, e.StepTimeout))
+	select {
+	case e.access.busy <- struct{}{}:
+	case <-ctx.Done():
+		defer cancel()
+		return context.Cause(ctx)
+	}
+	done := make(chan error, 1)
+	e.wg.Go(func() {
+		defer cancel()
+		err := e.Backends.Network.SetOfficeAccess(ctx, list)
+		<-e.access.busy
+		done <- err
+	})
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
 // keepAccess brings the stored list into force and carries out a change of it. It returns
 // when to do so again, like turn.
 func (e *Engine) keepAccess() time.Duration {
-	set := func(list []backend.AccessRule) error {
-		return do(e, e.ctx, e.Backends.Network.SetOfficeAccess, list)
-	}
-	stored := func() {
-		err := set(e.Store.Get().Access.Rules)
+	a := &e.access
+	stored := func(open bool) {
+		doubts, limit := a.doubtsNow(), e.StepTimeout
+		if a.held {
+			limit = readLimit
+		}
+		err := e.setAccess(e.Store.Get().Access.Rules, limit)
 		if err == nil {
-			e.access.failed = 0
-			e.access.set(true, false, nil)
+			a.confirmed(doubts, false)
 			return
 		}
 		e.Logger.Error("the stored office allow-list could not be set", "error", e.scrub(err.Error()))
 		if e.ctx.Err() != nil {
 			return
 		}
-		// What was set is probably still there. But something outside may have changed it, so after some
-		// failures in a row nobody knows.
-		before := e.access.inForce()
-		if e.access.failed++; before && e.access.failed < unreadAfter {
-			e.access.next = time.Now().Add(min(sureAfter, e.CheckEvery))
-			return
+		if a.held { // what was set is probably still there
+			if a.failed++; a.failed < unreadAfter {
+				a.next = time.Now().Add(min(sureAfter, e.CheckEvery, e.RetryEvery))
+				return
+			}
 		}
-		e.access.failed = 0
-		if no := set(nil); no != nil {
+		open = open || a.held
+		a.held, a.failed = false, 0
+		a.doubt(nil)
+		doubts = a.doubtsNow()
+		if no := e.setAccess(nil, emptyLimit); no != nil {
 			e.Logger.Error("nor could the allow-list be emptied", "error", e.scrub(no.Error()))
-			if e.access.set(false, false, err); before {
+			if e.ctx.Err() != nil {
+				return
+			}
+			if a.doubt(err); open {
 				e.closeAll()
 			}
 			return
 		}
 		e.Logger.Warn("nobody reaches the office until the stored allow-list can be set; the internet is not affected")
-		e.access.set(true, true, nil)
+		a.confirmed(doubts, true)
 	}
 	// Something outside can take it away, or change it, so it is set again from time to time. For the
 	// router that is one step, and nobody's connections are disturbed.
-	if !e.AccessInForce() || time.Until(e.access.next) <= 0 {
-		e.access.next = time.Now().Add(e.CheckEvery)
-		stored()
+	if !e.AccessInForce() || time.Until(a.next) <= 0 {
+		a.next = time.Now().Add(e.CheckEvery)
+		stored(false)
 	}
 	for _, op := range running(e.Store.Get(), "") {
 		if op.Kind != officeAccess || e.ctx.Err() != nil {
@@ -478,16 +538,16 @@ func (e *Engine) keepAccess() time.Duration {
 			// Nobody knows which list is in force. The stored one again, or none. When not even that
 			// works, every gate closes.
 			text = why
-			e.access.set(false, false, nil)
-			if stored(); !e.access.inForce() && e.ctx.Err() == nil {
-				e.closeAll()
-			}
+			a.held = false
+			a.doubt(nil)
+			stored(true)
 		}
+		doubts := a.doubtsNow()
 		if err := e.updateOp(op.ID, func(_ *store.State, o *store.Op) { o.Steps[0].State = store.Running }); err != nil {
 			giveUp("the state could not be written")
 		} else {
 			e.Hook("before step set_access")
-			if err := set(op.Access.Rules); err != nil {
+			if err := e.setAccess(op.Access.Rules, e.StepTimeout); err != nil {
 				giveUp(e.explain(err, "operation", op.Kind))
 			}
 			e.Hook("after step set_access")
@@ -506,15 +566,17 @@ func (e *Engine) keepAccess() time.Duration {
 			if err != nil && text == "" {
 				giveUp("the state could not be written")
 			} else if err == nil && text == "" {
-				e.access.set(true, false, nil)
+				a.confirmed(doubts, false)
 			}
 			return err
 		})
 	}
 	if !e.AccessInForce() {
-		return e.RetryEvery
+		if a.failed == 0 || !a.held {
+			return e.RetryEvery
+		}
 	}
-	return max(time.Until(e.access.next), 1)
+	return max(time.Until(a.next), 1)
 }
 
 func (e *Engine) closeAll() {

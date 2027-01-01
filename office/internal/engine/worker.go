@@ -77,7 +77,7 @@ type result struct {
 const skipped = "skipped: stopped, suspended, deleted or changed meanwhile"
 
 func (e *Engine) addWorker(p *store.Engineer) *worker {
-	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc, want: backend.Open}, wake: make(chan struct{}, 1), ended: make(chan struct{}), looked: func() {}, calm: -1, tried: -1, look: time.Now().Add(e.CheckEvery)}
+	w := &worker{e: e, id: p.ID, gate: &gate{e: e, a: p.Alloc, want: backend.Open}, wake: make(chan struct{}, 1), ended: make(chan struct{}), looked: func() {}, calm: -1, tried: -1, look: time.Now().Add(share(e.CheckEvery, p.Alloc.Slot, 0))}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.workers[p.ID] = w
@@ -373,7 +373,7 @@ func (w *worker) upkeep(ctx context.Context, p *store.Engineer) error {
 	}
 	_, err := w.cutOff(ctx, p)
 	if !w.made && p.State != store.Deleting && context.Cause(ctx) == nil { // a reboot removes it
-		no := w.network(ctx, p)
+		no := w.network(ctx, p, p.Opened != nil)
 		w.made = no == nil
 		err = errors.Join(err, no)
 	}
@@ -608,16 +608,28 @@ func (w *worker) recheck(ctx context.Context, p *store.Engineer) error {
 	return nil
 }
 
-// network makes the network there. One that is new is blocked, so who may reach the portal gets that.
-func (w *worker) network(ctx context.Context, p *store.Engineer) error {
-	if err := do(w.e, ctx, w.e.Backends.Network.Ensure, p.Alloc); err != nil {
+// network makes the network there. It must be complete, and what is asked of it later must have an
+// answer now, or it would be opened and then closed for want of one. expected says that it was there. One that is new is blocked, so who may reach the portal gets that.
+func (w *worker) network(ctx context.Context, p *store.Engineer, expected bool) error {
+	there := false
+	if expected {
+		there, _ = w.e.complete(ctx, p)
+	}
+	err := do(w.e, ctx, w.e.Backends.Network.Ensure, p.Alloc)
+	if err == nil && !there {
+		var complete bool
+		if complete, err = w.e.complete(ctx, p); err == nil && !complete {
+			err = refuse(http.StatusInternalServerError, "failed", "the network is not complete after it was made")
+		}
+		if expected { // something outside took it away, and perhaps changed the allow-list too
+			w.e.access.lost()
+		}
+	}
+	if _, shut := w.gate.now(); !shut || err != nil {
 		return err
 	}
-	if _, shut := w.gate.now(); !shut || shutTo(p) == backend.Blocked {
-		return nil
-	}
 	access, err := w.e.accessOf(ctx, p)
-	if err == nil && access == backend.Blocked {
+	if err == nil && access == backend.Blocked && shutTo(p) != backend.Blocked {
 		w.at, err = w.gate.renewAt(ctx, w.at)
 	}
 	return err
@@ -756,7 +768,11 @@ func (w *worker) run(ctx context.Context, op *store.Op) (pause time.Duration) {
 		w.mine = attempt
 	}
 	w.link = op.Link
-	defer func() { w.link = "" }()
+	defer func() {
+		if w.link = ""; k.gentle { // after an interruption the core may be on its way back to the last profile
+			w.mine = ""
+		}
+	}()
 	if !k.light && !k.gentle {
 		w.calm, w.tried = -1, -1
 	}
@@ -920,7 +936,7 @@ func (w *worker) step(ctx context.Context, name string) (msg string, err error) 
 	case "keep_profile":
 		return "", w.keep(ctx, p)
 	case "create_network":
-		return "", w.network(ctx, p)
+		return "", w.network(ctx, p, w.made || p.Opened != nil)
 	case "create_wifi":
 		return "", w.ensureWiFi(ctx, p)
 	case "replace_wifi":
@@ -1190,7 +1206,7 @@ func (w *worker) open(ctx context.Context, p *store.Engineer) error {
 		return nil
 	}
 	// it may be gone since a reboot
-	if err := w.network(ctx, p); err != nil {
+	if err := w.network(ctx, p, true); err != nil {
 		return err
 	}
 	w.made = true
