@@ -1,6 +1,8 @@
 # the upgrade killed at 30 moments, from its first second to its last, and half the time nobody runs it
 # again: settings, files, boot links and running cores must be as before each time (TXE-13744)
+. "$OFF/router/plain-allow.sh"
 allow_package_files
+servfail_allow
 prepare() {
    hot_install "$PACKAGE" && instance2_add && next_version "$PACKAGE" /work/next.ipk &&
    put_package /work/next.ipk /tmp/next.ipk && put_package "$PACKAGE" /tmp/this.ipk

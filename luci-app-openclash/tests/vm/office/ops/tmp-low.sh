@@ -2,6 +2,8 @@
 # refuses: the router must not restart (a full /tmp kills procd), and nothing may change (TXE-13744)
 allow_package_files
 allow "file /etc/nginx/conf.d/openclash.*: new: *" "the first install over stock adds the dashboard to nginx"
+. "$OFF/router/plain-allow.sh"
+servfail_allow
 ROUTER_TMP=/root
 prepare() { put_package "$PACKAGE" /root/office-pkg.ipk && vm "tar -xzOf /root/office-pkg.ipk ./data.tar.gz | tar -xzO ./usr/share/openclash/openclash_hot_install.sh > /root/oc-hot.sh"; }
 op() {
