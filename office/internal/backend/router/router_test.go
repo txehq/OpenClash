@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -179,6 +180,74 @@ func TestGateOrder(t *testing.T) {
 	}
 }
 
+// An opening whose questions to the kernel hang, before or after the change, holds up no suspend.
+func TestGateWhileAQuestionHangs(t *testing.T) {
+	for _, set := range []string{"gateways", "open"} {
+		k := newKernel()
+		g := k.gate(Portal{})
+		hangs, resume, left := make(chan struct{}), make(chan struct{}), make(chan error)
+		read := g.read
+		var once sync.Once
+		g.read = func(s string) (map[string]bool, error) {
+			first := false
+			if s == set {
+				once.Do(func() { first = true })
+			}
+			if first {
+				close(hangs)
+				<-resume
+			}
+			return read(s)
+		}
+		var suspended atomic.Bool
+		go func() {
+			left <- g.Set(context.Background(), one, backend.Open, func() bool { return !suspended.Load() })
+		}()
+		<-hangs
+		suspended.Store(true)
+		done := make(chan error)
+		go func() { done <- g.Set(context.Background(), one, backend.Blocked, always) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("the suspend waits for an opening that reads %q", set)
+		}
+		close(resume)
+		if err := <-left; !errors.Is(err, backend.ErrStale) {
+			t.Errorf("the older opening says %v", err)
+		}
+		if s, _ := g.State(context.Background(), one); s != backend.Blocked {
+			t.Errorf("%v after the suspend", s)
+		}
+	}
+}
+
+func TestOvertaken(t *testing.T) {
+	for rule, want := range map[string]bool{
+		`{"priority":0,"src":"all","table":"local"}`:                                    false,
+		`{"priority":400,"src":"all","fwmark":"0x162","table":"354"}`:                   false,
+		`{"priority":400,"src":"all","fwmark":"0x4001","table":"7"}`:                    true,
+		`{"priority":400,"src":"all","fwmark":"0x0","fwmask":"0xff","table":"7"}`:       true,
+		`{"priority":100,"src":"all","table":"7"}`:                                      true,
+		`{"priority":100,"not":null,"src":"all","fwmark":"0xca6c","table":"51820"}`:     true,
+		`{"priority":100,"src":"10.0.0.0","srclen":8,"table":"7"}`:                      true,
+		`{"priority":100,"src":"192.0.2.0","srclen":24,"table":"7"}`:                    false,
+		`{"priority":100,"src":"192.0.2.7","table":"7"}`:                                false,
+		`{"priority":100,"src":"all","iif":"br-lan","table":"7"}`:                       false,
+		`{"priority":100,"src":"all","dst":"198.51.100.0","dstlen":24,"table":"7"}`:     false,
+		`{"priority":401,"src":"all","iif":"oceng1","fwmark":"0x4001","table":"16385"}`: false,
+		`{"priority":32766,"src":"all","table":"main"}`:                                 false,
+	} {
+		n := &Network{run: func(context.Context, string, string, ...string) ([]byte, error) { return []byte("[" + rule + "]"), nil }}
+		if why, err := n.overtaken(context.Background(), one); err != nil || (why != "") != want {
+			t.Errorf("%s: %q %v", rule, why, err)
+		}
+	}
+}
+
 // A stop whose work hangs, here the end of the connections, holds up no suspend.
 func TestGateWhileAnotherHangs(t *testing.T) {
 	k := newKernel()
@@ -298,7 +367,7 @@ func TestRefusedBeforeTheFirstChange(t *testing.T) {
 		"no bridge":      {"network", "config interface 'lan'\n\toption device 'br-other'\n", "br-other is not there"},
 		"portal ports":   {"oc-office", "config portal\n\toption enabled '1'\n\toption port '19080'\n", "must differ"},
 		"portal port":    {"oc-office", "config portal\n\toption enabled '1'\n\toption dns_port '53'\n", "dns_port"},
-		"portal host":    {"oc-office", "config portal\n\toption enabled '1'\n\toption host 'a/b'\n", "not a name"},
+		"portal host":    {"oc-office", "config office\n\toption portal_host 'a/b'\n", "not a name"},
 	} {
 		files := good()
 		files[c.file] = c.text
@@ -320,7 +389,7 @@ func TestRefusedBeforeTheFirstChange(t *testing.T) {
 }
 
 func TestPortalSettings(t *testing.T) {
-	p, err := config(t, map[string]string{"oc-office": "config portal 'portal'\n\toption enabled '1'\n\toption host 'portal.example.net'\n\toption dns_port '19153'\n"}).portal()
+	p, err := config(t, map[string]string{"oc-office": "config office 'office'\n\toption portal_host 'portal.example.net'\nconfig portal 'portal'\n\toption enabled '1'\n\toption dns_port '19153'\n"}).portal()
 	if want := (Portal{true, "portal.example.net", 19443, 19080, 19153}); p != want || err != nil {
 		t.Errorf("%+v, %v", p, err)
 	}
@@ -328,6 +397,31 @@ func TestPortalSettings(t *testing.T) {
 		if p, err := config(t, files).portal(); p.Enabled || err != nil {
 			t.Errorf("%v: %+v, %v", files, p, err)
 		}
+	}
+}
+
+func TestDevices(t *testing.T) {
+	entry := func(last, local byte) string {
+		return string([]byte{2, 0, 0, 0, 0, last, 1, local, 0, 0, 0, 0, 0, 0, 0, 0})
+	}
+	files := map[string]string{"network": "config interface 'lan'\n\toption device 'br-lan'\n", "sys/br-lan/brforward": entry(1, 1) + entry(7, 0) + entry(8, 0) + entry(9, 0)}
+	n := config(t, files)
+	n.turn <- struct{}{} // another call runs
+	n.run = func(context.Context, string, string, ...string) ([]byte, error) {
+		return []byte(`[{"dst":"10.40.1.50","lladdr":"02:00:00:00:00:07","state":["STALE"]},{"dst":"10.40.1.51","lladdr":"02:00:00:00:00:07","state":["STALE"]},
+{"dst":"10.40.1.52","lladdr":"02:00:00:00:00:08","state":["REACHABLE"]},{"dst":"10.40.1.53","lladdr":"02:00:00:00:00:66","state":["STALE"]},{"dst":"10.40.1.54","state":["FAILED"]}]`), nil
+	}
+	if c, err := n.Devices(context.Background(), one); c != 2 || err != nil {
+		t.Errorf("%d %v", c, err)
+	}
+	n.run = func(context.Context, string, string, ...string) ([]byte, error) { return nil, errors.New("no device") }
+	if _, err := n.Devices(context.Background(), one); err == nil {
+		t.Error("no number, and no error")
+	}
+	delete(files, "sys/br-lan/brforward")
+	files["sys/br-lan/x"] = ""
+	if _, err := config(t, files).Devices(context.Background(), one); err == nil {
+		t.Error("no bridge, and no error")
 	}
 }
 

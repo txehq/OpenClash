@@ -109,6 +109,9 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
   redirected to the core on the gateway address, other UDP goes to it by TPROXY.
 - Each interface has three policy rules: the engineer's mark leads to the core, the other mark to the
   router's own routes, and everything else is `prohibit`. So without the table there is no route either.
+  Three more rules (404 to 406) do the same for packets to the engineer's network from elsewhere. A policy
+  rule of someone else with a lower number that matches every destination would decide before all of them:
+  then the network is refused, or reported as broken. One for certain destinations only is left alone.
   A network that is not there yet, as after a boot, forwards nothing: its VLAN has no interface. The
   daemon makes the table first, then the policy rules, then the address.
 - A drop in one table is final and an accept is not, so firewall4 has to agree as well. Three rules in its
@@ -126,9 +129,11 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
 - A core marks what it sends itself with the engineer's mark + 0x10000. With that mark it
   cannot reach private ranges or the router. Loopback packets carry no mark, so the core's own rules have to
   refuse 127.0.0.0/8 too.
+- `mark_base` cannot change while there are engineers: the table knows one base.
 - DHCP is one small dnsmasq for each network, run by procd, next to the router's own. Both hold port 67;
   each answers on its own interfaces only. While an engineer has no instance to ask, it also answers the
-  portal's name, for 5 seconds at a time, and refuses every other name.
+  portal's name, for 5 seconds at a time, and refuses every other name. It gives out addresses also while
+  the network is blocked, so that a device works at once when it is opened.
 - Closing ends the engineer's open connections: their entries in the kernel's connection table are
   deleted, offloaded ones too. They do not come back when the network is opened again.
 

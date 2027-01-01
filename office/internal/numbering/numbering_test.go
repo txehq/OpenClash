@@ -106,6 +106,16 @@ func TestEveryClashIsRefusedWithItsReason(t *testing.T) {
 	}
 }
 
+// Everyone's marks are in one firewall table, which knows one mark base.
+func TestMarkBaseStaysWhileThereAreEngineers(t *testing.T) {
+	c := config.Default()
+	taken := fill(t, c, live.Snapshot{}, 1)
+	c.MarkBase = 0x8000
+	if _, p := Next(c, live.Snapshot{}, taken, false); len(p) == 0 || p[0].Field != "mark_base" || !strings.Contains(p[0].Message, "another mark_base") {
+		t.Errorf("%v", p)
+	}
+}
+
 func TestLegacyInstanceRangesAreSkipped(t *testing.T) {
 	c := config.Default()
 	snap := live.Snapshot{Instances: []live.Instance{{Number: 2, FakeIP: pfx("198.19.0.0/19")}}}
@@ -192,6 +202,7 @@ func TestConfigFile(t *testing.T) {
 		{"cidr_base", "option cidr_base '10.40.0.0/20'"}, {"cidr_base", "option cidr_base '203.0.113.0/16'"},
 		{"cidr_base", "option cidr_base '198.51.0.0/16'"}, {"port_base", "option port_base '65500'"},
 		{"fakeip_pool", "list fakeip_pool '10.40.0.0/18'"}, {"issuer", "option issuer 'http://id.example.com'"},
+		{"mark_base", "option mark_base '0x14000'"}, {"mark_base", "option mark_base '0x20000'"},
 	} {
 		if _, p := load("config office 'office'\n\t" + bad.line + "\n"); len(p) == 0 || p[0].Field != bad.field {
 			t.Errorf("%s: %v", bad.line, p)

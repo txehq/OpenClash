@@ -9,16 +9,19 @@
 // are never restarted or reloaded.
 //
 // Two things block independently: the table, and the policy rules. The last rule of each
-// interface is "prohibit", so a packet without a mark of the table has no route at all.
+// interface is "prohibit", so a packet without a mark of the table has no route at all. The same
+// holds for a packet from elsewhere to an engineer's network.
 package router
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -31,6 +34,7 @@ import (
 	"time"
 
 	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 	"github.com/txehq/OpenClash/office/internal/uci"
 )
@@ -42,6 +46,9 @@ const (
 	prefCore   = 401 // the engineer's mark: to the sockets of the core
 	prefPassed = 402 // what the table has passed: as the router routes everything
 	prefStop   = 403 // everything else: no route
+	prefOwn    = 404 // to the engineer, from the router itself
+	prefReply  = 405 // to the engineer, what the table has passed
+	prefShut   = 406 // to the engineer, everything else: no route
 )
 
 // Network is backend.Network.
@@ -121,7 +128,7 @@ func off(v string) bool { return slices.Contains([]string{"0", "no", "off", "fal
 
 var goodHost = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
 
-// portal reads the section portal. What cannot be used turns the portal off.
+// portal reads the section portal, and the portal's name from the section office. What cannot be used turns the portal off.
 func (n *Network) portal() (Portal, error) {
 	sections, err := uci.Load(filepath.Join(n.ConfigDir, "oc-office"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -132,11 +139,13 @@ func (n *Network) portal() (Portal, error) {
 	}
 	p := Portal{Port: 19443, HTTPPort: 19080, DNS: 19053}
 	for _, s := range sections {
+		if s.Type == "office" {
+			p.Host = s.Get("portal_host", "")
+		}
 		if s.Type != "portal" {
 			continue
 		}
 		p.Enabled = s.Get("enabled", "0") == "1"
-		p.Host = s.Get("host", "")
 		for _, o := range []struct {
 			name string
 			to   *int
@@ -149,9 +158,9 @@ func (n *Network) portal() (Portal, error) {
 				*o.to = port
 			}
 		}
-		if p.Host != "" && !goodHost.MatchString(p.Host) {
-			return Portal{}, &backend.Error{Message: "host of the portal is not a name"}
-		}
+	}
+	if p.Host != "" && !goodHost.MatchString(p.Host) {
+		return Portal{}, &backend.Error{Message: "portal_host is not a name"}
 	}
 	if p.Port == p.HTTPPort || p.Port == p.DNS || p.HTTPPort == p.DNS {
 		return Portal{}, &backend.Error{Message: "the ports of the portal must differ"}
@@ -200,6 +209,12 @@ func (n *Network) Ensure(ctx context.Context, a alloc) error {
 	}
 	parent, err := n.parent()
 	if err != nil {
+		return err
+	}
+	if why, err := n.overtaken(ctx, a); err != nil || why != "" {
+		if err == nil {
+			err = &backend.Error{Message: why}
+		}
 		return err
 	}
 	// a VLAN that someone else has is refused here by the kernel; down and without an address,
@@ -275,8 +290,11 @@ func (n *Network) wrong(ctx context.Context, a alloc) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !sameSet(rules[a.Iface], wantRules(a)) {
+	if !sameSet(rules[a.Iface], wantRules(a)) || !sameSet(rules[toNet(a)], wantBarrier(a)) {
 		return "a policy rule", nil
+	}
+	if why, err := n.overtaken(ctx, a); why != "" || err != nil {
+		return why, err
 	}
 	routes, err := n.routes(ctx, a)
 	if err != nil {
@@ -292,6 +310,56 @@ func (n *Network) wrong(ctx context.Context, a alloc) (string, error) {
 		return "the DHCP server", err
 	}
 	return "", nil
+}
+
+// Devices counts the devices that are connected: those with an address in the engineer's network
+// whose frames the LAN bridge has seen within its ageing time, 5 minutes as OpenWrt sets it. It
+// sends nothing and waits for no other work.
+func (n *Network) Devices(ctx context.Context, a alloc) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	parent, err := n.parent()
+	if err != nil {
+		return 0, err
+	}
+	seen, err := n.bridgeMACs(parent)
+	if err != nil {
+		return 0, err
+	}
+	out, err := n.run(ctx, "", "ip", "-4", "-j", "neigh", "show", "dev", a.Iface)
+	if err != nil {
+		return 0, err
+	}
+	var list []struct {
+		MAC string `json:"lladdr"`
+	}
+	if len(bytes.TrimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &list); err != nil {
+			return 0, fmt.Errorf("read the neighbours on %s: %w", a.Iface, err)
+		}
+	}
+	here := map[string]bool{}
+	for _, d := range list {
+		if seen[d.MAC] {
+			here[d.MAC] = true
+		}
+	}
+	return len(here), nil
+}
+
+// bridgeMACs lists the addresses a bridge has learned (struct __fdb_entry of linux/if_bridge.h).
+func (n *Network) bridgeMACs(bridge string) (map[string]bool, error) {
+	b, err := os.ReadFile(filepath.Join(n.SysDir, bridge, "brforward"))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for ; len(b) >= 16; b = b[16:] {
+		if b[7] == 0 { // not an address of the router itself
+			out[net.HardwareAddr(b[:6]).String()] = true
+		}
+	}
+	return out, nil
 }
 
 // Remove implements backend.Network.
@@ -314,7 +382,7 @@ func (n *Network) Remove(ctx context.Context, a alloc) error {
 	if err := n.end(ctx, func(f flow) bool { return a.CIDR.Contains(f.src) }); err != nil {
 		return err
 	}
-	if err := n.removeRoutes(ctx, a.Iface, a.Table); err != nil {
+	if err := n.removeRoutes(ctx, a.Table, a.Iface, toNet(a)); err != nil {
 		return err
 	}
 	sets, err := n.sets(ctx)
@@ -406,8 +474,15 @@ func (n *Network) Off(ctx context.Context) error {
 				}
 			}
 		}
-		if err := n.removeRoutes(ctx, i, tab); err != nil {
+		if err := n.removeRoutes(ctx, tab, i); err != nil {
 			return err
+		}
+	}
+	for key := range rules {
+		if strings.HasPrefix(key, toNetPrefix) {
+			if err := n.removeRoutes(ctx, 0, key); err != nil {
+				return err
+			}
 		}
 	}
 	sets, err := n.sets(ctx)
@@ -566,6 +641,9 @@ func (n *Network) ensureLink(ctx context.Context, a alloc, parent string) (int, 
 	if err != nil {
 		return 0, err
 	}
+	if l.Index != 0 && l.Info.Kind != "vlan" {
+		return 0, &backend.Error{Message: "the interface name " + a.Iface + " is already used by something else"}
+	}
 	if l.Index != 0 && !l.right(a, parent) {
 		if err := n.removeLink(ctx, a.Iface); err != nil {
 			return 0, err
@@ -631,11 +709,14 @@ func (n *Network) removeLink(ctx context.Context, iface string) error {
 type policyRule struct {
 	Priority int    `json:"priority"`
 	Src      string `json:"src"`
+	Dst      string `json:"dst"`
+	DstLen   int    `json:"dstlen"`
 	Iif      string `json:"iif"`
 	Mark     string `json:"fwmark"`
 	Mask     string `json:"fwmask"`
 	Table    string `json:"table"`
 	Action   string `json:"action"`
+	Protocol string `json:"protocol"` // who made it
 }
 
 func wantRules(a alloc) []policyRule {
@@ -646,8 +727,32 @@ func wantRules(a alloc) []policyRule {
 	}
 }
 
+// What keeps packets from elsewhere out of an engineer's network. They name no engineer interface,
+// so they carry a protocol number (who made the rule); package live knows it too.
+func wantBarrier(a alloc) []policyRule {
+	own := policyRule{Priority: prefOwn, Src: "all", Dst: a.CIDR.Addr().String(), DstLen: a.CIDR.Bits(), Iif: "lo", Table: "main", Protocol: fmt.Sprint(live.OfficeRuleProtocol)}
+	reply, shut := own, own
+	reply.Priority, reply.Iif, reply.Mark = prefReply, "", fmt.Sprintf("%#x", passMark(a))
+	shut.Priority, shut.Iif, shut.Table, shut.Action = prefShut, "", "", "prohibit"
+	return []policyRule{own, reply, shut}
+}
+
+const toNetPrefix = "to "
+
+// toNet is the key of an engineer's wantBarrier in policyRules.
+func toNet(a alloc) string { return toNetPrefix + a.CIDR.String() }
+
 func (r policyRule) args() []string {
-	s := []string{"pref", fmt.Sprint(r.Priority), "iif", r.Iif}
+	s := []string{"pref", fmt.Sprint(r.Priority)}
+	if r.Dst != "" {
+		s = append(s, "to", fmt.Sprintf("%s/%d", r.Dst, r.DstLen))
+	}
+	if r.Iif != "" {
+		s = append(s, "iif", r.Iif)
+	}
+	if r.Protocol != "" {
+		s = append(s, "protocol", r.Protocol)
+	}
 	if r.Mark != "" {
 		m := r.Mark
 		if r.Mask != "" {
@@ -661,7 +766,54 @@ func (r policyRule) args() []string {
 	return append(s, "lookup", r.Table)
 }
 
-// policyRules lists the rules of every interface.
+// overtaken names a policy rule of someone else that decides before ours where an engineer's
+// packets go, whatever their destination is. Then neither the way to the core nor "stop" counts. A
+// rule for certain destinations only is left alone: the table still refuses those.
+func (n *Network) overtaken(ctx context.Context, a alloc) (string, error) {
+	out, err := n.run(ctx, "", "ip", "-4", "-j", "rule", "show")
+	if err != nil {
+		return "", err
+	}
+	var all []map[string]any
+	if err := json.Unmarshal(out, &all); err != nil {
+		return "", fmt.Errorf("read the policy rules: %w", err)
+	}
+	for _, r := range all {
+		text := func(k string) string { s, _ := r[k].(string); return s }
+		pref, _ := r["priority"].(float64)
+		if pref >= prefCore || text("table") == "local" || text("oif") != "" {
+			continue
+		}
+		if _, not := r["not"]; !not {
+			if iif := text("iif"); iif != "" && iif != a.Iface {
+				continue
+			}
+			if dst := text("dst"); dst != "" && dst != "all" {
+				continue
+			}
+			if src, err := netip.ParseAddr(text("src")); err == nil {
+				bits := 32
+				if l, ok := r["srclen"].(float64); ok {
+					bits = int(l)
+				}
+				if !netip.PrefixFrom(src, bits).Overlaps(a.CIDR) {
+					continue
+				}
+			}
+			if m := text("fwmark"); m != "" {
+				mark, err1 := strconv.ParseUint(m, 0, 32)
+				mask, err2 := strconv.ParseUint(cmp.Or(text("fwmask"), "0xffffffff"), 0, 32)
+				if err1 == nil && err2 == nil && !slices.ContainsFunc([]uint32{0, a.Mark, passMark(a)}, func(x uint32) bool { return uint64(x)&mask == mark }) {
+					continue
+				}
+			}
+		}
+		return fmt.Sprintf("the policy rule with priority %.0f comes before those of the engineer networks (%d and up) and matches their packets: give it a priority above %d", pref, prefCore, prefShut), nil
+	}
+	return "", nil
+}
+
+// policyRules lists the rules of every interface, and those of wantBarrier by network.
 func (n *Network) policyRules(ctx context.Context) (map[string][]policyRule, error) {
 	out, err := n.run(ctx, "", "ip", "-4", "-j", "rule", "show")
 	if err != nil {
@@ -673,7 +825,10 @@ func (n *Network) policyRules(ctx context.Context) (map[string][]policyRule, err
 	}
 	by := map[string][]policyRule{}
 	for _, r := range all {
-		if r.Iif != "" {
+		if r.Protocol == fmt.Sprint(live.OfficeRuleProtocol) {
+			key := fmt.Sprintf("%s%s/%d", toNetPrefix, r.Dst, r.DstLen)
+			by[key] = append(by[key], r)
+		} else if r.Iif != "" {
 			by[r.Iif] = append(by[r.Iif], r)
 		}
 	}
@@ -712,6 +867,21 @@ func sameSet[T comparable](a, b []T) bool {
 }
 
 func (n *Network) ensureRoutes(ctx context.Context, a alloc) error {
+	all, err := n.policyRules(ctx)
+	if err != nil {
+		return err
+	}
+	// "stop" first, so that there is no moment without it; for what comes in, last, so that the
+	// router's own packets always have their way
+	want := wantRules(a)
+	slices.Reverse(want)
+	if err := n.ensureRules(ctx, all[a.Iface], want); err != nil {
+		return err
+	}
+	if err := n.ensureRules(ctx, all[toNet(a)], wantBarrier(a)); err != nil {
+		return err
+	}
+	// after the rules: they say which table to empty when this is cut off
 	routes, err := n.routes(ctx, a)
 	if err != nil {
 		return err
@@ -735,22 +905,19 @@ func (n *Network) ensureRoutes(ctx context.Context, a alloc) error {
 			}
 		}
 	}
-	all, err := n.policyRules(ctx)
-	if err != nil {
-		return err
-	}
-	// "stop" first, so that there is no moment without it
-	want := wantRules(a)
-	slices.Reverse(want)
+	return nil
+}
+
+func (n *Network) ensureRules(ctx context.Context, have, want []policyRule) error {
 	for _, r := range want {
-		if !slices.Contains(all[a.Iface], r) {
+		if !slices.Contains(have, r) {
 			if _, err := n.run(ctx, "", "ip", append([]string{"-4", "rule", "add"}, r.args()...)...); err != nil {
 				return err
 			}
 		}
 	}
 	seen := map[policyRule]bool{}
-	for _, r := range all[a.Iface] {
+	for _, r := range have {
 		if seen[r] || !slices.Contains(want, r) {
 			if _, err := n.run(ctx, "", "ip", append([]string{"-4", "rule", "del"}, r.args()...)...); err != nil {
 				return err
@@ -761,21 +928,24 @@ func (n *Network) ensureRoutes(ctx context.Context, a alloc) error {
 	return nil
 }
 
-func (n *Network) removeRoutes(ctx context.Context, iface string, tab uint32) error {
+// removeRoutes empties the route table and removes the rules of each key. The table goes first: a
+// later try finds its number in the rules.
+func (n *Network) removeRoutes(ctx context.Context, tab uint32, keys ...string) error {
+	if tab > 255 { // never the router's own tables
+		if _, err := n.run(ctx, "", "ip", "-4", "route", "flush", "table", fmt.Sprint(tab)); err != nil && !isAbsent(err) {
+			return err
+		}
+	}
 	all, err := n.policyRules(ctx)
 	if err != nil {
 		return err
 	}
-	for _, r := range all[iface] {
-		if _, err := n.run(ctx, "", "ip", append([]string{"-4", "rule", "del"}, r.args()...)...); err != nil && !isAbsent(err) {
-			return err
+	for _, key := range keys {
+		for _, r := range slices.Backward(all[key]) {
+			if _, err := n.run(ctx, "", "ip", append([]string{"-4", "rule", "del"}, r.args()...)...); err != nil && !isAbsent(err) {
+				return err
+			}
 		}
-	}
-	if tab <= 255 { // never the router's own tables
-		return nil
-	}
-	if _, err := n.run(ctx, "", "ip", "-4", "route", "flush", "table", fmt.Sprint(tab)); err != nil && !isAbsent(err) {
-		return err
 	}
 	return nil
 }

@@ -16,7 +16,7 @@ ensure_base || { echo "the base image could not be made"; exit 1; }
 IPK=$1 CTL=$2; shift 2
 [ $# -gt 0 ] || set -- reloads core dnsmasq isolation beside-instance-1 reboot gateway-address gate router
 export OC_VM_MEM=2048 OC_VM_CPUS=4
-RUN=$OCVM_DIR/runs/$(date -u +%Y%m%dT%H%M%SZ)-network
+RUN=$OCVM_DIR/runs/$(date -u +%Y%m%dT%H%M%SZ)-network-$$
 mkdir -p "$RUN"
 
 start() { # start <scenario> <image>

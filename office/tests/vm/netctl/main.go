@@ -66,6 +66,11 @@ func main() {
 		var s backend.Access
 		s, err = g.State(ctx, alloc(slot))
 		fmt.Println("access:", s)
+	case "devices":
+		var c int
+		if c, err = n.Devices(ctx, alloc(slot)); err == nil {
+			fmt.Println("devices:", c)
+		}
 	case "hung": // every nft that Ensure runs hangs; opening and blocking must not wait for it
 		if err = os.Setenv("PATH", "/tmp/hangs:"+os.Getenv("PATH")); err != nil {
 			break

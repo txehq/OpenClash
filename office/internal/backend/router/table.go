@@ -90,7 +90,7 @@ table inet oc_office {
 		meta mark PASS meta mark set 0x0 comment "only this table gives the mark"
 		iif "lo" accept
 		ip saddr @cidrs counter drop comment "forged engineer address"
-		ip daddr @cidrs ct direction reply ct state established accept
+		ip daddr @cidrs ct direction reply ct state established meta mark set PASS accept
 		ip daddr @cidrs counter drop comment "to an engineer network from elsewhere"
 	}
 	chain engineer {

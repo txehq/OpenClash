@@ -31,14 +31,15 @@ r 'nft delete table inet octest; ip rule del pref 900'
 echo "== DHCP"
 want "e1 by DHCP" 'offers=1 servers=10.40.1.1 address=10.40.1.[0-9]+ router=10.40.1.1 dns=10.40.1.1 acks=1 type=5' "$(ns e1 python3 /lab/dhcp.py eth0)"
 want "e2 by DHCP" 'offers=1 servers=10.40.2.1 address=10.40.2' "$(ns e2 python3 /lab/dhcp.py eth0)"
-want "a LAN client gets nothing of it" 'offers=1 servers=10.0.0.1 ' "$(ns ocA python3 /lab/dhcp.py eth0) "
+want "a LAN client gets nothing of it" 'offers=1 servers=10.0.0.1 ' "$(ns ocA python3 /lab/dhcp.py eth0 8) " # dnsmasq first pings the address for 3 s
 r 'logread | grep -i "dnsmasq-dhcp" | tail -6; netstat -lnup | grep ":67 "; cat /tmp/dhcp.leases | wc -l; ls -la /var/run/oc-office/net'
 want "the name of the gateway's DNS for e1" 'exit=127.0.1.11' "$(ns e1 $E get whoami.test)"
+want "connected devices of e1" '^devices: 1$' "$(r "$P devices 1")"; want "a network that is not there has no number" 'error' "$(r "$P devices 9" 2>&1)"
 echo "== a DHCP server that dies comes back; the shared one is not touched"
 r 'kill -9 $(cat /var/run/oc-office/net/oceng1.pid); sleep 7'; want "inspect" 'complete: true' "$(r "$P inspect 1" 2>/dev/null)"
 want "e1 by DHCP again" 'offers=1 servers=10.40.1.1' "$(ns e1 python3 /lab/dhcp.py eth0)"
 echo "== portal"
-r 'touch /etc/config/oc-office; cp /etc/config/oc-office /tmp/oco; printf "config portal portal\n\toption enabled 1\n\toption host portal.office.test\n" > /etc/config/oc-office'
+r 'touch /etc/config/oc-office; cp /etc/config/oc-office /tmp/oco; printf "config office office\n\toption portal_host portal.office.test\nconfig portal portal\n\toption enabled 1\n" > /etc/config/oc-office'
 want "inspect sees the new setting" 'complete: false' "$(r "$P inspect 1" 2>/dev/null)"
 r "$P ensure 1; $P ensure 2; $P inspect 1; $P state 1"
 r 'mkdir -p /tmp/www; echo portal-page > /tmp/www/index.html; for s in 1 2; do uhttpd -p 10.40.$s.1:19443 -p 10.40.$s.1:19080 -h /tmp/www; done'

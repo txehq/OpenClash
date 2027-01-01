@@ -17,8 +17,8 @@ import (
 // only, or in neither.
 //
 // It talks to the kernel itself instead of running nft. The lock is held only for the question
-// whether the decision still counts and one message that the kernel answers at once, so an
-// attempt to open cannot make one to close wait.
+// whether the decision still counts and for the one message that carries it out, so an attempt to
+// open cannot make one to close wait.
 type Gate struct {
 	mu sync.Mutex
 	// the kernel; tests replace them
@@ -72,14 +72,12 @@ func (g *Gate) change(a numbering.Alloc, to backend.Access, current func() bool)
 	default:
 		return fmt.Errorf("unknown access %d", to)
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if !current() {
-		return backend.ErrStale
-	}
 	nets, err := g.read("gateways")
 	switch {
 	case errors.Is(err, syscall.ENOENT): // no table: no network has a way out (policy rules, fw4)
+		if !current() {
+			return backend.ErrStale
+		}
 		if to != backend.Open {
 			return nil
 		}
@@ -92,14 +90,29 @@ func (g *Gate) change(a numbering.Alloc, to backend.Access, current func() bool)
 		}
 		to, del = backend.Blocked, []element{open, portal}
 	}
-	if err := g.write(add, del); err != nil {
-		return fmt.Errorf("change the gate: %w", err)
+	if err := g.commit(add, del, current); err != nil {
+		return err
 	}
 	now, err := g.state(a)
 	if err == nil && now != to {
+		if !current() {
+			return backend.ErrStale
+		}
 		err = fmt.Errorf("the gate is %q after it was set to %q", now, to)
 	}
 	return err
+}
+
+func (g *Gate) commit(add, del []element, current func() bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !current() {
+		return backend.ErrStale
+	}
+	if err := g.write(add, del); err != nil {
+		return fmt.Errorf("change the gate: %w", err)
+	}
+	return nil
 }
 
 // State implements backend.Gate.

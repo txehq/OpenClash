@@ -227,6 +227,9 @@ func checkNew(a Alloc, snap live.Snapshot, taken []Alloc) []config.Problem {
 		if a.CIDR.IsValid() && t.CIDR.IsValid() && t.CIDR.Overlaps(a.CIDR) {
 			out = append(out, clash(a.Slot, "cidr_base", "%s is used by %s", a.CIDR, who))
 		}
+		if t.Mark-uint32(t.Slot) != a.Mark-uint32(a.Slot) { // one firewall table knows one mark base
+			out = append(out, clash(a.Slot, "mark_base", "%s has mark %#x from another mark_base: it cannot change while there are engineers", who, t.Mark))
+		}
 		if t.Mark == a.Mark || t.Table == a.Table {
 			out = append(out, clash(a.Slot, "mark_base", "mark %#x is used by %s", a.Mark, who))
 		}

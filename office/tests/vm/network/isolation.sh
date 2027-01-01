@@ -1,7 +1,17 @@
 #!/bin/bash
 # isolation: isolation, forged packets, and how our table and fw4 combine when one of them is missing
 . /lab/lib.sh
-cores_up 60; install; r "$P open 1; $P open 2"; clients
+cores_up 60; install
+r 'ip rule add pref 300 from 10.0.0.0/8 lookup main'; want "a policy rule before ours" 'priority 300 comes before' "$(r "$P ensure 1" 2>&1)"; r 'ip rule del pref 300'
+# one-way datagrams from the LAN to an engineer's device; answers are not needed to do harm
+oneway() { # oneway <label>
+   python3 /lab/sniff.py e2 eth0 /tmp/sniff.one 4 & sleep 1
+   ns ocA python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for i in range(5): s.sendto(b"FORGED one way", ("10.40.2.50", 9999))'
+   wait $!; want "$1: datagrams from the LAN that reach e2" '^0$' "$(grep -c FORGED /tmp/sniff.one)"
+}
+r "$P open 1; $P open 2"; clients
 r 'for p in 7777; do (while :; do echo hi | nc -l -p $p; done) >/dev/null 2>&1 & done; uhttpd -f -p 0.0.0.0:8443 -h /www & echo' >/dev/null 2>&1 &
 ip netns exec e2 python3 -m http.server 80 --bind 10.40.2.50 >/dev/null 2>&1 &
 sleep 2; T=$(date +%s)
@@ -47,6 +57,7 @@ want "e1 to the office host" "$NO" "$(t e1 tcp 10.0.0.100 8088)"
 want "e1 to e2" "$NO" "$(t e1 tcp 10.40.2.50 80)"
 echo "note: LuCI by the gateway in this state: $(t e1 tcp 10.40.1.1 80)"
 wan "table deleted, permissive fw4" "$T"
+oneway "table deleted"
 echo "== our table deleted, fw4 as configured"
 r 'fw4 -q reload; sleep 1'
 want "e1 to LuCI by its gateway" "$NO" "$(t e1 tcp 10.40.1.1 80)"
@@ -57,4 +68,5 @@ ns e1 $E hammer /tmp/stop.h > /tmp/h 2>&1 & sleep 4; touch /tmp/stop.h
 want "e1 to the internet" "$NO" "$(t e1 tcp 198.51.100.9 80)"
 echo "note: LuCI by the gateway in this state: $(t e1 tcp 10.40.1.1 80)"
 wan "firewall stopped" "$T"
+oneway "firewall stopped"
 echo "DONE fails=$FAILS"

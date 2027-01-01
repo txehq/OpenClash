@@ -28,16 +28,17 @@ def answers(t):
         while i < len(opts) and opts[i] != 255:
             if opts[i] == 0: i += 1; continue
             o[opts[i]] = opts[i + 2:i + 2 + opts[i + 1]]; i += 2 + opts[i + 1]
-        out.append((socket.inet_ntoa(d[58:62]), o))
+        out.append((socket.inet_ntoa(d[58:62]), o, time.time() - sent))
     return out
 ip = lambda b: socket.inet_ntoa(b[:4]) if b else "-"
+sent = time.time()
 send(b"\x35\x01\x01\x37\x03\x01\x03\x06")
 offers = answers(secs)
-print("offers=%d servers=%s" % (len(offers), ",".join(sorted({ip(o.get(54)) for _, o in offers})) or "-"), end=" ")
+print("offers=%d servers=%s" % (len(offers), ",".join(sorted({ip(o.get(54)) for _, o, _ in offers})) or "-"), end=" ")
 if offers:
-    a, o = offers[0]
+    a, o, late = offers[0]
     send(b"\x35\x01\x03\x32\x04" + socket.inet_aton(a) + b"\x36\x04" + o[54])
     acks = answers(1)
-    print("address=%s router=%s dns=%s acks=%d type=%s" % (a, ip(o.get(3)), ip(o.get(6)), len(acks), acks[0][1][53][0] if acks else "-"))
+    print("address=%s router=%s dns=%s acks=%d type=%s offer-after=%.1fs" % (a, ip(o.get(3)), ip(o.get(6)), len(acks), acks[0][1][53][0] if acks else "-", late))
 else:
     print()

@@ -166,12 +166,15 @@ func readRoutes(snap *Snapshot, names map[int]string) error {
 	return nil
 }
 
+// OfficeRuleProtocol marks the office network's policy rules that name no engineer interface.
+const OfficeRuleProtocol = 204
+
 func readPolicyRules(snap *Snapshot) error {
 	msgs, err := dump(syscall.RTM_GETRULE)
 	if err != nil {
 		return err
 	}
-	const iifAttr, tableAttr, markAttr, maskAttr = 3, 15, 10, 16 // FRA_IIFNAME, FRA_TABLE, FRA_FWMARK, FRA_FWMASK
+	const iifAttr, tableAttr, markAttr, maskAttr, protoAttr = 3, 15, 10, 16, 21 // FRA_IIFNAME, _TABLE, _FWMARK, _FWMASK, _PROTOCOL
 	for _, m := range msgs {
 		if m.Header.Type != syscall.RTM_NEWRULE || len(m.Data) < syscall.SizeofRtMsg {
 			continue
@@ -185,7 +188,7 @@ func readPolicyRules(snap *Snapshot) error {
 			snap.Tables = append(snap.Tables, Table{table, fmt.Sprintf("a policy rule for route table %d", table)})
 		}
 		// rules for an engineer's interface are the office network's own
-		if strings.HasPrefix(string(attrs[iifAttr]), "oceng") {
+		if p := attrs[protoAttr]; strings.HasPrefix(string(attrs[iifAttr]), "oceng") || len(p) == 1 && p[0] == OfficeRuleProtocol {
 			continue
 		}
 		if v := attrs[markAttr]; len(v) == 4 {
