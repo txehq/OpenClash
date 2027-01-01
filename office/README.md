@@ -15,6 +15,7 @@ people who change it.
 | `internal/numbering`, `live` | the numbers of a slot, and what on the router clashes with them |
 | `internal/api` | the two sockets |
 | `internal/portal` | the portal's pages, sign-in and limits |
+| `luci` | the administrator's pages in LuCI, and `api.lua`, their way to `admin.sock` |
 | `internal/idtoken`, `rules`, `store`, `officelog`, `secret` | sign-in tokens, rule checks, state files, the 90-day log, keeping secrets out of text |
 
 ## Adding a part
@@ -69,6 +70,18 @@ its policy allows none. Rules when you change it:
 
 `bash tests/portal/run.sh bin` starts it with a real Keycloak and the daemon on a pretend router;
 `TestKeycloak` signs in through them.
+
+## The LuCI pages
+
+- `luci/api.lua` decides nothing. A new route of the daemon needs one line in its list; `luci_test.go` compares
+  the list with the daemon's routes, and the pages' calls with the list.
+- **Text.** LuCI's `E()`, `dom.content()` and `ui.showModal()` take a plain string as HTML. Names, rules, nodes and
+  messages come from people and profiles, so the pages build everything with `h()` of `common.js`,
+  which makes text of every string.
+- **State** comes from the daemon. The pages count and translate what it reports. The one thing they
+  work out is "Never used" in the list of company rules that is being edited.
+- `tests/vm/luci.sh` uses `api.lua` on the VM with three accounts. Looking at the pages is done by hand: install the
+  package on a test VM, put `oc-officed-fake` in place of `/usr/sbin/oc-officed`, and turn it on.
 
 ## Trying the API
 
