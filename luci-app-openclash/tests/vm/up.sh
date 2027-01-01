@@ -27,45 +27,35 @@ for img in "$BASE_IMAGE" "$APK_IMAGE"; do
 done
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
    echo "== test host image $IMAGE"
-   docker rm -f oc-vm-provision >/dev/null 2>&1 || true
-   docker run --name oc-vm-provision --label "$LABEL" -v "$VMD/inside/provision.sh:/provision.sh:ro" \
+   rmc "$OC_VM_PREFIX-provision"
+   docker run --name "$OC_VM_PREFIX-provision" --label "$LABEL" -v "$VMD/inside/provision.sh:/provision.sh:ro" \
       "$BASE_IMAGE" sh /provision.sh > "$OCVM_DIR/provision.log" 2>&1 || { tail -20 "$OCVM_DIR/provision.log"; exit 1; }
-   docker commit oc-vm-provision "$IMAGE" >/dev/null
-   docker rm oc-vm-provision >/dev/null
+   docker commit "$OC_VM_PREFIX-provision" "$IMAGE" >/dev/null
+   rmc "$OC_VM_PREFIX-provision"
    created "image $IMAGE"
 fi
 
 echo "== downloads (./pins)"
-n=0
-while read -r sum file url; do
-   case "$sum" in ''|'#'*) continue ;; esac
-   f="$OCVM_DIR/dl/$file"
-   if [ -f "$f" ] && [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$sum" ]; then n=$((n + 1)); continue; fi
-   curl -fsSL --retry 3 -o "$f.part" "$url" || { echo "download failed: $url"; exit 1; }
-   got=$(sha256sum < "$f.part" | cut -d' ' -f1)
-   if [ "$got" != "$sum" ]; then echo "sha256 mismatch: $file: got $got, pinned $sum"; rm -f "$f.part"; exit 1; fi
-   mv "$f.part" "$f"; n=$((n + 1))
-done < "$VMD/pins"
-echo "$n files, every sha256 as pinned"
+fetch_pins "$VMD/pins" || exit 1
 
 if [ ! -f "$OCVM_DIR/id_vm" ]; then
    docker run --rm -v "$OCVM_DIR:/state" "$IMAGE" ssh-keygen -q -t ed25519 -N '' -C oc-vm -f /state/id_vm
 fi
 
 if [ "$PKGS" = 1 ]; then
-   docker rm -f oc-vm-pkgs >/dev/null 2>&1 || true
-   vmc oc-vm-pkgs
-   docker exec oc-vm-pkgs bash /src/vm/inside/pkgs.sh; rc=$?
-   docker rm -f oc-vm-pkgs >/dev/null
+   rmc "$OC_VM_PREFIX-pkgs"
+   vmc "$OC_VM_PREFIX-pkgs"
+   docker exec "$OC_VM_PREFIX-pkgs" bash /src/vm/inside/pkgs.sh; rc=$?
+   rmc "$OC_VM_PREFIX-pkgs"
    exit $rc
 fi
 
 if [ "$REBUILD" = 1 ] || [ ! -f "$OCVM_DIR/base/owrt-stock.img" ]; then
    echo "== stock image"
-   docker rm -f oc-vm-build >/dev/null 2>&1 || true
-   vmc oc-vm-build
-   rc=0; docker exec oc-vm-build bash /src/vm/inside/build-base.sh 2>&1 | tee "$OCVM_DIR/build-base.log" || rc=$?
-   docker rm -f oc-vm-build >/dev/null
+   rmc "$OC_VM_PREFIX-build"
+   vmc "$OC_VM_PREFIX-build"
+   rc=0; docker exec "$OC_VM_PREFIX-build" bash /src/vm/inside/build-base.sh 2>&1 | tee "$OCVM_DIR/build-base.log" || rc=$?
+   rmc "$OC_VM_PREFIX-build"
    [ "$rc" = 0 ] && [ -f "$OCVM_DIR/base/owrt-stock.img" ] || { echo "stock image build failed"; exit 1; }
 fi
 echo "ready: $OCVM_DIR/base/owrt-stock.img; run: $(dirname "$0")/run.sh <package.ipk>"

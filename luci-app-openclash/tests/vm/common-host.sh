@@ -10,12 +10,37 @@ BASE_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089
 APK_IMAGE=alpine:edge@sha256:2dea97a48e36f00d50cb2bb9dda99384da355affd1e2041e85dcf20321d9cc83
 IMAGE=oc-vm-host:$(sha256sum "$VMD/inside/provision.sh" | cut -c1-12)
 LABEL="oc-vm=$OCVM_DIR"
+# container names start with the state directory's name (default oc-vm), so that setups in
+# different directories run side by side
+OC_VM_PREFIX=${OC_VM_PREFIX:-$(basename "$OCVM_DIR")}
 # each VM: OC_VM_CPUS vCPUs and OC_VM_MEM MiB; its container is capped at 3/4 of the vCPUs
 # and the VM's memory plus 512 MiB
 OC_VM_CPUS=${OC_VM_CPUS:-2}
 OC_VM_MEM=${OC_VM_MEM:-1024}
 
 created() { grep -qxF "$1" "$OCVM_DIR/.created" 2>/dev/null || echo "$1" >> "$OCVM_DIR/.created"; }
+
+# fetch_pins <pins file>: every download it lists, in $OCVM_DIR/dl, checked by sha256
+fetch_pins() {
+   local n=0 sum file url f got
+   while read -r sum file url; do
+      case "$sum" in ''|'#'*) continue ;; esac
+      f="$OCVM_DIR/dl/$file"
+      if [ -f "$f" ] && [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$sum" ]; then n=$((n + 1)); continue; fi
+      curl -fsSL --retry 8 --retry-all-errors --retry-delay 2 -o "$f.part" "$url" || { echo "download failed: $url"; return 1; }
+      got=$(sha256sum < "$f.part" | cut -d' ' -f1)
+      if [ "$got" != "$sum" ]; then echo "sha256 mismatch: $file: got $got, pinned $sum"; rm -f "$f.part"; return 1; fi
+      mv "$f.part" "$f"; n=$((n + 1))
+   done < "$1"
+   echo "$n files, every sha256 as pinned"
+}
+
+# rmc <name>: remove a container of this setup; refuses one that another state directory made
+rmc() {
+   local l; l=$(docker inspect -f '{{index .Config.Labels "oc-vm"}}' "$1" 2>/dev/null) || return 0
+   [ "$l" = "$OCVM_DIR" ] || { echo "container $1 belongs to '$l', not to $OCVM_DIR: set another OC_VM_PREFIX" >&2; return 1; }
+   docker rm -f "$1" >/dev/null
+}
 
 # vmc <name> [docker run options...]: start a test container (detached, kept running).
 # NET_ADMIN, SYS_ADMIN and no AppArmor profile: "ip netns" mounts /run/netns in the container

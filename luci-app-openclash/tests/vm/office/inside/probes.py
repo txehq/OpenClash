@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""probes.py <client> <out.json>: the long-lived traffic of one office client (TXE-13741), run in
+the client's network namespace until <out.json>.stop exists.
+
+Every probe asks every 50 ms and notes when each answer arrived (CLOCK_MONOTONIC, one clock for
+the whole container); gaps.py turns the times into the longest gap. Kinds:
+  tcp      one connection to an echo; a reset, an EOF or 15 s of silence is a break, then it
+           connects again
+  udp      one socket to a UDP echo
+  dns      one socket, the same query each time (no cache on the way); "answers" lists every
+           different answer
+  http     one keep-alive connection, one request at a time
+  connect  a new TCP connection to an echo each time
+"""
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+
+EVERY, SILENT = 0.05, 15
+LAN = "192.0.2.1"
+# name: (client, kind, host, port, detail); a host that is a name is looked up through the client's
+# own DNS path at the start, and again after a connection failed, as an application does
+PROBES = {
+    "tcp through Clash": ("laptop", "tcp", "stream.test", 7007, ""),
+    "udp through Clash": ("laptop", "udp", "203.0.113.200", 7008, ""),
+    "new connections through Clash": ("laptop", "connect", "stream.test", 7007, ""),
+    "dns through AdGuard Home, mosdns and Clash": ("laptop", "dns", LAN, 53, "whoami.test"),
+    "http to nginx": ("laptop", "http", LAN, 8088, "/"),
+    "http to uhttpd": ("laptop", "http", LAN, 80, "/office.txt"),
+    "tcp to a container": ("laptop", "tcp", LAN, 8086, ""),
+    "tcp over the VPN": ("laptop", "tcp", "203.0.113.140", 7007, ""),
+    "tcp of the static lease through Clash": ("printer", "tcp", "stream.test", 7007, ""),
+    "tcp past Clash": ("lab", "tcp", "203.0.113.200", 7007, ""),
+    "udp past Clash": ("lab", "udp", "203.0.113.200", 7008, ""),
+    "dns past Clash": ("lab", "dns", "203.0.113.210", 53, "whoami.test"),
+}
+now = time.monotonic
+
+
+def query(name, ident):
+    return struct.pack("!HHHHHH", ident, 0x0100, 1, 0, 0, 0) + b"".join(
+        bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00" + struct.pack("!HH", 1, 1)
+
+
+def answer(d):
+    rcode, n = d[3] & 15, struct.unpack("!H", d[6:8])[0]
+    return "rcode %d" % rcode + (" " + socket.inet_ntoa(d[-4:]) if n else "")
+
+
+def resolve(name, tries=10):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(2)
+    for _ in range(tries):
+        s.sendto(query(name, 7), (LAN, 53))
+        try:
+            d = s.recv(2048)
+        except OSError:
+            continue
+        if struct.unpack("!H", d[6:8])[0]:
+            return socket.inet_ntoa(d[-4:])
+    raise OSError("no address for %s" % name)
+
+
+class Probe(threading.Thread):
+    def __init__(self, kind, host, port, detail, stop):
+        super().__init__(daemon=True)
+        self.kind, self.name, self.detail, self.stop = kind, host, detail, stop
+        self.addr = (host if host[0].isdigit() else resolve(host), port)
+        self.rx, self.sent, self.breaks, self.answers, self.start_at = [], 0, [], [], now()
+
+    def run(self):
+        while not self.stop():
+            try:
+                getattr(self, self.kind)()
+            except OSError as e:
+                if self.stop():
+                    return
+                self.breaks.append((now(), str(e) or type(e).__name__))
+                time.sleep(0.1)
+                if not self.name[0].isdigit():
+                    try:
+                        self.addr = (resolve(self.name, 1), self.addr[1])
+                    except OSError:
+                        pass    # the old address is tried again
+
+    def open(self):
+        s = socket.create_connection(self.addr, 2)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return s
+
+    def ticks(self):
+        t = now()
+        while not self.stop():
+            yield
+            t = max(t + EVERY, now())
+            time.sleep(max(0, t - now()))
+
+    def tcp(self):
+        with self.open() as s:
+            s.settimeout(1)
+            dead, seen = [], [now()]
+
+            def reader():
+                try:
+                    while not dead:
+                        try:
+                            d = s.recv(4096)
+                        except socket.timeout:
+                            continue
+                        if not d:
+                            raise OSError("closed by the other side")
+                        seen[0] = now()
+                        self.rx.append(seen[0])
+                except OSError as e:
+                    dead.append(e)
+
+            th = threading.Thread(target=reader, daemon=True)
+            th.start()
+            try:
+                for _ in self.ticks():
+                    if dead:
+                        raise dead[0]
+                    if now() - seen[0] > SILENT:
+                        raise OSError("silent for %d s" % SILENT)
+                    self.sent += 1
+                    s.sendall(b"tick\n")
+            finally:
+                dead.append(OSError("stopped"))
+
+    def datagrams(self, make, take):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setblocking(False)
+            for _ in self.ticks():
+                try:
+                    s.sendto(make(), self.addr)
+                    self.sent += 1
+                except OSError:
+                    pass    # "network unreachable" and the like: no answer comes, the gap shows it
+                end = now() + EVERY * 0.8
+                while now() < end:
+                    try:
+                        take(s.recv(2048))
+                        self.rx.append(now())
+                    except OSError:
+                        time.sleep(0.002)
+
+    def udp(self):
+        self.datagrams(lambda: b"tick", lambda d: None)
+
+    def dns(self):
+        def take(d):
+            a = answer(d)
+            if a not in self.answers:
+                self.answers.append(a)
+        self.datagrams(lambda: query(self.detail, self.sent & 0xFFFF), take)
+
+    def http(self):
+        with self.open() as s:
+            s.settimeout(2)
+            req = ("GET %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (self.detail, self.addr[0])).encode()
+            for _ in self.ticks():
+                self.sent += 1
+                s.sendall(req)
+                buf = b""
+                while b"service=" not in buf or not buf.endswith(b"\n"):
+                    d = s.recv(4096)
+                    if not d:
+                        raise OSError("closed by the other side")
+                    buf += d
+                self.rx.append(now())
+
+    def connect(self):
+        for _ in self.ticks():
+            self.sent += 1
+            with self.open() as s:
+                s.settimeout(2)
+                s.sendall(b"tick\n")
+                if not s.recv(16):
+                    raise OSError("closed by the other side")
+                self.rx.append(now())
+
+
+def main(client, out):
+    stop = lambda: os.path.exists(out + ".stop")
+    mine = {}
+    for name, (c, kind, host, port, detail) in PROBES.items():
+        if c == client:
+            mine[name] = Probe(kind, host, port, detail, stop)
+    for p in mine.values():
+        p.start()
+    open(out + ".started", "w").close()
+    while not stop():
+        time.sleep(0.2)
+    end = now()
+    with open(out + ".tmp", "w") as f:
+        json.dump({n: {"kind": p.kind, "start": p.start_at, "end": end, "sent": p.sent, "rx": p.rx,
+                       "breaks": p.breaks, "answers": p.answers} for n, p in mine.items()}, f)
+    os.replace(out + ".tmp", out)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2])

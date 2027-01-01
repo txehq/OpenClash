@@ -1,0 +1,10 @@
+#!/bin/sh /etc/rc.common
+# mosdns of the made-up office (TXE-13741)
+START=18
+USE_PROCD=1
+start_service() {
+   procd_open_instance mosdns
+   procd_set_param command /usr/bin/mosdns start -d /etc/mosdns -c /etc/mosdns/config.yaml
+   procd_set_param respawn
+   procd_close_instance
+}

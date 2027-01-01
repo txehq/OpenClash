@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+# A VPN-style interface (TXE-13741): vpn0 (203.0.113.129) to a far end that serves 203.0.113.140,
+# with its own mark (0x2000), two policy rules and route table 200, as VPN clients set them up.
+# Only table 200 knows the way to 203.0.113.140: without the mark, rule or route it is not reached.
+START=98
+USE_PROCD=1
+start_service() {
+   ip netns list | grep -qw vpnpeer || {
+      ip netns add vpnpeer
+      ip link add vpn0 address 02:00:5e:00:53:e1 type veth peer name eth0 address 02:00:5e:00:53:e2 netns vpnpeer
+      ip addr add 203.0.113.129/30 dev vpn0
+      ip link set vpn0 mtu 1420 up
+      ip -n vpnpeer link set lo up
+      ip -n vpnpeer addr add 203.0.113.140/32 dev lo
+      ip -n vpnpeer addr add 203.0.113.130/30 dev eth0
+      ip -n vpnpeer link set eth0 mtu 1420 up
+      ip -n vpnpeer route add default via 203.0.113.129
+   }
+   ip route replace default via 203.0.113.130 dev vpn0 table 200
+   ip rule show | grep -q 'lookup 200' || {
+      ip rule add pref 1000 fwmark 0x2000/0x2000 lookup 200
+      ip rule add pref 1010 from 203.0.113.129 lookup 200
+   }
+   nft list table inet office_vpn >/dev/null 2>&1 || nft -f - <<'E2'
+table inet office_vpn {
+	set routed {
+		type ipv4_addr
+		flags interval
+		elements = { 203.0.113.140/31 }
+	}
+	chain prerouting {
+		type filter hook prerouting priority mangle - 5; policy accept;
+		iifname "br-lan" ip daddr @routed counter meta mark set meta mark | 0x2000
+	}
+}
+E2
+   srv http TCP-LISTEN:80,reuseaddr,fork "EXEC:/usr/bin/office-peer vpn"
+   srv echo TCP-LISTEN:7007,reuseaddr,fork PIPE
+}
+srv() {
+   procd_open_instance "$1"
+   procd_set_param command ip netns exec vpnpeer socat "$2" "$3"
+   procd_set_param respawn
+   procd_close_instance
+}
