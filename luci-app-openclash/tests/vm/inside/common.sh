@@ -32,10 +32,11 @@ halt() {
 
 # vmrun <out-name> <seconds> <cmd>: run cmd on the VM detached from ssh (a firewall reload drops
 # the session) with /root/mi-tests/detached.sh, wait until it finished, print its output.
-# Returns 124 if it did not finish in time.
+# Returns 124 if it did not finish in time, 125 if it could not be started.
 vmrun() {
    local out="/tmp/$1.out" i=0
-   vm "sh /root/mi-tests/detached.sh $out $3"
+   # detached.sh removes what an earlier run of this name left; without that it would be taken for this one's
+   vm "rm -f $out $out.done && sh /root/mi-tests/detached.sh $out $3" || { echo "could not start: $3"; return 125; }
    while [ "$i" -lt "$2" ]; do
       vm "[ -f $out.done ]" 2>/dev/null && { vm "cat $out"; return 0; }
       sleep 2; i=$((i + 2))

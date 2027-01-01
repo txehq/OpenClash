@@ -324,11 +324,20 @@ func (f instances) Remove(ctx context.Context, a numbering.Alloc) error {
 
 type gate struct{ *Router }
 
+type accessKey struct{}
+
+// AccessOf says what a call of Gate.Set is for; ctx is the one that Around or Before got.
+func AccessOf(ctx context.Context) backend.Access {
+	access, _ := ctx.Value(accessKey{}).(backend.Access)
+	return access
+}
+
 func (f gate) Set(ctx context.Context, a numbering.Alloc, access backend.Access, current func() bool) error {
 	name, open := "Gate.Close", access == backend.Open
 	if open {
 		name = "Gate.Open"
 	}
+	ctx = context.WithValue(ctx, accessKey{}, access)
 	return f.call(ctx, name, a.Instance, func(w *World) error {
 		if !current() {
 			return backend.ErrStale

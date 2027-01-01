@@ -14,7 +14,8 @@
 //   - The daemon makes one call of a method for an instance at a time, and starts no other while
 //     one hangs. So a call that ignores ctx costs that engineer their network: a read counts as
 //     unknown, after one that changes something nothing else is done for them, and while
-//     Gate.Set hangs on closing nothing but stopping the core cuts them off.
+//     Gate.Set hangs on closing nothing but stopping the core cuts them off. Gate.Set is counted
+//     for each access on its own (see Gate).
 //   - Calls that change something for one engineer come one after another. Those of Gate are the
 //     exception: they come at any time and must not wait for any other call. Closing can come
 //     while opening still runs.
@@ -127,9 +128,15 @@ func (a Access) String() string { return [...]string{"blocked", "portal only", "
 type Gate interface {
 	// Set changes the access. Going down ends at once what is no longer allowed, open connections
 	// too: to PortalOnly those to the internet and the office, to Blocked all. For a network that
-	// does not exist, Blocked and PortalOnly succeed and change nothing. current must be asked after every wait, under the same lock as the write: when
-	// it says false, something newer was decided, and Set must change nothing and return
-	// ErrStale. current is quick and never waits.
+	// does not exist, Blocked and PortalOnly succeed and change nothing.
+	//
+	// A call for another access can come while one for the same gate still runs or hangs, one of
+	// each at most. It must not wait for that one, but for the gate's own lock, and nobody may hold
+	// that lock while they wait for something: a suspend blocks also while the call of a stop hangs.
+	//
+	// current must be asked after every wait, under the same lock as the write: when it says
+	// false, something newer was decided, and Set must change nothing and return ErrStale. current
+	// is quick and never waits.
 	Set(ctx context.Context, a numbering.Alloc, access Access, current func() bool) error
 	// State looks at the router. It changes nothing. A network that does not exist is Blocked.
 	State(ctx context.Context, a numbering.Alloc) (Access, error)

@@ -2124,46 +2124,76 @@ func TestCompanyRollbackLeavesTheUntouchedAlone(t *testing.T) {
 	}
 }
 
-// The call that closes for a stop hangs and ignores its limit. A suspend takes over: no second
-// call is made meanwhile. That of the stop changes nothing any more, because it would leave the
-// portal, and what is left of the stop does not block what a resume opens.
-func TestSupersededStopBlocksNothing(t *testing.T) {
-	r := open(t, t.TempDir(), false)
-	var closes atomic.Int32
-	late := make(chan struct{})
-	r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
-		if call == "Gate.Close" && closes.Add(1) == 2 { // that of the stop; the first is at the setup
-			<-late
-			return land(context.Background())
+// The call that closes for a stop hangs and ignores its limit, before or after it has taken effect.
+// It leaves the portal, so a suspend or delete must not wait for it. What comes late changes nothing,
+// neither then nor after a resume.
+func TestHungStopDoesNotHoldASuspend(t *testing.T) {
+	for _, kind := range []string{"suspend", "delete"} {
+		for _, landed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, landed %v", kind, landed), func(t *testing.T) {
+				r := open(t, t.TempDir(), false)
+				var armed atomic.Bool
+				var left, blocks atomic.Int32
+				late, back := make(chan struct{}), make(chan struct{})
+				r.router.Around = func(ctx context.Context, call string, _ int, land func(context.Context) error) error {
+					if call != "Gate.Close" || !armed.Load() {
+						return land(ctx)
+					}
+					if fake.AccessOf(ctx) == backend.Blocked {
+						blocks.Add(1)
+						return land(ctx)
+					}
+					if left.Add(1) > 1 {
+						return land(ctx)
+					}
+					defer close(back)
+					var err error
+					if landed {
+						err = land(ctx)
+					}
+					<-late
+					if !landed {
+						err = land(context.Background())
+					}
+					return err
+				}
+				if err := r.e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				id := r.create("Alex", false)
+				armed.Store(true)
+				r.do(id, "stop")
+				eventually(t, "the stop closes", func() bool { return left.Load() == 1 })
+				op := r.do(id, kind)
+				eventually(t, "blocked, while the call of the stop still hangs", func() bool {
+					blocked := true
+					r.router.Edit(func(w *fake.World) {
+						for _, n := range w.Nets {
+							blocked = blocked && !n.Open && !n.Portal
+						}
+					})
+					return blocked
+				})
+				r.want(op, store.Done)
+				if n := blocks.Load(); n != 1 {
+					t.Errorf("%d calls that block, want 1", n)
+				}
+				if kind == "delete" {
+					// the slot is free, and the late call must not touch whoever has it next
+					id = r.create("Blake", false)
+				} else {
+					r.want(r.do(id, "resume"), store.Done)
+				}
+				close(late)
+				<-back
+				r.idle()
+				if !r.openNet(id) {
+					t.Error("the old stop closed a newer network")
+				}
+				r.consistent()
+			})
 		}
-		return land(ctx)
 	}
-	if err := r.e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	id := r.create("Alex", false)
-	r.do(id, "stop")
-	eventually(t, "the stop closes", func() bool { return closes.Load() == 2 })
-	suspend := r.do(id, "suspend")
-	time.Sleep(20 * time.Millisecond)
-	if n := closes.Load(); n != 2 {
-		t.Errorf("%d calls that close, want the 2 from before", n)
-	}
-	close(late)
-	r.want(suspend, store.Done)
-	if n := closes.Load(); n != 3 {
-		t.Errorf("%d calls that close, want one more for the suspend", n)
-	}
-	if r.openNet(id) {
-		t.Error("still open")
-	}
-	r.want(r.do(id, "resume"), store.Done)
-	time.Sleep(20 * time.Millisecond)
-	r.idle()
-	if !r.openNet(id) {
-		t.Error("the old stop closed the network of a newer resume")
-	}
-	r.consistent()
 }
 
 // A reload that was cut off is continued, and opening the network fails once.
