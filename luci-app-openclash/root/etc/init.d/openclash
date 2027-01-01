@@ -9,7 +9,9 @@ USE_PROCD=1
 # instance, /etc/init.d/openclash is instance 1 and the generated /etc/init.d/openclash_N
 # wrappers source this file as instance N; an inherited OC_INSTANCE never overrides it.
 case "$(basename "${initscript:-$0}")" in
-   openclash_[2-9]) OC_INSTANCE="${initscript##*_}" ;;
+   openclash_[2-9]|openclash_[1-9][0-9]|openclash_[12][0-9][0-9]) OC_INSTANCE="${initscript##*_}" ;;
+   # at boot rc.d runs it by its link, S99openclash_N
+   [SK][0-9][0-9]openclash_[2-9]|[SK][0-9][0-9]openclash_[1-9][0-9]|[SK][0-9][0-9]openclash_[12][0-9][0-9]) OC_INSTANCE="${initscript##*_}" ;;
    *) OC_INSTANCE=1 ;;
 esac
 export OC_INSTANCE
@@ -37,8 +39,8 @@ CRON_FILE="/etc/crontabs/root"
 CACHE_PATH="${OC_ETC}/cache.db"
 LOG_FILE="/tmp/openclash${OC_SFX}.log"
 START_LOG="/tmp/openclash${OC_SFX}_start.log"
-PROXY_FWMARK=$(printf '0x%x' $((0x162 + OC_INSTANCE - 1)))
-PROXY_ROUTE_TABLE="$PROXY_FWMARK"
+PROXY_FWMARK="$OC_FWMARK"
+PROXY_ROUTE_TABLE="$OC_ROUTE_TABLE"
 # cron lines of instance N carry its number, instance 1 keeps the upstream lines
 OC_CRON_ENV="${OC_SFX:+OC_INSTANCE=$OC_INSTANCE }"
 PROXY_THROW_NETS="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16"
@@ -70,10 +72,16 @@ oc_src_set_add()
 {
    local cidr
    OC_SRC_GUARD=0
-   [ -n "$instance_src_cidr" ] || return 0
+   # an instance from 10 up never serves every source (TXE-13739): with an empty list, or one
+   # wider than a /8, in UCI at a firewall reload its set stays empty and it serves nobody
+   [ -n "$instance_src_cidr" ] || [ "$OC_INSTANCE" -ge 10 ] || return 0
    nft 'add set inet fw4 openclash_src { type ipv4_addr; flags interval; auto-merge; }'
    nft 'add set inet fw4 openclash_src6 { type ipv6_addr; flags interval; auto-merge; }'
    for cidr in $instance_src_cidr; do
+      case "$OC_INSTANCE:$cidr" in
+         [1-9]:*) ;;
+         */[0-7]|*/0*) continue ;;
+      esac
       case "$cidr" in
          *:*) nft add element inet fw4 openclash_src6 { "$cidr" } ;;
          *) nft add element inet fw4 openclash_src { "$cidr" } ;;
@@ -1398,7 +1406,7 @@ if [ -n "$FW4" ]; then
    #instance 1 serving every source next to other instances: its exclusion sets first, then
    #every rule below that a source guard applies to skips the other instances' sources
    OC_EXCL_GUARD=0
-   if [ "$OC_INSTANCE" = "1" ] && [ "$OC_SRC_GUARD" != "1" ] && ls /etc/config/openclash_[2-9] >/dev/null 2>&1; then
+   if [ "$OC_INSTANCE" = "1" ] && [ "$OC_SRC_GUARD" != "1" ] && [ "$(oc_instance_list | wc -l)" -gt 1 ]; then
       oc_ranges_out=$(OC_RANGES_INST1_START=1 sh /usr/share/openclash/openclash_instance.sh apply-ranges 2>&1) || \
          LOG_WARN "Source CIDRs of the other instances:【$(echo "$oc_ranges_out" | tr '\n' ' ')】"
       nft list set inet fw4 openclash_excl >/dev/null 2>&1 && OC_EXCL_GUARD=1
@@ -3121,8 +3129,8 @@ revert_firewall()
       # only this instance's objects (TXE-12019): instance 1 owns the untagged openclash ones,
       # instance N the "ocN_" names and "[ocN]" comments
       if [ -z "$OC_SFX" ]; then
-         own_rule() { grep -E "openclash|OpenClash" | grep -vE "oc[2-9]_|\[oc[2-9]\]"; }
-         own_chain() { grep -E "chain openclash|OpenClash" | grep -vE "oc[2-9]_|\[oc[2-9]\]"; }
+         own_rule() { grep -E "openclash|OpenClash" | grep -vE "oc[0-9]+_|\[oc[0-9]+\]"; }
+         own_chain() { grep -E "chain openclash|OpenClash" | grep -vE "oc[0-9]+_|\[oc[0-9]+\]"; }
          own_set() { grep -E "set (localnetwork|china_ip|lan_ac_|wan_ac_black_|common_ports|openclash_src|openclash_excl)"; }
       else
          own_rule() { grep -E "${OC_NFT_PFX}|\[oc${OC_INSTANCE}\]"; }

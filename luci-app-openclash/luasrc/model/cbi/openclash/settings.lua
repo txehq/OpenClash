@@ -101,7 +101,7 @@ o.validate = function(self, value, section)
 	if e then return nil, e end
 	return value
 end
--- emptying the list: an empty list may be refused too (instance 2..9 next to another one)
+-- emptying the list: an empty list may be refused too (an extra instance next to another one)
 o.remove = function(self, section)
 	local cur = self:cfgvalue(section)
 	if cur and (type(cur) ~= "table" or #cur > 0) then

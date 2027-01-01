@@ -56,3 +56,5 @@ b66087925682e5810bdb6653107c9a987c5c6f024f85236eb8659bffa559d77e terminfo_6.4-r2
 4a4f0e727d0158cfa4d0021e3ebf8adfb071f9e5defb455c0b7f6ca8b299edad ucode-mod-lua_1_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/luci/ucode-mod-lua_1_x86_64.ipk
 533a607fbd861186b043bad5986d8ab40c346b9d3ed142ab3f92e603ece7b6c3 unzip_6.0-r9_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/packages/unzip_6.0-r9_x86_64.ipk
 b6c6f0e68d6a1a8be999086c8d6a4d635e73317dc1456e5514667db170aef764 zlib_1.3.2-r2_x86_64.ipk https://downloads.openwrt.org/releases/24.10.3/packages/x86_64/base/zlib_1.3.2-r2_x86_64.ipk
+# this fork's first release, upgraded from by above9.sh (TXE-13739)
+3a0b1fcaabaaab6b519553cd313052755df0fa4224c9722fd244a37dc86bf1fc luci-app-openclash_0.48.002_p1_all.ipk https://github.com/txehq/OpenClash/releases/download/v0.48.002_p1/luci-app-openclash_0.48.002_p1_all.ipk

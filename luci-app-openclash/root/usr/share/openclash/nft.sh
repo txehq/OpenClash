@@ -146,7 +146,7 @@ nft()
 oc_nft_own()
 {
    if [ -z "$OC_NFT_TAG" ]; then
-      grep -v '\[oc[2-9]\]'
+      grep -v '\[oc[0-9]*\]'
    else
       grep -F "$OC_NFT_TAG"
    fi

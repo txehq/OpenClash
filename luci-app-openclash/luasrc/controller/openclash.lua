@@ -7157,7 +7157,7 @@ function action_instance_add()
 		return
 	end
 	local out = SYS.exec("/usr/share/openclash/openclash_instance.sh add 2>&1")
-	local n = tonumber((out or ""):match("^(%d)%s*$"))
+	local n = tonumber((out or ""):match("^(%d+)%s*$"))
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({ result = n and "success" or "error", id = n, message = n and "" or out })
 end

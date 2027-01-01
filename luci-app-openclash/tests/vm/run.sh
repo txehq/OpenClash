@@ -30,12 +30,12 @@ echo "package: $NAME, $(stat -c %s "$1") bytes, sha256 $SUM"
 echo "logs: $RUN"
 PKG=/state/runs/$(basename "$RUN")/$NAME
 
-for p in a b c; do docker rm -f "oc-vm-$p" >/dev/null 2>&1; done
-vmc oc-vm-a -p 127.0.0.1::19090 && vmc oc-vm-b && vmc oc-vm-c || { echo "could not start the test containers"; exit 1; }
+for p in a b c; do docker rm -f "$OC_VM_PREFIX-$p" >/dev/null 2>&1; done
+vmc "$OC_VM_PREFIX-a" -p 127.0.0.1::19090 && vmc "$OC_VM_PREFIX-b" && vmc "$OC_VM_PREFIX-c" || { echo "could not start the test containers"; exit 1; }
 start=$(date +%s)
-docker exec oc-vm-a bash /src/vm/inside/suite.sh release "$PKG" > "$RUN/a-release.log" 2>&1 & pa=$!
-docker exec oc-vm-b bash /src/vm/inside/suite.sh suite "$PKG" > "$RUN/b-suite.log" 2>&1 & pb=$!
-docker exec oc-vm-c bash /src/vm/inside/suite.sh catchall "$PKG" > "$RUN/c-catchall.log" 2>&1 & pc=$!
+docker exec "$OC_VM_PREFIX-a" bash /src/vm/inside/suite.sh release "$PKG" > "$RUN/a-release.log" 2>&1 & pa=$!
+docker exec "$OC_VM_PREFIX-b" bash /src/vm/inside/suite.sh suite "$PKG" > "$RUN/b-suite.log" 2>&1 & pb=$!
+docker exec "$OC_VM_PREFIX-c" bash /src/vm/inside/suite.sh catchall "$PKG" > "$RUN/c-catchall.log" 2>&1 & pc=$!
 docker run --rm --label "$LABEL" -v "$SRC:/src:ro" -v "$RUN:/run:ro" "$APK_IMAGE" sh -c '
    tar -xzOf "/run/$1" ./data.tar.gz | tar -xzO ./usr/share/openclash/openclash_update.sh > /tmp/u.sh || exit 1
    echo "apk: $(apk --version)"
@@ -76,8 +76,8 @@ fails=0
 fails=$(grep -c '^FAIL' "$RUN/summary.txt")
 
 if [ "$KEEP" = 1 ]; then
-   echo "kept: containers oc-vm-a oc-vm-b oc-vm-c; dashboards of a on http://$(docker port oc-vm-a 19090)/ui/<name>/"
+   echo "kept: containers $OC_VM_PREFIX-a $OC_VM_PREFIX-b $OC_VM_PREFIX-c; dashboards of a on http://$(docker port "$OC_VM_PREFIX-a" 19090)/ui/<name>/"
 else
-   for p in a b c; do docker rm -f "oc-vm-$p" >/dev/null; done
+   for p in a b c; do docker rm -f "$OC_VM_PREFIX-$p" >/dev/null; done
 fi
 [ "$fails" = 0 ] && echo "RUN PASS" || { echo "RUN FAIL"; exit 1; }

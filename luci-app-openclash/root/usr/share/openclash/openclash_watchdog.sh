@@ -17,9 +17,9 @@ STREAM_AUTO_SELECT=0
 FIREWALL_RELOAD=0
 MAX_FIREWALL_RELOAD=3
 FW4=$(command -v fw4)
-# fwmark and route table of this instance: 0x162 (354) + N - 1, as in the init (TXE-12019)
-PROXY_FWMARK=$(printf "0x%x" $((0x162 + OC_INSTANCE - 1)))
-PROXY_ROUTE_TABLE=$((0x162 + OC_INSTANCE - 1))
+# fwmark and route table of this instance (instance.sh), as in the init (TXE-12019)
+PROXY_FWMARK="$OC_FWMARK"
+PROXY_ROUTE_TABLE="$OC_ROUTE_TABLE"
 
 ## Skip Proxies Address
 skip_proxies_address()
@@ -280,7 +280,7 @@ fi
          LOG_WATCHDOG "Setting Firewall For Rules Order..."
          ${OC_INIT} reload "firewall"
          let FIREWALL_RELOAD++
-      elif [ -n "$(ip link show utun 2>/dev/null)" ] && [ -n "$(ip rule show 2>/dev/null | grep "fwmark $PROXY_FWMARK")" ] && [ -z "$(ip route list table $PROXY_ROUTE_TABLE)" ]; then
+      elif [ -n "$(ip link show utun 2>/dev/null)" ] && [ -n "$(ip rule show 2>/dev/null | grep "fwmark $PROXY_FWMARK ")" ] && [ -z "$(ip route list table $PROXY_ROUTE_TABLE)" ]; then
          ## 路由表检查
          LOG_WATCHDOG "Setting Firewall For IP Rules Table Recreate..."
          ${OC_INIT} reload "firewall"

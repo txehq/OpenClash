@@ -1,7 +1,7 @@
 -- OpenClash multi-instance support (TXE-12019, docs/multi-instance.md).
 --
 -- Instance 1 keeps every upstream name: UCI package "openclash", home /etc/openclash,
--- init script /etc/init.d/openclash. Instance N (2..9) uses "openclash_N",
+-- init script /etc/init.d/openclash. Instance N (from 2) uses "openclash_N",
 -- /etc/openclash_N and /etc/init.d/openclash_N. LuCI selects the instance with the
 -- "oc_instance" cookie; bind() exports it as OC_INSTANCE for every command a page runs.
 -- The uhttpd Lua state lives across requests: nothing here caches the selection.
@@ -11,13 +11,20 @@ local nixio = require "nixio"
 
 local M = {}
 
+-- Instances 1..MAX have fixed ports, marks, route tables and fake-ip ranges. Those from FIRST up
+-- to the configured limit (settings()) get theirs from their own blocks (TXE-13739), written
+-- into their UCI file when they are added, so a later change of the settings renumbers nothing.
 M.MAX = 9
+M.FIRST = M.MAX + 1
+M.HARD_MAX = 264 -- the same number is in oc_instance_valid of instance.sh
+M.SETTINGS = "openclash_instances"
+M.PORT_STEP = 10
 M.COOKIE = "oc_instance"
 M.PORT_KEYS = { "proxy_port", "tproxy_port", "mixed_port", "socks_port", "http_port", "dns_port", "cn_port" }
 
 local function num(n)
 	n = tonumber(n)
-	if n and n >= 1 and n <= M.MAX and n == math.floor(n) then
+	if n and n >= 1 and n <= M.HARD_MAX and n == math.floor(n) then
 		return n
 	end
 	return nil
@@ -107,12 +114,12 @@ end
 function M.pid_instance(pid)
 	local env = read_file("/proc/" .. pid .. "/environ")
 	if not env then return nil end
-	local n = num(("\0" .. env):match("%zOC_INSTANCE=(%d)%z"))
+	local n = num(("\0" .. env):match("%zOC_INSTANCE=(%d+)%z"))
 	if n then return n end
 	local args = (read_file("/proc/" .. pid .. "/cmdline") or ""):gsub("%z", " ")
-	n = num(args:match("/etc/openclash_(%d)[/ ]") or args:match("/etc/openclash_(%d)$")
-		or args:match("/tmp/openclash_(%d)") or args:match("/tmp/yaml_(%d)_")
-		or args:match("/etc/init%.d/openclash_(%d)"))
+	n = num(args:match("/etc/openclash_(%d+)[/ ]") or args:match("/etc/openclash_(%d+)$")
+		or args:match("/tmp/openclash_(%d+)") or args:match("/tmp/yaml_(%d+)_")
+		or args:match("/etc/init%.d/openclash_(%d+)"))
 	return n or 1
 end
 
@@ -123,18 +130,20 @@ function M.exists(n)
 	return nfs.access("/etc/config/openclash_" .. n) and true or false
 end
 
+-- every instance that exists, also one above the limit: it can still be stopped and removed
 function M.list()
 	local out = { 1 }
-	for n = 2, M.MAX do
-		if M.exists(n) then
-			out[#out + 1] = n
-		end
+	for e in nfs.dir("/etc/config") or function() end do
+		local n = num(e:match("^openclash_([1-9]%d*)$"))
+		if n and n > 1 then out[#out + 1] = n end
 	end
+	table.sort(out)
 	return out
 end
 
+-- the smallest free number up to the instance limit
 function M.next_free()
-	for n = 2, M.MAX do
+	for n = 2, M.settings().limit do
 		if not M.exists(n) then
 			return n
 		end
@@ -284,6 +293,327 @@ local function fakeip(c, n)
 	return v
 end
 
+-- An IPv4 CIDR as its first and last address (numbers) and prefix length.
+local function range4(cidr)
+	local fam, bits, len = cidr_bits(cidr)
+	if fam ~= 4 then return nil end
+	local size = 2 ^ (32 - len)
+	-- bit by bit: OpenWrt's tonumber(bits, 2) gives 4294967295 for 32 digits
+	local lo = 0
+	for i = 1, len do
+		if bits:sub(i, i) == "1" then lo = lo + 2 ^ (32 - i) end
+	end
+	return lo, lo + size - 1, len
+end
+
+local function ip4(v)
+	return string.format("%d.%d.%d.%d", math.floor(v / 16777216), math.floor(v / 65536) % 256,
+		math.floor(v / 256) % 256, v % 256)
+end
+
+---------------------------------------------------------------------------------------
+-- Numbering of the instances from 10 up (TXE-13739, docs/multi-instance.md "Instances above 9"):
+-- UCI /etc/config/openclash_instances, section "settings". Without the file the limit is 9.
+
+-- The ports of instances 1..9, a fixed formula.
+local function fixed_ports(n)
+	local off = 100 * (n - 1)
+	return {
+		proxy_port = 7892 + off, tproxy_port = 7895 + off, mixed_port = 7893 + off,
+		socks_port = 7891 + off, http_port = 7890 + off, dns_port = 7874 + off,
+		cn_port = 9090 + off,
+	}
+end
+
+-- Returns the settings and the errors in them; a value in error is replaced by its default,
+-- and plan() refuses to number an instance from 10 up while there is one.
+function M.settings(c)
+	c = c or cursor()
+	local s, errs = {}, {}
+	local function raw(key) return c:get(M.SETTINGS, "settings", key) end
+	local function int(key, def, lo, hi)
+		local v = raw(key)
+		local n = def
+		if v ~= nil and v ~= "" then
+			n = tonumber(v)
+			if not n or n ~= math.floor(n) or n < lo or n > hi then
+				errs[#errs + 1] = string.format("setting %s is %s, it must be a number from %d to %.0f", key, tostring(v), lo, hi)
+				n = def
+			end
+		end
+		s[key] = n
+	end
+	int("limit", M.MAX, M.MAX, M.HARD_MAX)
+	local last = math.max(s.limit - M.FIRST, 0)
+	int("port_base", 20000, 1024, 65536 - (last + 1) * M.PORT_STEP)
+	int("mark_base", 0x4000, 1, 2147483647 - last)
+	int("table_base", 0x4000, 1, 2147483647 - last)
+	int("fakeip_prefix", 21, 12, 28)
+	local pool = raw("fakeip_pool")
+	if type(pool) == "string" then
+		local t = {}
+		for w in pool:gmatch("%S+") do t[#t + 1] = w end
+		pool = t
+	end
+	if not pool or #pool == 0 then pool = { "198.19.0.0/16" } end
+	s.fakeip_pool = {}
+	for _, p in ipairs(pool) do
+		local lo, _, len = range4(p)
+		if lo and len <= s.fakeip_prefix then
+			s.fakeip_pool[#s.fakeip_pool + 1] = p
+		else
+			errs[#errs + 1] = string.format("setting fakeip_pool: %s is not an IPv4 range that holds a /%d", tostring(p), s.fakeip_prefix)
+		end
+	end
+	if s.limit > M.MAX then
+		-- the blocks stay clear of the fixed numbers of instances 1..9, configured or not
+		local function block(key, step, what, v)
+			local hi = s[key] + (last + 1) * step - 1
+			if v >= s[key] and v <= hi then
+				errs[#errs + 1] = string.format("setting %s: the block %d to %.0f holds %s %d", key, s[key], hi, what, v)
+			end
+		end
+		for n = 1, M.MAX do
+			for _, k in ipairs(M.PORT_KEYS) do
+				block("port_base", M.PORT_STEP, "the " .. k .. " of instance " .. n .. ",", fixed_ports(n)[k])
+			end
+			block("mark_base", 1, "the mark of instance " .. n .. ",", 0x161 + n)
+			block("table_base", 1, "the route table of instance " .. n .. ",", 0x161 + n)
+		end
+		for _, t in ipairs({ 253, 254, 255 }) do block("table_base", 1, "the system's route table", t) end
+	end
+	return s, errs
+end
+
+-- fwmark and route table of instance n, as numbers; nil when one from 10 up has none
+function M.route_ids(n, c)
+	if n <= M.MAX then return 0x161 + n, 0x161 + n end
+	c = c or cursor()
+	local function id(key)
+		local v = tonumber(c:get(M.pkg(n), "config", key) or "")
+		return v and v >= 1 and v <= 2147483647 and v == math.floor(v) and v or nil
+	end
+	return id("instance_fwmark"), id("instance_route_table")
+end
+
+-- the fake-ip ranges of every configured instance but n: { lo, hi, instance, range }
+local function fakeip_used(c, n)
+	local used = {}
+	for _, o in ipairs(M.list()) do
+		local r = o ~= n and fakeip(c, o)
+		local lo, hi = range4(r or nil)
+		if lo then used[#used + 1] = { lo, hi, o, r } end
+	end
+	return used
+end
+
+local function first_overlap(used, lo, hi)
+	for _, u in ipairs(used) do
+		if lo <= u[2] and u[1] <= hi then return u end
+	end
+	return nil
+end
+
+-- the first free range of the pools, as its first address; nil when none is left
+local function fakeip_free(s, used)
+	local size = 2 ^ (32 - s.fakeip_prefix)
+	for _, p in ipairs(s.fakeip_pool) do
+		local lo, hi = range4(p)
+		local at = lo
+		while at + size - 1 <= hi do
+			local u = first_overlap(used, at, at + size - 1)
+			if not u then return at end
+			at = lo + (math.floor((u[2] - lo) / size) + 1) * size
+		end
+	end
+	return nil
+end
+
+-- "instance 2 has 198.19.0.1/19, ...": who takes room in the pools
+local function fakeip_holders(s, used)
+	local out = {}
+	for _, u in ipairs(used) do
+		for _, p in ipairs(s.fakeip_pool) do
+			local lo, hi = range4(p)
+			if u[3] <= M.MAX and lo <= u[2] and u[1] <= hi then
+				out[#out + 1] = string.format("instance %d has %s", u[3], u[4])
+				break
+			end
+		end
+	end
+	return #out > 0 and " (" .. table.concat(out, ", ") .. ")" or ""
+end
+
+-- Whether the pools hold a range for every instance from 10 up to the limit, next to the ranges
+-- instances 1..9 have now: an error, or nil.
+function M.pool_error(s, c)
+	c = c or cursor()
+	local need, size = s.limit - M.MAX, 2 ^ (32 - s.fakeip_prefix)
+	local used = {}
+	for _, u in ipairs(fakeip_used(c)) do
+		if u[3] <= M.MAX then used[#used + 1] = u end
+	end
+	local holders = fakeip_holders(s, used)
+	for i = 1, need do
+		local at = fakeip_free(s, used)
+		if not at then
+			return string.format("fakeip_pool %s has room for %d of the %d instances %d..%d%s; add another range to fakeip_pool",
+				table.concat(s.fakeip_pool, " "), i - 1, need, M.FIRST, s.limit, holders)
+		end
+		used[#used + 1] = { at, at + size - 1, M.HARD_MAX, "" }
+	end
+	return nil
+end
+
+---------------------------------------------------------------------------------------
+-- What the router itself uses, for instances from 10 up: a clash with anything live is refused.
+
+local function lines(cmd)
+	local out = {}
+	local p = io.popen(cmd .. " 2>/dev/null")
+	if p then
+		for l in p:lines() do out[#out + 1] = l end
+		p:close()
+	end
+	return out
+end
+
+-- local ports with a listener (TCP) or a bound socket (UDP)
+local function live_ports()
+	local used = {}
+	for _, f in ipairs({ "tcp", "tcp6", "udp", "udp6" }) do
+		for l in (read_file("/proc/net/" .. f) or ""):gmatch("[^\n]+") do
+			local port, state = l:match("^%s*%d+: %x+:(%x+) %x+:%x+ (%x+)")
+			if port and (f:sub(1, 3) == "udp" or state == "0A") then used[tonumber(port, 16)] = true end
+		end
+	end
+	return used
+end
+
+local function band(a, b)
+	local out, bit = 0, 1
+	while a > 0 and b > 0 do
+		if a % 2 == 1 and b % 2 == 1 then out = out + bit end
+		a, b, bit = math.floor(a / 2), math.floor(b / 2), bit * 2
+	end
+	return out
+end
+
+-- v: port options, fakeip_range, mark and table of the stopped instance n
+local function live_clashes(n, v, err)
+	local used = live_ports()
+	for _, k in ipairs(M.PORT_KEYS) do
+		local p = tonumber(v[k])
+		if p and used[p] then err("port %d (%s) of instance %d is already in use on this router", p, k, n) end
+	end
+	for _, fam in ipairs({ "-4", "-6" }) do
+		if v.mark and v.table then
+			for _, l in ipairs(lines("ip " .. fam .. " -N rule show")) do
+				local mark, mask = l:match("fwmark (0?x?%x+)/?(0?x?%x*)")
+				local to = tonumber(l:match("lookup (%d+)") or "")
+				mark, mask = tonumber(mark or ""), tonumber(mask or "") or 4294967295
+				local mine = mark == v.mark and to == v.table
+				if mark and not mine and not l:find("not ", 1, true) and band(v.mark, mask) == mark then
+					err("mark 0x%x of instance %d is already used by the routing rule \"%s\"", v.mark, n, (l:gsub("%s+", " ")))
+				elseif to == v.table and not mine then
+					err("route table %d of instance %d is already used by the routing rule \"%s\"", v.table, n, (l:gsub("%s+", " ")))
+				end
+			end
+			for _, l in ipairs(lines("ip " .. fam .. " -N route show table " .. string.format("%.0f", v.table))) do
+				-- what this app puts there itself (a leftover of a crash) is no clash
+				if not (l:find("^local default dev lo") or l:find("^local ::/0 dev lo") or l:find("^throw ")) then
+					err("route table %d of instance %d already holds the route \"%s\"", v.table, n, (l:gsub("%s+$", "")))
+					break
+				end
+			end
+		end
+	end
+	if v.fakeip_range then
+		for _, l in ipairs(lines("ip -4 -N route show table main")) do
+			local dst = l:match("^%d[%d%./]+") or l:match("^%a+ (%d[%d%./]+)")
+			if dst and M.cidr_overlap(dst, v.fakeip_range) then
+				err("fake-ip range %s of instance %d overlaps the route \"%s\"", v.fakeip_range, n, (l:gsub("%s+$", "")))
+			end
+		end
+	end
+end
+
+-- mark and table of instance n against those of instance o
+local function id_clashes(n, mark, tab, o, c, err)
+	local om, ot = M.route_ids(o, c)
+	if mark and mark == om then err("mark 0x%x of instance %d is also used by instance %d", mark, n, o) end
+	if tab and tab == ot then err("route table %d of instance %d is also used by instance %d", tab, n, o) end
+end
+
+-- The numbers a new instance n gets (also one that is reset), and the errors that refuse it:
+-- the limit, the settings, and a clash with a configured instance or with the router. Instances
+-- 2..9 keep their fixed numbers and are only checked against the instances from 10 up.
+function M.plan(n, c)
+	c = c or cursor()
+	local errs = {}
+	local function err(fmt, ...) errs[#errs + 1] = string.format(fmt, ...) end
+	n = num(n)
+	if not n or n == 1 then return {}, { "not a number of an extra instance (2.." .. M.HARD_MAX .. ")" } end
+	local d, mark, tab
+	if n <= M.MAX then
+		d = M.defaults(n)
+		mark, tab = M.route_ids(n)
+	else
+		local s, serrs = M.settings(c)
+		if n > s.limit then
+			table.insert(serrs, 1, string.format("instance %d is above the instance limit %d (%s.settings.limit)", n, s.limit, M.SETTINGS))
+		end
+		if #serrs > 0 then return {}, serrs end
+		local i = n - M.FIRST
+		local p = s.port_base + i * M.PORT_STEP
+		mark, tab = s.mark_base + i, s.table_base + i
+		d = {
+			http_port = p, socks_port = p + 1, proxy_port = p + 2, mixed_port = p + 3,
+			dns_port = p + 4, tproxy_port = p + 5, cn_port = p + 6,
+			instance_fwmark = string.format("0x%x", mark), instance_route_table = string.format("%.0f", tab),
+		}
+		local used = fakeip_used(c, n)
+		-- an instance that is reset keeps its range while it is a free one of the pools
+		local lo, hi, len = range4(M.exists(n) and fakeip(c, n) or nil)
+		local at
+		if lo and len == s.fakeip_prefix and not first_overlap(used, lo, hi) then
+			for _, pool in ipairs(s.fakeip_pool) do
+				local plo, phi = range4(pool)
+				if lo >= plo and hi <= phi then at = lo end
+			end
+		end
+		at = at or fakeip_free(s, used)
+		if at then
+			d.fakeip_range = ip4(at + 1) .. "/" .. s.fakeip_prefix
+		else
+			err("no free /%d left in fakeip_pool %s for instance %d%s; add another range to fakeip_pool",
+				s.fakeip_prefix, table.concat(s.fakeip_pool, " "), n, fakeip_holders(s, used))
+		end
+	end
+	for _, o in ipairs(M.list()) do
+		if o ~= n and (n > M.MAX or o > M.MAX) then
+			for _, k in ipairs(M.PORT_KEYS) do
+				for _, ok in ipairs(M.PORT_KEYS) do
+					if tonumber(get(c, o, ok) or "") == d[k] then
+						err("port %d (%s) of instance %d is also used by instance %d (%s)", d[k], k, n, o, ok)
+					end
+				end
+			end
+			local of = fakeip(c, o)
+			if d.fakeip_range and of and M.cidr_overlap(d.fakeip_range, of) then
+				err("fake-ip range %s of instance %d overlaps %s of instance %d", d.fakeip_range, n, of, o)
+			end
+			id_clashes(n, mark, tab, o, c, err)
+		end
+	end
+	if n > M.MAX and not M.core_running(n) then
+		local v = { mark = mark, table = tab }
+		for k, x in pairs(d) do v[k] = x end
+		live_clashes(n, v, err)
+	end
+	return d, errs
+end
+
 -- Errors that stop instance n from running next to the other enabled instances.
 -- opts.all: compare with every instance, enabled or not (used when saving in LuCI).
 -- opts.src: the source CIDRs of instance n to check instead of those in UCI (a form's values).
@@ -298,8 +628,11 @@ function M.check(n, opts)
 
 	local my_src = opts.src or get_list(c, n, "instance_src_cidr")
 	for _, cidr in ipairs(my_src) do
-		if not M.cidr_valid(cidr) then
+		local _, _, len = cidr_bits(cidr)
+		if not len then
 			err("instance %d: source CIDR %s is not a valid IPv4/IPv6 CIDR", n, cidr)
+		elseif n > M.MAX and len < 8 then
+			err("instance %d: source CIDR %s is wider than a /8; an instance from %d up never serves every source", n, cidr, M.FIRST)
 		end
 	end
 
@@ -320,6 +653,22 @@ function M.check(n, opts)
 		end
 	end
 
+	-- an instance from 10 up (TXE-13739): within the limit, never without source CIDRs, with its
+	-- own mark and route table
+	local my_mark, my_table = M.route_ids(n, c)
+	if n > M.MAX then
+		local s, serrs = M.settings(c)
+		if n > s.limit then
+			err("instance %d is above the instance limit %d (%s.settings.limit)", n, s.limit, M.SETTINGS)
+			for _, e in ipairs(serrs) do err("%s", e) end
+		end
+		if #my_src == 0 then
+			err("instance %d has no source CIDRs; only instance 1 may serve every source", n)
+		end
+		if not my_mark then err("instance %d: option instance_fwmark is missing or not a mark", n) end
+		if not my_table then err("instance %d: option instance_route_table is missing or not a route table", n) end
+	end
+
 	local my_ports = {}
 	for _, k in ipairs(M.PORT_KEYS) do
 		local p = get(c, n, k)
@@ -335,6 +684,21 @@ function M.check(n, opts)
 	local my_dnsmasq = get(c, n, "enable_redirect_dns") == "1"
 	local my_self = (get(c, n, "router_self_proxy") or "1") == "1"
 
+	if n > M.MAX then
+		for _, k in ipairs(M.PORT_KEYS) do
+			local p = tonumber(get(c, n, k) or "")
+			if not p or p < 1 or p > 65535 or p ~= math.floor(p) then
+				err("instance %d: option %s is missing or not a port", n, k)
+			end
+		end
+		if my_fake and not range4(my_fake) then err("instance %d: fake-ip range %s is not an IPv4 range", n, my_fake) end
+		if not M.core_running(n) then
+			local v = { mark = my_mark, table = my_table, fakeip_range = my_fake }
+			for p, k in pairs(my_ports) do v[k] = p end
+			live_clashes(n, v, err)
+		end
+	end
+
 	for _, o in ipairs(M.list()) do
 		if o ~= n and (opts.all or get(c, o, "enable") == "1") then
 			local other_src = get_list(c, o, "instance_src_cidr")
@@ -343,7 +707,10 @@ function M.check(n, opts)
 			-- an instance 2..9 with an empty list is refused by its own check; it stands in the
 			-- way of another instance only when its core runs (it started before the rule)
 			local o_blocks = opts.all or M.core_running(o)
-			if #my_src == 0 and #other_src == 0 and (n ~= 1 or o_blocks) then
+			if (n > M.MAX and #my_src == 0) or (o > M.MAX and #other_src == 0) then
+				-- reported above for n; an instance from 10 up without a list serves no source,
+				-- so it is in no one's way
+			elseif #my_src == 0 and #other_src == 0 and (n ~= 1 or o_blocks) then
 				err("instances %d and %d both serve every source; set the source CIDRs of instance %d",
 					n, o, n == 1 and o or n)
 			elseif #my_src == 0 and n ~= 1 then
@@ -370,6 +737,7 @@ function M.check(n, opts)
 			if my_fake and of and M.cidr_overlap(my_fake, of) then
 				err("fake-ip range %s of instance %d overlaps %s of instance %d", my_fake, n, of, o)
 			end
+			if n > M.MAX or o > M.MAX then id_clashes(n, my_mark, my_table, o, c, err) end
 			if my_dnsmasq and get(c, o, "enable_redirect_dns") == "1" then
 				err("instances %d and %d both use dnsmasq DNS redirect; dnsmasq is shared, only one instance may", n, o)
 			end
@@ -409,18 +777,15 @@ function M.port_validator(n, orig)
 	end
 end
 
--- Default ports and fake-ip range of a new instance n (docs/multi-instance.md).
+-- Default ports and fake-ip range of a new instance n (docs/multi-instance.md); an instance
+-- from 10 up gets what plan() gives it.
 function M.defaults(n)
 	n = num(n) or 2
-	local off = 100 * (n - 1)
-	local d = {
-		proxy_port = 7892 + off, tproxy_port = 7895 + off, mixed_port = 7893 + off,
-		socks_port = 7891 + off, http_port = 7890 + off, dns_port = 7874 + off,
-		cn_port = 9090 + off,
-	}
+	if n > M.MAX then return (M.plan(n)) end
+	local d = fixed_ports(n)
 	-- instance 1 keeps the upstream 198.18.0.1/16; instances 2..9 split 198.19.0.0/16 into
 	-- eight /19 (8190 addresses each), one per instance
-	if n >= 2 and n <= M.MAX then
+	if n >= 2 then
 		d.fakeip_range = string.format("198.19.%d.1/19", (n - 2) * 32)
 	end
 	return d

@@ -6,16 +6,17 @@ ports, fake-ip range, rules, dashboard, logs and cron jobs, and serves only the
 client source CIDRs you give it. The core binary and the GeoIP/GeoSite/ASN data
 are shared.
 
-Linear: TXE-12019.
+Linear: TXE-12019; instances above 9: TXE-13739.
 
 ## Design
 
 ### What an instance is
 
-An instance is a number N from 1 to 9. Instance 1 is the instance a stock install
+An instance is a number N from 1 to the instance limit, which is 9 unless it is
+raised ("Instances above 9" below). Instance 1 is the instance a stock install
 already has, and it keeps every name and path it had in upstream 0.48.002.
 
-| | instance 1 | instance N (2..9) |
+| | instance 1 | instance N (from 2) |
 |---|---|---|
 | UCI package | `openclash` (`/etc/config/openclash`) | `openclash_N` (`/etc/config/openclash_N`) |
 | init script / procd service | `/etc/init.d/openclash` | `/etc/init.d/openclash_N` (a generated two-line wrapper that sources `openclash`) |
@@ -25,7 +26,7 @@ already has, and it keeps every name and path it had in upstream 0.48.002.
 | watchdog procd service | `openclash-watchdog` | `openclash_N-watchdog` |
 | cron tag | `#openclash-cron-task` | `#openclash_N-cron-task` |
 | nftables objects in `inet fw4` | `openclash*` chains, `localnetwork`, `lan_ac_*`, ... sets | the same names prefixed `ocN_`, comments prefixed `[ocN]` |
-| fwmark / route table | `0x162` | `0x162 + N - 1` |
+| fwmark / route table | `0x162` | `0x162 + N - 1` up to 9; from 10 up its own, in its UCI file |
 
 The instance is carried in one environment variable, `OC_INSTANCE`.
 
@@ -104,7 +105,7 @@ can keep running, without a restart, while instances are added next to it.
 At start, an instance is refused, with the reason in its log, when:
 
 * its source CIDRs overlap another instance's (overlaps within its own list are
-  fine: nft merges them), or it is instance 2..9 with an empty list, or another
+  fine: nft merges them), or it is an instance from 2 up with an empty list, or another
   instance 2..9 with an empty list runs (one that is only enabled is refused by
   its own check and stands in no one's way);
 * any of its ports (redir, tproxy, mixed, socks, http, DNS, API) is used by
@@ -112,11 +113,13 @@ At start, an instance is refused, with the reason in its log, when:
 * its fake-ip range overlaps another instance's;
 * more than one instance would rewrite dnsmasq (`enable_redirect_dns=1`) or
   proxy the router's own traffic (`router_self_proxy=1`);
-* it is instance 2..9 and uses TUN mode, or runs on iptables (fw3).
+* it is not instance 1 and uses TUN mode, or runs on iptables (fw3);
+* it is an instance from 10 up and one of the further checks in "Instances above 9"
+  fails.
 
 The LuCI settings page runs the same check on the values of the form when you
 save, so a list that a start or `apply-ranges` would refuse is not saved; that
-covers emptying the list of an instance 2..9.
+covers emptying the list of an instance other than 1.
 
 ### Live source ranges
 
@@ -196,7 +199,7 @@ rewrite. Stopping an instance deletes only its own rules, chains and sets:
 instance 1 removes `openclash`/`OpenClash` objects that carry no `ocN_`/`[ocN]`
 tag, instance N removes only the objects tagged `ocN_`/`[ocN]`.
 
-The iptables (fw3) path is unchanged for instance 1. Instances 2..9 are not
+The iptables (fw3) path is unchanged for instance 1. The other instances are not
 supported on fw3 and refuse to start there.
 
 ### DNS
@@ -224,6 +227,104 @@ instance 1's, except the custom firewall script, which starts as the stock empty
 one (below). "Restore defaults" on instance N (`openclash_instance.sh reset N`)
 returns to these defaults and keeps the source CIDRs.
 
+That is for instances 2..9. An instance from 10 up gets its numbers as the next
+section says; everything else is the same.
+
+### Instances above 9
+
+Instances 1..9 have fixed numbers. Instances from 10 up take theirs from blocks in
+`/etc/config/openclash_instances`. The package does not ship the file; without it the
+limit is 9 and nothing differs from before.
+
+```
+config instances 'settings'
+	option limit '41'              # highest instance number: 9 (default) to 264
+	option port_base '20000'       # instance N: 10 ports from port_base + 10 * (N - 10)
+	option mark_base '0x4000'      # instance N: fwmark mark_base + N - 10
+	option table_base '0x4000'     # instance N: route table table_base + N - 10
+	option fakeip_prefix '21'      # size of each fake-ip range
+	list fakeip_pool '198.19.0.0/16'   # ranges they are cut from, in this order
+```
+
+The values shown are the defaults, except `limit`. Of its ten ports an instance uses the first
+seven, in this order: http, socks, redir (`proxy_port`), mixed, DNS, tproxy, API (`cn_port`).
+
+* **Numbers are given once.** `add N` works out the numbers and writes them into
+  `/etc/config/openclash_N`: the ports, `fakeip_range`, `instance_fwmark` and
+  `instance_route_table`. A later change of the settings renumbers no instance, and the
+  numbers go with the UCI file through upgrades, backup and restore. In the UCI file of an
+  instance 1..9 the last two options mean nothing. `reset N` gives the numbers of the
+  present settings, and keeps the fake-ip range while it is still a free one of the pool.
+* **Fake-ip ranges** are the first free ones of the pool, next to those of every configured
+  instance. The default pool is also where instances 2..9 have their /19 each, so each of
+  those that exists takes the room of eight /21. `settings` says when the pool cannot hold
+  every instance up to the limit, and who takes the room: add another range then.
+* **A wrong setting** (out of range, a block that meets a fixed number of instances 1..9 or a
+  system route table) is refused with its reason when an instance from 10 up is added.
+* **Lowering the limit** removes nothing. An instance above it keeps running, can be stopped and
+  removed, and is refused at its next start.
+
+`add` of an instance from 10 up, and its every start, are refused with the reason when:
+
+* it is above the limit;
+* a port, its mark, its route table or its fake-ip range is another configured instance's,
+  enabled or not for `add`, enabled or running for a start;
+* one of its ports already has a listener on the router, a routing rule uses its mark or
+  table, its table holds a route this app did not put there, or its fake-ip range overlaps a
+  route of the main table;
+* (start only) its source CIDR list is empty, has an entry wider than a /8, or overlaps another
+  instance's.
+
+`add` of an instance 2..9 is also refused when its fixed numbers meet those of an instance from
+10 up: with the default pool its /19 may be taken. Add those first, or give the
+instances from 10 up a pool of their own.
+
+An instance from 10 up never serves every source. Its rules always carry the source guard:
+with an empty list its source set is empty, so after a firewall reload it serves nobody.
+
+#### Commands for another program
+
+`openclash_instance.sh` in `/usr/share/openclash`; a refusal prints its reasons on stderr (`plan`
+and `check`: on stdout), one per line, and exits 1.
+
+| | |
+|---|---|
+| `settings` | the settings in force as `key=value`; errors in them, or a pool that is too small for the limit, on stderr and exit 1 |
+| `plan N` | the numbers `add N` would give now, as `key=value`; changes nothing |
+| `add N` | creates instance N, disabled, and prints N. One `add` runs at a time |
+| `check N` | why a start of N would be refused; exit 0 and no output when it would not |
+| `remove N` | stops N and deletes its files, rules and UCI file; can be run again after a failure |
+| `reset N` | back to the defaults, keeping the source CIDRs |
+| `apply-ranges`, `check-ranges` | after a change of `instance_src_cidr` with `uci`; see above |
+
+Create and start instance 12 with its own client range:
+
+```
+S=/usr/share/openclash/openclash_instance.sh
+uci set openclash_instances.settings.limit=41; uci commit openclash_instances   # once
+sh $S add 12
+cp config.yaml /etc/openclash_12/config/config.yaml
+uci set openclash_12.config.config_path=/etc/openclash_12/config/config.yaml
+uci add_list openclash_12.config.instance_src_cidr=192.0.2.16/28
+uci set openclash_12.config.enable_redirect_dns=2   # its clients' port 53 to its own DNS
+uci set openclash_12.config.enable=1
+uci commit openclash_12
+sh $S check 12 && /etc/init.d/openclash_12 start
+```
+
+(The file needs its section once: `touch /etc/config/openclash_instances; uci set
+openclash_instances.settings=instances`.) The init script's exit code does not say whether
+the instance runs: a refused start exits 0 and writes "Not Started" with the reason to
+`/tmp/openclash_12.log`. A start is complete when that log ends with "OpenClash Start
+Successful!". Stop and keep it: `uci set openclash_12.config.enable=0; uci commit openclash_12;
+/etc/init.d/openclash_12 stop`.
+
+LuCI's "add instance" button takes the smallest free number up to the limit. Once the limit is
+raised, that can be one from 10 up.
+
+After a plain package upgrade, and after an update in the app, enabled instances from 10 up
+start one after another, those below 10 at the same time as before.
+
 ### Custom firewall rules
 
 `custom/openclash_custom_firewall_rules.sh` runs as its own process. The init
@@ -238,7 +339,7 @@ instance 1's custom rules are not copied to it.
 ### Shared core
 
 The core in `/etc/openclash/core` serves every instance. "Remove all cores" is
-refused on instances 2..9, and the core backup always archives
+refused on every other instance, and the core backup always archives
 `/etc/openclash/core`.
 
 ### LuCI
@@ -281,7 +382,7 @@ ones that only take backups and delete nothing, and runs
 `uci-defaults` restores only the files opkg wrote anew, the package's own files
 under `/etc/openclash` (custom lists, overwrite modules, data files) and
 `/etc/config/openclash`, each by rename, leaves every other file and the homes of
-instances 2..9 as they are (nothing rolls back, no open file is rewritten), and
+the other instances as they are (nothing rolls back, no open file is rewritten), and
 restarts nothing. Afterwards the helper checks that every core kept its pid and
 every `cache.db` its inode and mtime, and exits 1 if not (a core that writes its
 `cache.db` during the install also trips it: check again). No nft rule of any instance is
@@ -305,8 +406,8 @@ The in-app updater installs this fork's own releases, never upstream's package: 
 
 An opkg upgrade or reinstall runs the package's `postrm`, which deletes every
 file of the app, extra instances included. As upstream does for instance 1,
-`preinst` and `prerm` first copy instances 2..9 (UCI file, home, enabled flag)
-to `/tmp/openclash_instances.bak`, and `uci-defaults` puts them back with
+`preinst` and `prerm` first copy every extra instance (UCI file, home, enabled flag)
+and `/etc/config/openclash_instances` to `/tmp/openclash_instances.bak`, and `uci-defaults` puts them back with
 `openclash_instance.sh restore`, writes their init wrappers again and restarts
 the enabled ones (the hot install above leaves them running instead). A
 sysupgrade keeps them through
@@ -317,16 +418,18 @@ instance.
 
 The checks run on the OpenWrt 24.10.3 test VM, never on a production router:
 `luci-app-openclash/tests/multi-instance/run.sh` (one check per review finding of PR #1),
-`run-catchall.sh` (a catch-all instance 1 next to instance 2) and `host/rollout.sh` (hot install
+`run-catchall.sh` (a catch-all instance 1 next to instance 2), `run-above9.sh` (instances 1, 2, 9,
+10, 13, 20 and 21 together) and `host/rollout.sh` (hot install
 over a running stock build with a TCP and a UDP flow through instance 1, then instance 2 added,
 widened, applied through LuCI and removed, and a full fw4 reload). `luci-app-openclash/tests/vm`
 builds the VM, its client networks and test exits from pinned downloads, and
 `tests/vm/run.sh <package>` runs all of them, with the release tests, on one package
-(`tests/vm/README.md`).
+(`tests/vm/README.md`); `tests/vm/above9.sh <package>` runs those of instances above 9, and the
+upgrades from stock and from v0.48.002_p1.
 
 ## Known limitations
 
-- Instances 2..9 need firewall4 (nftables) and the redirect/TPROXY modes; TUN
+- Every instance but 1 needs firewall4 (nftables) and the redirect/TPROXY modes; TUN
   and mix modes, and the iptables path, are instance 1 only.
 - At most one instance may proxy the router's own traffic (`router_self_proxy`)
   and at most one may use the dnsmasq redirect (`enable_redirect_dns=1`); the
