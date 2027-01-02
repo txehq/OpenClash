@@ -52,6 +52,7 @@ BASE = {
     "rule6": [{"priority": 0, "src": "all", "table": "local"}],
     "nft": NFT,
     "nfttables": "table inet fw4 { # handle 1\n}",
+    "fw4made": "623",
     "services": SERVICES,
     "procs": "1 0 2 procd\n11 1 500 dnsmasq\n12 1 501 mosdns\n13 1 502 nginx\n14 1 503 odhcpd\n15 1 504 uhttpd\n21 13 510 nginx",
     "leases": "1798800000 02:00:5e:00:53:31 192.0.2.131 laptop 01:02\n1798800500 02:00:5e:00:53:20 192.0.2.20 printer *",

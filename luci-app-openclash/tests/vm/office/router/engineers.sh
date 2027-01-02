@@ -79,8 +79,8 @@ engineers_ready() {
 TABLE=/etc/sysctl.d/99-office-table.conf
 table_for_engineers() { vm "sysctl -n net.netfilter.nf_conntrack_max > /root/table-before; echo net.netfilter.nf_conntrack_max=262144 > $TABLE; sysctl -p $TABLE"; }
 table_as_before() { vm "rm $TABLE && sysctl -w net.netfilter.nf_conntrack_max=\$(cat /root/table-before) && rm /root/table-before"; }
-# engineers_up: for "prepare": our package, and all of them at work
-engineers_up() { hot_install "$PACKAGE" && table_for_engineers && put_netctl && engineers_cores 1 "$OFFICE_ENGINEERS" && engineers_nets 1 "$OFFICE_ENGINEERS" && nets_settled && engineers_ready; }
+# engineers_up: for "prepare": our package, instance 2 with the annex where INSTANCE2=1, and all engineers at work
+engineers_up() { hot_install "$PACKAGE" && { [ -z "${OFFICE_ANNEX:-}" ] || instance2_add; } && table_for_engineers && put_netctl && engineers_cores 1 "$OFFICE_ENGINEERS" && engineers_nets 1 "$OFFICE_ENGINEERS" && nets_settled && engineers_ready; }
 # engineer_notices <slot> "<reason>": what an operation on this engineer may do to their own traffic while
 # it lasts. What leaves past their core, or what they reach and may not, is never allowed (compare.py)
 engineer_notices() {

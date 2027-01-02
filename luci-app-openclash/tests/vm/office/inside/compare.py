@@ -51,10 +51,10 @@ from sockets import query_ports  # noqa: E402
 GAP_LIMIT = float(os.environ.get("OFFICE_GAP_LIMIT", "0.5"))
 # the categories of the router's own state, by section of collect.sh
 CATEGORIES = ("interface", "address", "route", "policy-rule", "nft", "process", "lease", "config",
-              "file", "listener", "sysctl", "package", "clash")
+              "file", "listener", "sysctl", "package", "clash", "firewall")
 # every section collect.sh writes: one that is missing, failed or empty, or that is not in this
 # list, is unread, whether or not a category below uses it
-SECTIONS = ("boot", "link", "addr", "route4", "route6", "rule4", "rule6", "nft", "nfttables", "services",
+SECTIONS = ("boot", "link", "addr", "route4", "route6", "rule4", "rule6", "nft", "nfttables", "fw4made", "services",
             "procs", "leases", "uci", "files", "listen", "ports", "sysctl", "packages", "clash", "disk")
 MAY_BE_EMPTY = ("leases",)
 # a probe notices a dead connection after 15 s of silence and then connects again: an interruption
@@ -69,6 +69,7 @@ SHAPE = {
     "lease client printer": r"ip=192\.0\.2\.20 .*dns=192\.0\.2\.1 .*",
     "lease client laptop": r"ip=192\.0\.2\.1\d\d .*dns=192\.0\.2\.1 .*",
     "lease client lab": r"ip=198\.51\.100\.1\d\d .*dns=203\.0\.113\.210 .*",
+    "lease client visitor": r"ip=192\.0\.2\.1\d\d .*dns=192\.0\.2\.1 .*",
     "ra laptop": r".*2001:db8:10::/64.*",
     "ra lab": r"no advertisement",
     "dns laptop whoami.test A": r"NOERROR A 198\.18\.\d+\.\d+",
@@ -99,6 +100,7 @@ SHAPE = {
     "internal laptop ssh :22": r"SSH-2\.0-.*",
     "internal laptop published container :8085": r"200 service=docker-web",
     "internal laptop container by address": r"200 service=docker-web",
+    "internal the internet to the port forward": r"the printer",
     "internal lab published container :8085": r"200 service=docker-web",
     "internal lab to the router's ssh (refused)": r"no connection",
     "internal lab to nginx on the LAN address (refused)": r"no connection",
@@ -125,7 +127,20 @@ def engineer_shape(slot):
         "internal %s to the VPN (refused)" % me: r"refused",
         "internal %s to the other office (refused)" % me: r"refused",
         "internal %s to another engineer's router address (refused)" % me: r"refused",
+        **({"internal laptop with the VLAN tag of eng1 (refused)": r"no lease"} if slot == 1 else {}),
     }
+
+
+# the device that instance 2 serves, where the office has one (OFFICE_ANNEX)
+ANNEX = {
+    "clash openclash_2 mode": r"rule",
+    "clash openclash_2 selection of PROXY": r"exit-B",
+    "clash openclash_2 exit": r"exit=203\.0\.113\.202",
+    "lease client annex": r"ip=192\.0\.2\.70 .*dns=192\.0\.2\.1 .*",
+    "dns annex whoami.test A (instance 2)": r"NOERROR A 198\.19\.\d+\.\d+",
+    "exit annex by address": r"200 exit=203\.0\.113\.202",
+    "exit annex UDP": r"exit=203\.0\.113\.202 x",
+}
 
 
 class Unread(Exception):
@@ -361,6 +376,12 @@ def listener(s, watched=None):
     return out
 
 
+def firewall(s):
+    """whether the rule set of firewall4 is still the one that was there. Made anew, it has none of OpenClash's
+    rules for some seconds, and its clients leave past Clash (TXE-13765)"""
+    return {"rules of firewall4": "made at handle " + section(s, "fw4made").strip()}
+
+
 def sysctl(s):
     out = {}
     for l in section(s, "sysctl").split("\n"):
@@ -401,7 +422,7 @@ def clash(s):
 
 READERS = {"interface": interface, "address": address, "route": route, "policy-rule": policy_rule,
            "nft": nft, "process": process, "lease": lease, "config": config, "file": files,
-           "listener": listener, "sysctl": sysctl, "package": package, "clash": clash}
+           "listener": listener, "sysctl": sysctl, "package": package, "clash": clash, "firewall": firewall}
 
 
 def snapshot(router_text, clients, watched=None):
@@ -733,8 +754,8 @@ def check_proof(declared, given, selftest):
     return out
 
 
-def check_shape(data, slots=()):
-    shape = dict(SHAPE)
+def check_shape(data, slots=(), annex=False):
+    shape = dict(SHAPE, **(ANNEX if annex else {}))
     for s in slots:
         shape.update(engineer_shape(s))
     return [("shape " + k, "is \"%s\", a working office has \"%s\"" % (v, rx)) for k, rx, v in
@@ -776,7 +797,8 @@ def main(d, steady_only=False):
         if cat in ua or cat in ub:
             a.pop(cat, None), b.pop(cat, None)
     slots = [int(s) for s in text("engineers").split()]
-    found = [] if ua else check_shape(a, slots)
+    annex = os.path.exists(os.path.join(d, "annex"))
+    found = [] if ua else check_shape(a, slots, annex)
     for k, v in a.get("clash", {}).items():
         if k.endswith(" API") and v != "disabled":
             unread["clash %s (before)" % k] = v
@@ -808,7 +830,7 @@ def main(d, steady_only=False):
             away = [(float(t0) - marks["op"], float(t1) - marks["op"], why) for t0, t1, why in
                     (l.split("\t") for l in text("away").split("\n") if l.strip())] if restarted or want else []
             from probes import probes_of
-            for n in probes_of(slots):
+            for n in probes_of(slots, annex):
                 if n not in probes:
                     unread["probe " + n] = "it left no result"
             if slots or os.path.exists(os.path.join(d, "watched")):

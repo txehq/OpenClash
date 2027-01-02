@@ -9,6 +9,7 @@ fw_anew() {
 }
 # OpenClash notices that its rules are gone and makes them again; until then its clients leave directly
 known_fw() {
+   allow_fw4_made "that is what this does"
    local w="TXE-13765 a new rule set of firewall4 has none of OpenClash's rules for some seconds, with stock too"
    known_past_clash 1 4 2 14
    known "gap new connections through Clash: <2-16> s without an answer, from <0-2> s" "$w"
@@ -56,6 +57,7 @@ known_wan_away() {
       known "broken $p: 1x from <14-17> s to <14-17> s: silent for 15 s" "$w" 0-1
    done
    known_past_clash 1 17 2 14
+   allow_fw4_made "the WAN came back: firewall4 makes its rules anew when a network of netifd comes up"
 }
 # twice there is no default route for a moment. Whoever asks just then loses one connection, or waits for its second
 # SYN: in 3 of 10 runs on stock, in 6 of 10 beside engineers, where twice as many ask (2027-01-02)
@@ -66,4 +68,13 @@ known_net_reload() { # <probes of engineers...>
       known "broken $p: 1x from <0-14> s to <0-14> s: timed out" "$w" 0-2
       known "gap $p: <0.5-3> s without an answer, from <0-14> s" "$w" 0-2
    done
+}
+# "network restart" takes every interface of netifd away and makes it again, br-lan too, and what others had put on
+# them is gone: the engineers' networks, the port of a container on docker0, and every policy rule of others. Who
+# made those has to make them again, as the daemons of a VPN do by themselves. Proves "restarted"
+net_restart() {
+   local was; was=$(vm "cat /sys/class/net/br-lan/ifindex")
+   on_router 90 "/etc/init.d/network restart; sleep 20; ip link set vethweb master docker0; /etc/init.d/office-vpn restart; /etc/init.d/office-tailnet restart"
+   prove restarted vm "now=\$(cat /sys/class/net/br-lan/ifindex); [ \$now != $was ] && echo \"br-lan was interface $was, is \$now\""
+   office_ready 60
 }

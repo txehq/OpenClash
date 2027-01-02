@@ -27,7 +27,9 @@ echo "== $NAME: the office, freshly booted"
 # an operation beside engineers says ENGINEERS=<n> (router/engineers.sh); then the WAN port is watched. One in which
 # they only come and go says DEVICES=<n>: then their devices are there, but no snapshot and no probe asks for them
 export OFFICE_ENGINEERS=${ENGINEERS:-${DEVICES:-0}}
-CLIENTS=(laptop printer lab)
+CLIENTS=(laptop printer lab visitor internet)
+# INSTANCE2=1: instance 2 is there too, with a device of its own (router/engineers.sh)
+if [ -n "${INSTANCE2:-}" ]; then export OFFICE_ANNEX=1; : > "$OUT/annex"; CLIENTS+=(annex); fi
 if [ "$OFFICE_ENGINEERS" -gt 0 ]; then
    export OC_VM_WANDUMP=/work/wan; rm -f /work/wan.*.pcap
    : > "$OUT/watched"
@@ -53,7 +55,8 @@ mkdir -p "$OUT/steady"; ln -sfn ../calm "$OUT/steady/before"; ln -sfn ../before 
 compare.py "$OUT/steady" --steady > "$OUT/steady.txt" || { cat "$OUT/steady.txt"; give_up "two snapshots before the operation differ, or the office does not work"; }
 
 for c in "${CLIENTS[@]}"; do
-   setsid ip netns exec $c python3 "$OFF/inside/probes.py" $c "$OUT/probes/$c.json" > "$OUT/probes/$c.log" 2>&1 < /dev/null &
+   in=(ip netns exec "$c"); [ "$c" != internet ] || in=()   # the test internet is the container itself
+   setsid "${in[@]}" python3 "$OFF/inside/probes.py" $c "$OUT/probes/$c.json" > "$OUT/probes/$c.log" 2>&1 < /dev/null &
 done
 for c in "${CLIENTS[@]}"; do
    for i in $(seq 1 60); do [ -f "$OUT/probes/$c.json.started" ] && break; sleep 0.5; done

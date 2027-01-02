@@ -60,8 +60,8 @@ def ra(client):
     return "; ".join(keep)
 
 
-def dns(client, server, name, qtype="A", tcp=False):
-    rc, out, err = ns(client, "dig", "@" + server, "+time=3", "+tries=2", "+noall", "+answer", "+comments",
+def dns(client, server, name, qtype="A", tcp=False, port=53):
+    rc, out, err = ns(client, "dig", "@" + server, "-p", str(port), "+time=3", "+tries=2", "+noall", "+answer", "+comments",
                       "+tcp" if tcp else "+notcp", name, qtype)
     if rc == 9:
         return "no answer"
@@ -124,6 +124,20 @@ def banner(client, addr, port):
     return out.strip()
 
 
+def forwarded():
+    """from the test internet, through the router's WAN port, to the printer, which sends back what it gets"""
+    rc, out, err = run(["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7087 && echo the printer >&3 && timeout 4 head -n 1 <&3"])
+    return out.strip() or "no connection"
+
+
+def tagged():
+    """a device at an ordinary port of the switch, with the first engineer's VLAN on its frames"""
+    rc, out, err = ns("laptop", "udhcpc", "-i", "tag401", "-n", "-q", "-f", "-t", "3", "-T", "1", "-A", "0", "-s", "/bin/true")
+    if rc not in (0, 1):
+        raise Unread("udhcpc rc=%s %s" % (rc, err.strip()))
+    return "no lease" if rc else "a lease"
+
+
 def vm_http(where, url):
     rc, out, err = vm("%scurl -sS -m 8 -w '\\n%%{http_code}' %s" % (where, url))
     return curl_result(rc, out, err)
@@ -164,6 +178,7 @@ CHECKS = {
         "laptop LuCI login page": lambda: status("laptop", "http://%s/cgi-bin/luci/" % LAN),
         "laptop ssh :22": lambda: banner("laptop", LAN, 22),
         "laptop published container :8085": lambda: http("laptop", "http://%s:8085/" % LAN),
+        "the internet to the port forward": lambda: forwarded(),
         "laptop container by address": lambda: http("laptop", "http://%s/" % DOCKER),
         "lab published container :8085": lambda: http("lab", "http://198.51.100.1:8085/"),
         "lab to the router's ssh (refused)": lambda: banner("lab", "198.51.100.1", 22),
@@ -171,6 +186,13 @@ CHECKS = {
         "lab to the VPN (refused)": lambda: http("lab", "http://%s/" % VPN),
         "lab to the other office (refused)": lambda: http("lab", "http://%s/" % OTHER),
     },
+}
+
+
+# the device that instance 2 serves, when it is there
+ANNEX = {
+    "dns": {"annex whoami.test A (instance 2)": lambda: dns("annex", LAN, "whoami.test", port=7974)},
+    "exit": {"annex by address": lambda: http("annex", "http://%s/" % ORIGIN), "annex UDP": lambda: udp_exit("annex")},
 }
 
 
@@ -199,6 +221,7 @@ def engineer_checks(slot):
             me + " to the VPN (refused)": to("http://%s/" % VPN),
             me + " to the other office (refused)": to("http://%s/" % OTHER),
             me + " to another engineer's router address (refused)": to("http://10.40.%d.1/office.txt" % other),
+            **({"laptop with the VLAN tag of eng1 (refused)": tagged} if slot == 1 else {}),
         },
     }
 
@@ -216,8 +239,9 @@ def main(out):
     res, unread = {}, []
     slots = engineers()
     checks = {c: dict(items) for c, items in CHECKS.items()}
-    for s in slots:
-        for c, items in engineer_checks(s).items():
+    annex = os.path.exists("/run/netns/annex")
+    for more in [engineer_checks(s) for s in slots] + [ANNEX] * annex:
+        for c, items in more.items():
             checks[c].update(items)
 
     def guard(cat, item, fn):
@@ -231,8 +255,8 @@ def main(out):
             res.setdefault(cat, {})[item] = v
 
     # leases first: a client without an address can check nothing
-    for c in ("printer", "laptop", "lab"):
-        guard("lease", "client %s" % c, lambda: lease(c))
+    for c in ["printer", "laptop", "lab", "visitor"] + ["annex"] * annex:
+        guard("lease", "client %s" % c, lambda c=c: lease(c))
     for c in ("laptop", "lab"):
         guard("ra", c, lambda: ra(c))
     with concurrent.futures.ThreadPoolExecutor(8) as ex:

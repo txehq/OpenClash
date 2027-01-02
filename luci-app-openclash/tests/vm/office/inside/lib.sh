@@ -18,7 +18,7 @@ office_ready() {
    local end=$((SECONDS + ${1:-180})) miss
    while :; do
       miss=""
-      for c in printer laptop lab; do dhcp.sh $c >/dev/null || miss="$miss lease:$c"; done
+      for c in printer laptop lab visitor ${OFFICE_ANNEX:+annex}; do dhcp.sh $c >/dev/null || miss="$miss lease:$c"; done
       ip netns exec laptop dig @192.0.2.1 +time=1 +tries=1 +short whoami.test | grep -q '^198\.18\.' || miss="$miss dns"
       for u in 203.0.113.200/=201 203.0.113.140/=129 203.0.113.233/=225 192.0.2.1:8085/=docker-web 192.0.2.1:8088/=nginx 192.0.2.1/office.txt=uhttpd; do
          ip netns exec laptop curl -s -m 3 "http://${u%=*}" | grep -q "${u##*=}\b" || miss="$miss ${u%=*}"
@@ -201,15 +201,20 @@ core_replaced() {
    done
    echo "the core of instance $1 was not replaced: was $2, is ${now:-gone}" >&2; return 1
 }
-# instance2_add: an extra instance for a range no client of the office is in. Proves "instance-added"
+# instance2_add: an extra instance for a range no client of the office is in. Proves "instance-added". With
+# OFFICE_ANNEX it serves the annex, leaves through exit-B, and has a fake-IP range behind those of 31 engineers:
+# its usual one is where theirs begin, and then it does not start (ops/eng-i2-added)
 instance2_add() {
+   local net=203.0.113.96/27 own=:
+   [ -z "${OFFICE_ANNEX:-}" ] || { net=192.0.2.64/28; own="sed -i 's/exit-A, exit-B/exit-B, exit-A/' /tmp/office-i2.yaml; uci set openclash_2.config.fakeip_range=198.19.248.1/21"; }
    if vm "[ -e /etc/config/openclash_2 ]"; then echo "instance 2 exists"; return 1; fi
    vm "cat > /tmp/office-i2.yaml" < "$OFF/router/clash.yaml" &&
    on_router 60 'set -e
       sh /usr/share/openclash/openclash_instance.sh add 2
+      '"$own"'
       cp /tmp/office-i2.yaml /etc/openclash_2/config/office.yaml
       uci set openclash_2.config.config_path=/etc/openclash_2/config/office.yaml
-      uci add_list openclash_2.config.instance_src_cidr=203.0.113.96/27
+      uci add_list openclash_2.config.instance_src_cidr='"$net"'
       uci set openclash_2.config.enable=1
       uci commit openclash_2
       /etc/init.d/openclash_2 enable' &&
@@ -256,6 +261,7 @@ allow_reboot() {
    allow_replaced "*" "a reboot starts every process again"
    allow "dns *: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>" "Clash hands out its fake IPs anew"
    allow "sysctl net.ipv4.tcp_fastopen_key: *" "the kernel makes a new one at every boot"
+   allow_fw4_made "the rules are made at every boot"
    known_offloaded 30 90   # from the start of the network until Clash has its rules
 }
 
@@ -323,6 +329,9 @@ allow_replaced() {
    allow "process $1: pid <n> started <n> -> pid <n> started <n>" "$2"
    local n; for n in 1 2 4; do allow "process $1 workers: $n -> $n, $n of them new" "$2"; done
 }
+# allow_fw4_made "<reason>": the rule set of firewall4 was made anew, which takes OpenClash's rules away for some
+# seconds. Nothing of ours may do that (compare.py, firewall)
+allow_fw4_made() { allow "firewall rules of firewall4: made at handle <n> -> made at handle <n>" "$1"; }
 # the package's own version and code, which an install, upgrade or rollback is meant to change. A
 # file under /etc/openclash that existed is the user's: it may not change
 allow_package_files() {

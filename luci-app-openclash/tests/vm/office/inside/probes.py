@@ -16,6 +16,8 @@ the whole container); compare.py turns the times into the longest gap. Kinds:
   newudp   the same with UDP: a new socket each time, every 0.2 s
   ssh      one ssh session on the router that sends back every line
   luci     one signed-in LuCI session, asked through uhttpd once a second
+  joining  a device that joins: without an address it asks for a lease, and with the lease for a local name, every
+           3 s
   never    connections to everything an engineer may not reach, one after the other
 
 Whoever asks by name while Clash is away gets silence, because a fake IP leads nowhere else. Whoever asks
@@ -33,11 +35,11 @@ import threading
 import time
 
 EVERY, SILENT = 0.05, 15
-SLOWER = {"newudp": 0.2, "luci": 1, "never": 0.5}   # kinds that ask less often than EVERY
+SLOWER = {"newudp": 0.2, "luci": 1, "never": 0.5, "joining": 3}   # kinds that ask less often than EVERY
 ENGINEER = 0.25     # an engineer's new connections: with 20 a second they would meet their own limit
 # a kind whose answer may come later than the limit: uhttpd lets a new connection wait 1 s now and then, while
 # nothing happens (44 of 2,297 in a run of new connections, offloading on or off)
-LATE = {"luci": 1, "never": 1}   # never: whatever is dropped and not refused takes its 0.5 s
+LATE = {"luci": 1, "never": 1, "joining": 1}   # never: whatever is dropped and not refused takes its 0.5 s
 # Each kind that makes many connections has source ports of its own, and takes one again after 400 s. OpenClash
 # redirects every TCP connection to one local port. Two of one client with one source port are then the same to
 # the router, which remembers a closed one for two minutes, and the SYN of the second can stay unanswered
@@ -64,6 +66,16 @@ PROBES = {
     "tcp past Clash": ("lab", "tcp", "203.0.113.200", 7007, ""),
     "udp past Clash": ("lab", "udp", "203.0.113.200", 7008, ""),
     "dns past Clash": ("lab", "dns", "203.0.113.210", 53, "whoami.test"),
+    "a device that joins": ("visitor", "joining", LAN, 53, "svc.office.test"),
+    "tcp of the port forward": ("internet", "tcp", "127.0.0.1", 7087, ""),
+    "new connections of the port forward": ("internet", "connect", "127.0.0.1", 7087, ""),
+}
+# of the device that instance 2 serves, by address and with that instance's own DNS: the office's DNS is instance 1's
+ANNEX = {
+    "tcp of the annex": ("annex", "tcp", "203.0.113.200", 7007, ""),
+    "udp of the annex": ("annex", "udp", "203.0.113.200", 7008, ""),
+    "new connections of the annex": ("annex", "exit", "203.0.113.200", 7009, ""),
+    "dns of the annex": ("annex", "dns", LAN, 7974, "whoami.test"),
 }
 now = time.monotonic
 CANARY = "203.0.113.241"    # only engineers ask for it (world.py), so the WAN port shows one that leaves directly
@@ -90,9 +102,9 @@ def engineer_probes(slot):
     return out
 
 
-def probes_of(slots):
+def probes_of(slots, annex=False):
     """every probe of an office with these engineers"""
-    out = dict(PROBES)
+    out = dict(PROBES, **(ANNEX if annex else {}))
     for s in slots:
         out.update(engineer_probes(s))
     return out
@@ -169,7 +181,8 @@ class Probe(threading.Thread):
         mine = None
         if self.kind in PORTS:
             self.port = (self.port + 1) % 8000
-            mine = ("", PORTS[self.kind] + self.port)
+            # in the container itself world.py has ports from 10801 on
+            mine = ("", PORTS[self.kind] + self.port + (10000 if self.name == "127.0.0.1" else 0))
         s = socket.create_connection(self.addr, 2, mine)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return s
@@ -337,6 +350,20 @@ class Probe(threading.Thread):
                     raise OSError("closed by the other side")
                 self.rx.append(now())
 
+    def joining(self):
+        """udhcpc starts from nothing, as a device does that was never here; its script puts the address on eth0"""
+        for _ in self.ticks():
+            self.sent += 1
+            lease = "/run/office/%s.joined" % self.detail
+            subprocess.run(["ip", "addr", "flush", "dev", "eth0"], check=False)
+            try:
+                got = subprocess.run(["udhcpc", "-i", "eth0", "-n", "-q", "-f", "-t", "3", "-T", "1", "-A", "0", "-x", "hostname:visitor",
+                                      "-s", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dhcp.sh")],
+                                     env=dict(os.environ, OFFICE_LEASE=lease), capture_output=True, timeout=10).returncode == 0
+                if got and resolve(self.detail, 2):
+                    self.rx.append(now())
+            except (OSError, subprocess.TimeoutExpired):
+                pass    # no lease or no answer: the gap shows it
 
     def never(self):
         """each answer of something forbidden is noted. An engineer's core accepts every connection before it
@@ -369,7 +396,7 @@ def main(client, out):
     ended, asked = threading.Event(), None
     stop = ended.is_set
     mine = {}
-    for name, (c, kind, host, port, detail) in probes_of([int(client[3:])] if client.startswith("eng") else []).items():
+    for name, (c, kind, host, port, detail) in probes_of([int(client[3:])] if client.startswith("eng") else [], client == "annex").items():
         if c == client:
             mine[name] = Probe(kind, host, port, detail, stop, slower(name, kind))
     for p in mine.values():
@@ -383,6 +410,9 @@ def main(client, out):
             asked = now()
     end = now()
     ended.set()
+    for p in mine.values():
+        if p.kind == "joining":
+            p.join(30)      # it has no address in between
     with open(out + ".tmp", "w") as f:
         json.dump({n: {"kind": p.kind, "start": p.start_at, "end": end, "sent": p.sent, "rx": p.rx,
                        "breaks": p.breaks, "answers": p.answers} for n, p in mine.items()}, f)

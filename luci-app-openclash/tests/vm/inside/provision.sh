@@ -10,5 +10,5 @@ apt-get -o Acquire::Retries=5 update
 DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
    qemu-system-x86 qemu-utils seabios ipxe-qemu python3 iproute2 bind9-dnsutils curl ca-certificates \
    sudo openssh-client fdisk e2fsprogs gzip procps socat \
-   udhcpc ndisc6
+   udhcpc ndisc6 wireguard-tools
 rm -rf /var/lib/apt/lists/*

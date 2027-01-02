@@ -76,6 +76,10 @@ set dhcp.printer=host
 set dhcp.printer.name='printer'
 set dhcp.printer.mac='02:00:5e:00:53:20'
 set dhcp.printer.ip='192.0.2.20'
+set dhcp.annex=host
+set dhcp.annex.name='annex'
+set dhcp.annex.mac='02:00:5e:00:53:34'
+set dhcp.annex.ip='192.0.2.70'
 set dhcp.svc=domain
 set dhcp.svc.name='svc.office.test'
 set dhcp.svc.ip='192.0.2.1'
@@ -103,6 +107,10 @@ uci add firewall rule >/dev/null
 uci set firewall.@rule[-1].name='lan-printer-no-wan'; uci set firewall.@rule[-1].src='lan'
 uci set firewall.@rule[-1].src_ip='192.0.2.20'; uci set firewall.@rule[-1].dest='wan'
 uci set firewall.@rule[-1].proto='tcp'; uci set firewall.@rule[-1].dest_port='25'; uci set firewall.@rule[-1].target='REJECT'
+uci add firewall redirect >/dev/null   # a port forward from the internet to the printer
+uci set firewall.@redirect[-1].name='to-printer'; uci set firewall.@redirect[-1].target='DNAT'
+uci set firewall.@redirect[-1].src='wan'; uci set firewall.@redirect[-1].proto='tcp'; uci set firewall.@redirect[-1].src_dport='7087'
+uci set firewall.@redirect[-1].dest='lan'; uci set firewall.@redirect[-1].dest_ip='192.0.2.20'; uci set firewall.@redirect[-1].dest_port='7007'
 uci set system.@system[0].hostname='office-router'
 uci commit
 
