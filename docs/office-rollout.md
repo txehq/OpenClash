@@ -321,7 +321,8 @@ Before each group, count: available memory now, less 110 MB for each new enginee
 VLANs on the switch that are in use.
 
 **Later upgrades:** OpenClash from its update page or with the helper, `openclash-office` with `opkg install`. Neither with `--force-reinstall`: one
-loses the engineers, the other [can lose OpenClash's settings](office-system-test.md#found-in-openclashs-package). It keeps the
+loses the engineers, the other stops
+OpenClash, and before the repair of TXE-13744 [could lose its settings](office-system-test.md#found-in-openclashs-package). It keeps the
 state, and who is online stays online [design]. One at a time, one day apart, with the round after each.
 
 **A new firmware** is not an upgrade like these: everybody is away for minutes, and every package is gone. On a router with a large disk partition it is a day of its own, with somebody on site:

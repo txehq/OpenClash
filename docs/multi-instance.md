@@ -537,7 +537,8 @@ The in-app updater installs this fork's own releases, never upstream's package: 
 [releases.md](releases.md).
 
 Since TXE-13744 a plain opkg upgrade keeps the settings in `/etc/openclash.keep`, and `postrm`
-deletes nothing; the same goes for `--force-reinstall`. What follows is for an upgrade from an earlier
+deletes nothing; the same goes for `--force-reinstall`, also when `opkg` is killed: the `prerm` leaves the note
+`/etc/openclash.keep/plain` for the `postrm`, and the `prerm` of a removal takes it away. What follows is for an upgrade from an earlier
 version.
 
 An opkg upgrade or reinstall runs the package's `postrm`, which deletes every

@@ -1,7 +1,7 @@
 # plain opkg install --force-reinstall, and opkg alone is killed just as the package's postrm begins: that looks for
 # a running opkg to tell a reinstall from a removal. The settings have to come back (TXE-13765)
 . "$OFF/router/helpers.sh"
-proves put-back
+proves put-back same-rules
 allow_package_files; rules_moved
 known_plain one
 prepare() { hot_install "$PACKAGE"; }

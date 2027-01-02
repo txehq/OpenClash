@@ -549,8 +549,13 @@ roll_back() {
 
 # a process is its pid and its start time: a pid is used again
 started_at() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $20 }'; }
+# a prerm or postrm of ours that runs, also one whose opkg was killed: it goes on alone, stops OpenClash, takes
+# the boot link away and looks at $KEEP
+removing() { pgrep -f "$INFO/$PKG\.(prerm|postrm)" >/dev/null; }
 guard() { # <pid> <its start time> [plain]
+   local i=0
    while { [ -n "$2" ] && [ "$(started_at "$1")" = "$2" ]; } || pidof opkg >/dev/null; do sleep 1; done
+   while removing && [ "$i" -lt 120 ]; do sleep 1; i=$((i + 1)); done
    # in plain mode it has the lock from --keep
    [ -n "$3" ] || until lock; do :; done
    until heal_or_settings; do flock -u 9; sleep 30; flock 9; done

@@ -94,11 +94,14 @@ affected: their connections are never offloaded.
 
 ### Found in OpenClash's package
 
-- **Open: `opkg install --force-reinstall` can lose all settings when `opkg` alone is killed at one moment.** The `postrm` looks for a running `opkg` to tell a reinstall from a removal. Is `opkg`
-  killed just as the `postrm` begins, it finds none, takes it for a removal, and deletes the settings of every instance and the copy in `/etc/openclash.keep` that was made for this case.
-  It happened by itself in 1 of 17 runs of `plain-reinstall`; `plain-reinstall-postrm` brings that moment about, and there 3 of 3 runs lost them. The moment is short, and the helper
-  does not use this way. Until it is repaired: no `--force-reinstall` with plain `opkg`, and a backup first. The `postrm` could leave everything alone whenever a complete copy made by the `prerm`
-  (`/etc/openclash.keep/plain` and `complete`) is there.
+- **`opkg install --force-reinstall` could lose all settings when `opkg` alone was killed at one moment. Repaired** (TXE-13744). The `postrm` looked for a running `opkg` to tell a reinstall from a
+  removal. With `opkg` killed just as the `postrm` began it found none, and deleted the settings of every instance and the copy in `/etc/openclash.keep` that was made for this case.
+  It happened by itself in 1 of 17 runs of `plain-reinstall`, and in each run where that moment was brought about. Now the `postrm` trusts the note of the `prerm`, and what puts everything back
+  waits for scripts that outlive their `opkg`. `plain-reinstall-postrm`, `reinstall-cut-scripts` and `reinstall-cut-files` kill `opkg` at ten moments; `remove-after-cut` shows that a removal
+  still takes everything, with such a note left from before. The release v0.48.002_p1 has none of this:
+  there `--force-reinstall` is a removal, with the settings only in `/tmp` meanwhile.
+- **Open, small: after `opkg remove luci-app-openclash` the helper does not bring back profiles and cores.** It uses the settings and lists that the removal left in `/tmp`; a plain `opkg install` brings back
+  all of it, until the router restarts.
 
 **Seen once, cause unknown:** in 1 of 17 runs of `eng-i2-wan-away` the open connection over the VPN stood still for 6.8 s, from the moment the WAN was back. Nothing else paused then.
 

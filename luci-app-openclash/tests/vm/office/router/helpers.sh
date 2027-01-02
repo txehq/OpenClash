@@ -102,6 +102,30 @@ E
    known_after_start 25
    [ "$1" != two ] || instance2_restart_allow "plain opkg restarts the instances"
 }
+# known_plain_often <times> <latest second>: two instances, and plain opkg stops the cores again and again, with few
+# seconds between: how often, how long and in how many pieces Clash is away is not looked at. That it is back at the
+# end is, by the probes and the comparison
+known_plain_often() {
+   local w="TXE-13741 plain opkg stops the core, and it starts again" b="from <0-$2> s" n="0-$((4 * $1))" a="NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>" p l
+   known_all "$w" <<E
+process openclash/openclash: $REPLACED
+process openclash-watchdog/openclash-watchdog: $REPLACED
+process dnsmasq/cfg01411c: $REPLACED
+process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new
+E
+   for p in "laptop whoami.test A" "laptop whoami.test A over TCP" "printer whoami.test A"; do known "dns $p: $a" "$w" 0-1; done
+   instance2_restart_allow "plain opkg restarts the instances"
+   known "gap a device that joins: <3-60> s without an answer, $b" "$w" "$n"
+   for p in "new connections" "new connections by address" "new udp by address" tcp "tcp of the static lease" udp; do
+      known "gap $p through Clash: <0.5-120> s without an answer, $b" "$w" "$n"
+      for l in "[Errno 101] Network is unreachable" "[Errno 111] Connection refused" "closed by the other side" "timed out"; do
+         known "broken $p through Clash: <1-9999>x $b to <0-$2> s: $l" "$w" "$n"; done
+   done
+   w="TXE-13765 while Clash is away its clients leave directly, with stock too"
+   for p in "new connections by address" "new udp by address" udp; do known "past $p through Clash: exit=203.0.113.193, $b to <0-$2> s" "$w" "$n"; done
+   sometimes "lost udp through Clash: no answer $b until the end, <20-900> s later" "TXE-13765 an open UDP flow stays past Clash, because it was offloaded meanwhile"
+   for l in "rcode 2" "rcode 0 198.18.<0-1>"; do known "dns answers to the probe dns through AdGuard Home, mosdns and Clash: $l, $b" "$w" "0-$((6 * $1))"; done
+}
 # When two instances start again, the one that is ready first comes first in the firewall.
 # rules_moved: allows that, and rules_keep before with rules_same after the operation show that the rules
 # are the same but for their order. rules_same proves "same-rules"
