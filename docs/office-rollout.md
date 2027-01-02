@@ -122,9 +122,11 @@ half of it at most, whatever they do, so the other half must be enough for every
 
 What ends first is not the number of open connections but of new ones, because a closed one counts for two minutes:
 
-- **65,536:** about 57 new connections a second for all engineers together. 31 engineers with light traffic, 4 new ones a
-  second each, were fine for 20 s; after three minutes more than half of the new connections failed [branch].
-- **262,144:** about 229 a second (computed). With the same traffic 1 of 22,052 failed [branch].
+- **65,536:** about 50 new TCP connections a second for all engineers together, which is 14 engineers with 4 a second each [VM]. 31 such engineers
+  were fine for 20 s; after three minutes more than half of the new connections failed [branch].
+- **262,144:** 219 a second for five minutes, about 57 such engineers. 9 of 65,956 failed [VM].
+- Now and then one new connection fails at any size: when a device uses one source port for two addresses at a time. OpenClash does that
+  without engineers too, and the device tries again after a second [VM].
 - One engineer alone gets 34 new TCP connections a second for long with the larger table, 8.5 with the usual one ([the limits](office-network.md#limits-of-connections)).
 
 **262,144 is a condition for going from two engineers to five** (step 8). If the count at the busy hour is more than a third of

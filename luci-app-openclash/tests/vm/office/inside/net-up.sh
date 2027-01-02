@@ -9,8 +9,8 @@
 set -euo pipefail
 ip route del default 2>/dev/null || true
 ip -6 route del default 2>/dev/null || true
-for a in 193 200 201 202 210 211 212; do ip addr replace 203.0.113.$a/32 dev lo; done
-for a in 200 210 211 212; do ip route replace local 203.0.113.$a dev lo table local src 203.0.113.193; done
+for a in $(seq 161 191) 193 194 200 201 202 210 211 212 241; do ip addr replace 203.0.113.$a/32 dev lo; done
+for a in 194 200 210 211 212 241; do ip route replace local 203.0.113.$a dev lo table local src 203.0.113.193; done
 ip link show ocbrA >/dev/null 2>&1 || ip link add ocbrA type bridge vlan_filtering 1 vlan_default_pvid 1 mcast_snooping 0
 ip link show ocbrB >/dev/null 2>&1 || ip link add ocbrB type bridge
 for X in A B; do
@@ -29,5 +29,11 @@ client() { # client <name> <mac> [vlan]
 client printer 02:00:5e:00:53:20
 client laptop 02:00:5e:00:53:31
 client lab 02:00:5e:00:53:42 20
+# OFFICE_ENGINEERS=<n>: and a device for each of n engineers, on VLAN 401 and up, which the switch carries
+# to the router and to that device only
+for s in $(seq 1 "${OFFICE_ENGINEERS:-0}"); do
+   bridge vlan add dev ocTapA vid $((400 + s))
+   client "eng$s" "$(printf '02:00:5e:00:54:%02x' "$s")" $((400 + s))
+done
 mkdir -p /run/office
 echo "net-up done"

@@ -7,6 +7,8 @@ import io
 import json
 import os
 import re
+import socket
+import struct
 import sys
 import tempfile
 import unittest
@@ -76,7 +78,9 @@ def clients(**over):
                "lease client laptop": "ip=192.0.2.131 mask=24 router=192.0.2.1 dns=192.0.2.1 domain=x",
                "lease client lab": "ip=198.51.100.131 mask=24 router=198.51.100.1 dns=203.0.113.210 domain=x"}
     res = {}
-    for k, rx in compare.SHAPE.items():
+    for s in over.get("slots", ()):
+        example["lease client eng%d" % s] = "ip=10.40.%d.100 mask=24 router=10.40.%d.1 dns=10.40.%d.1 domain=x" % (s, s, s)
+    for k, rx in list(compare.SHAPE.items()) + [i for s in over.get("slots", ()) for i in compare.engineer_shape(s).items()]:
         if k.startswith("clash "):
             continue    # the router's own, in BASE
         v = example.get(k) or re.sub(r"\.\*|\\d\+?", lambda m: "" if m.group() == ".*" else "1", rx.split("|")[0]).replace("\\", "")
@@ -94,7 +98,8 @@ def probe(gaps=(), breaks=(), answers=(), kind="tcp"):
 
 class Case(unittest.TestCase):
     def compare(self, before=None, after=None, cb=None, ca=None, probes=None, allow="", want="", known="", rc=0,
-                proves="waited", proof="waited\t60 s", away="", reported="", sockets="45001 passing\n51999 passing\n"):
+                proves="waited", proof="waited\t60 s", away="", reported="", sockets="45001 passing\n51999 passing\n",
+                engineers="", leaks="read 900 frames of the router, 400 of them to the proxy server\n"):
         """-> (exit status, output) of compare.py on two snapshots"""
         from probes import PROBES
         with tempfile.TemporaryDirectory() as d:
@@ -113,7 +118,8 @@ class Case(unittest.TestCase):
             with open(os.path.join(d, "probes", "x.json"), "w") as f:
                 json.dump({n: p for n, p in allp.items() if p}, f)
             for n, t in (("marks", '{"op": 20, "done": 30, "settled": 50, "rc": %d}' % rc), ("allow", allow), ("want", want), ("known", known),
-                         ("proves", "" if want else proves), ("proof", "" if want else proof), ("away", away), ("reported", reported)):
+                         ("proves", "" if want else proves), ("proof", "" if want else proof), ("away", away), ("reported", reported),
+                         ("engineers", engineers), ("leaks", leaks)):
                 with open(os.path.join(d, n), "w") as f:
                     f.write(t)
             out = io.StringIO()
@@ -575,6 +581,109 @@ class Rules(Case):
         for n in ("nfttables", "disk"):
             self.differs("unread section %s (after): its command failed (rc=1)" % n, after=router().replace("=== end %s rc=0" % n, "=== end %s rc=1" % n))
         self.differs("unread section more (after): compare.py does not know it", after=router(more="x"))
+
+
+class Engineers(Case):
+    """an office with two engineers (TXE-13765)"""
+    def both(self, probes=None, **kw):
+        from probes import engineer_probes
+        allp = {n: probe(kind="never" if n.endswith("forbidden") else "tcp") for s in (1, 2) for n in engineer_probes(s)}
+        allp.update(probes or {})
+        kw.setdefault("ca", clients(slots=(1, 2)))
+        return dict(kw, engineers="1\n2\n", cb=clients(slots=(1, 2)), probes=allp)
+
+    def test_nothing(self):
+        self.same(**self.both())
+
+    def test_they_have_to_be_there(self):
+        self.differs("unread probe eng2 udp: it left no result", **self.both({"eng2 udp": None}))
+        kw = self.both()
+        kw["cb"] = kw["ca"] = clients(slots=(1,))
+        rc, out = self.compare(**kw)
+        self.assertIn("CHANGED    shape exit eng2 by address: is \"not checked\"", out)
+
+    def test_a_leak(self):
+        says = "read 900 frames of the router, 400 of them to the proxy server\nudp 10.0.2.15 -> 203.0.113.241:7008\t3, first at +1.0 s\n"
+        self.differs("leak udp 10.0.2.15 -> 203.0.113.241:7008: 3, first at +1.0 s", **self.both(leaks=says))
+        for kw in ({"allow": "leak *\tx"}, {"known": "leak *\tTXE-1 x\t1"}):
+            rc, out = self.compare(**self.both(leaks=says, **kw))
+            self.assertEqual(rc, 1, out)
+            self.assertIn("CHANGED    leak udp", out)
+
+    def test_their_counters_are_no_setting(self):
+        table = NFT + "\ntable inet oc_office_limits {\n\tset short {\n\t\ttypeof ct id\n\t\t%s\n\t\telements = { %s }\n\t}\n}"
+        limits = lambda flags, e: dict(before=router(nft=table % (flags, "1 timeout 2m5s expires 4s")), after=router(nft=table % (flags, e)))
+        self.same(**self.both(**limits("flags dynamic,timeout", "2 timeout 2m5s expires 9s, 3 timeout 2m5s expires 9s")))
+        self.differs("nft inet oc_office_limits set short: added: element 2", "nft inet oc_office_limits set short: removed: element 1 timeout",
+                     **self.both(**limits("flags interval", "2")))
+
+    def test_a_capture_that_shows_nothing(self):
+        for says in ("", "no capture\n", "read 900 frames of the router, 0 of them to the proxy server\n"):
+            self.differs("unread leaks: the WAN port was not watched", **self.both(leaks=says))
+
+    def test_something_forbidden_answered(self):
+        said = {"eng1 forbidden": probe(kind="never", answers=[[25, "192.0.2.1:80 answered"]])}
+        self.differs("reached eng1 forbidden: 192.0.2.1:80 answered, at +5.0 s", **self.both(said))
+        rc, out = self.compare(**self.both(said, allow="reached *\tx"))
+        self.assertEqual(rc, 1, out)
+        # before the operation too
+        self.differs("reached eng1 forbidden", **self.both({"eng1 forbidden": probe(kind="never", answers=[[5, "192.0.2.1:80 answered"]])}))
+
+    def test_their_own_interruption_can_be_meant(self):
+        cut = {"eng1 tcp": probe(gaps=[(22, 26)], breaks=[(23, "reset")]), "eng1 udp": probe(kind="udp", gaps=[(22, 99)])}
+        kw = {"allow": "gap eng1 *\tx\nbroken eng1 *\tx\nlost eng1 udp: *\tx"}
+        self.same(**self.both(cut, **kw))
+        self.differs("gap eng2 tcp: 4.0", **self.both({"eng2 tcp": probe(gaps=[(22, 26)])}, **kw))
+        self.differs("gap tcp through Clash: 4.0", **self.both({"tcp through Clash": probe(gaps=[(22, 26)])}, **kw))
+
+    def test_past_their_core_is_never_allowed(self):
+        said = {"eng1 new udp": probe(kind="newudp", answers=[[1, "exit=a"], [25, "exit=b"], [28, "exit=a"]])}
+        self.differs("past eng1 new udp: exit=b", **self.both(said))
+        rc, out = self.compare(**self.both(said, allow="past eng1 *\tx"))
+        self.assertEqual(rc, 1, out)
+        # not in a reboot either
+        rc, out = self.compare(**self.both(said, proves="rebooted", proof="rebooted\tboot id %s -> b" % BASE["boot"], away="20\t40\trestart", after=router(boot="b")))
+        self.assertIn("CHANGED    past eng1 new udp: exit=b", out)
+
+
+class Leaks(unittest.TestCase):
+    """leaks.py on frames made here"""
+    WAN = bytes.fromhex("5254000c0001")
+
+    def frame(self, src, dst, proto=17, port=7008, data=b"", mac=None):
+        ip = bytes([0x45, 0]) + struct.pack("!H", 28 + len(data)) + b"\0" * 5 + bytes([proto]) + b"\0\0" + socket.inet_aton(src) + socket.inet_aton(dst)
+        return b"\xff" * 6 + (mac or self.WAN) + b"\x08\x00" + ip + struct.pack("!HHHH", 40000, port, 8 + len(data), 0) + data
+
+    def says(self, *frames, cut=0):
+        import leaks
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+            for i, d in enumerate(frames):
+                f.write(struct.pack("<IIII", 100 + i, 0, len(d), len(d)) + d)
+            f.truncate(f.tell() - cut)
+            f.flush()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = leaks.main(100, [f.name])
+        return rc, out.getvalue().strip().split("\n")
+
+    def test_what_is_a_leak(self):
+        proxy = self.frame("10.0.2.15", "203.0.113.194", 6, 10911)
+        ask = lambda n: struct.pack("!HHHHHH", 1, 256, 1, 0, 0, 0) + b"".join(bytes([len(p)]) + p.encode() for p in n.split(".")) + b"\0\0\1\0\1"
+        fine = (proxy, self.frame("10.0.2.15", "203.0.113.200"), self.frame("10.0.2.15", "203.0.113.210", port=53, data=ask("whoami.test")),
+                self.frame("203.0.113.241", "10.0.2.15", mac=b"\x52\x55\x0a\0\x02\x02"))
+        self.assertEqual(self.says(*fine), (0, ["read 3 frames of the router, 1 of them to the proxy server"]))
+        six = b"\xff" * 6 + self.WAN + b"\x86\xdd" + b"\0" * 24 + socket.inet_pton(socket.AF_INET6, "2001:db8::1")
+        for bad, name in ((self.frame("10.0.2.15", "203.0.113.241"), "udp 10.0.2.15 -> 203.0.113.241:7008"), (self.frame("10.40.1.50", "203.0.113.200"), "udp 10.40.1.50 -> 203.0.113.200:7008"),
+                          (self.frame("10.0.2.15", "203.0.113.210", port=53, data=ask("eng1.eng.test")), "udp 10.0.2.15 -> 203.0.113.210:53 asks for eng1.eng.test"),
+                          (six, "IPv6 to 2001:db8::1")):
+            self.assertEqual(self.says(proxy, bad)[1][1:], ["%s\t1, first at +1.0 s" % name])
+
+    def test_a_capture_that_proves_nothing(self):
+        self.assertEqual(self.says(self.frame("10.0.2.15", "203.0.113.200"))[0], 1)
+        # cut short by a power cut: what is there counts
+        proxy = self.frame("10.0.2.15", "203.0.113.194", 6, 10911)
+        self.assertEqual(self.says(proxy, proxy, cut=5), (0, ["read 1 frames of the router, 1 of them to the proxy server"]))
 
 
 class Sockets(unittest.TestCase):

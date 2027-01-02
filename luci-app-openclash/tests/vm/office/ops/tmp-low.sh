@@ -13,7 +13,8 @@ op() {
       spare=$(sed -n "s/^TMP_SPARE=//p" /root/oc-hot.sh) ok=0 refused=0 i=0
       while [ "$i" -lt 30 ]; do
          i=$((i + 1))
-         left $((spare - 64)); sh /root/oc-hot.sh /root/office-pkg.ipk > /root/low.log 2>&1 || { grep -q "refused, nothing was changed: not enough space in /tmp" /root/low.log && refused=$((refused + 1)); }
+         # the watchdog of OpenClash empties its log in /tmp when that has 1024 kB, which can be just now
+         left $((spare - 1200)); sh /root/oc-hot.sh /root/office-pkg.ipk > /root/low.log 2>&1 || { grep -q "refused, nothing was changed: not enough space in /tmp" /root/low.log && refused=$((refused + 1)); }
          left $((spare + 256)); sh /root/oc-hot.sh /root/office-pkg.ipk > /root/low.log 2>&1 && ok=$((ok + 1)) || tail -n 3 /root/low.log
       done
       : > /tmp/fill

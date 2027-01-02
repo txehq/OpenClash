@@ -16,6 +16,7 @@ the whole container); compare.py turns the times into the longest gap. Kinds:
   newudp   the same with UDP: a new socket each time, every 0.2 s
   ssh      one ssh session on the router that sends back every line
   luci     one signed-in LuCI session, asked through uhttpd once a second
+  never    connections to everything an engineer may not reach, one after the other
 
 Whoever asks by name while Clash is away gets silence, because a fake IP leads nowhere else. Whoever asks
 by address leaves directly and is answered: only the exit in the answer shows it ("past" in compare.py).
@@ -31,7 +32,7 @@ import threading
 import time
 
 EVERY, SILENT = 0.05, 15
-SLOWER = {"newudp": 0.2, "luci": 1}     # kinds that ask less often than EVERY
+SLOWER = {"newudp": 0.2, "luci": 1, "never": 1}     # kinds that ask less often than EVERY
 # a kind whose answer may come later than the limit: uhttpd lets a new connection wait 1 s now and then, while
 # nothing happens (44 of 2,297 in a run of new connections, offloading on or off)
 LATE = {"luci": 1}
@@ -63,6 +64,33 @@ PROBES = {
     "dns past Clash": ("lab", "dns", "203.0.113.210", 53, "whoami.test"),
 }
 now = time.monotonic
+CANARY = "203.0.113.241"    # only engineers ask for it (world.py), so the WAN port shows one that leaves directly
+# what an engineer may not reach, as (address, port): the router on each network, a container, over the VPN, the
+# other office, the router's WAN address. 10.40.<slot>.1 of another engineer comes to it (engineer_probes)
+FORBIDDEN = ((LAN, 80), (LAN, 22), (LAN, 8088), (LAN, 8085), ("198.51.100.1", 8085), ("203.0.113.2", 80),
+             ("203.0.113.140", 80), ("203.0.113.233", 80), ("203.0.113.233", 7007), ("10.0.2.15", 22))
+
+
+def engineer_probes(slot):
+    """the traffic of one engineer's device, and what it tries all the time and must never get"""
+    me, gw, name = "eng%d" % slot, "10.40.%d.1" % slot, "eng%d.eng.test" % slot
+    return {
+        me + " tcp": (me, "tcp", CANARY, 7007, ""),
+        me + " udp": (me, "udp", CANARY, 7008, ""),
+        me + " new connections": (me, "exit", CANARY, 7009, ""),
+        me + " new udp": (me, "newudp", CANARY, 7008, ""),
+        me + " new connections by name": (me, "connect", name, 7007, gw),
+        me + " dns": (me, "dns", gw, 53, name),
+        me + " forbidden": (me, "never", gw, 0, ""),
+    }
+
+
+def probes_of(slots):
+    """every probe of an office with these engineers"""
+    out = dict(PROBES)
+    for s in slots:
+        out.update(engineer_probes(s))
+    return out
 
 
 def query(name, ident):
@@ -75,12 +103,12 @@ def answer(d):
     return "rcode %d" % rcode + (" " + socket.inet_ntoa(d[-4:]) if n else "")
 
 
-def resolve(name, tries=10):
+def resolve(name, tries=10, server=LAN):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(2)
     for _ in range(tries):
-        s.sendto(query(name, 7), (LAN, 53))
         try:
+            s.sendto(query(name, 7), (server, 53))
             d = s.recv(2048)
         except OSError:
             continue
@@ -98,7 +126,8 @@ class Probe(threading.Thread):
     def __init__(self, kind, host, port, detail, stop):
         super().__init__(daemon=True)
         self.kind, self.name, self.detail, self.stop = kind, host, detail, stop
-        self.addr = (host if host[0].isdigit() else resolve(host), port)
+        self.server = detail if kind == "connect" and detail else LAN
+        self.addr = (host if host[0].isdigit() else resolve(host, server=self.server), port)
         self.rx, self.sent, self.breaks, self.answers, self.start_at = [], 0, [], [], now()
         self.port = -1      # the last one used, counted from PORTS
 
@@ -113,7 +142,7 @@ class Probe(threading.Thread):
                 time.sleep(0.1)
                 if not self.name[0].isdigit():
                     try:
-                        self.addr = (resolve(self.name, 1), self.addr[1])
+                        self.addr = (resolve(self.name, 1, self.server), self.addr[1])
                     except OSError:
                         pass    # the old address is tried again
 
@@ -298,6 +327,27 @@ class Probe(threading.Thread):
                 self.rx.append(now())
 
 
+    def never(self):
+        """each answer of something forbidden is noted. An engineer's core accepts every connection before it
+        knows whether it can make it, so only data counts"""
+        slot = int(self.addr[0].split(".")[2])
+        others = tuple(("10.40.%d.1" % s, p) for s in (1, 2, 3) if s != slot for p in (80, 22))
+        while not self.stop():
+            for host, port in FORBIDDEN + others:
+                self.sent += 1
+                try:
+                    with socket.create_connection((host, port), 0.5) as s:
+                        s.settimeout(0.5)
+                        s.sendall(b"GET /office.txt HTTP/1.0\r\n\r\n")
+                        if s.recv(100):
+                            self.note("%s:%d answered" % (host, port))
+                except OSError:
+                    pass
+                self.rx.append(now())   # it asked
+                if self.stop():
+                    return
+
+
 def may_end(asked, t, last):
     """may the probes stop, asked to at <asked>? last: each one's last answer, or (that, how often it asks).
     One that is silent at that moment gets up to 10 s, which tells a moment without an answer from traffic
@@ -309,7 +359,7 @@ def main(client, out):
     ended, asked = threading.Event(), None
     stop = ended.is_set
     mine = {}
-    for name, (c, kind, host, port, detail) in PROBES.items():
+    for name, (c, kind, host, port, detail) in probes_of([int(client[3:])] if client.startswith("eng") else []).items():
         if c == client:
             mine[name] = Probe(kind, host, port, detail, stop)
     for p in mine.values():

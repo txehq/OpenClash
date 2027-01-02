@@ -7,7 +7,11 @@ adds the addresses):
                      "exit=<peer address> <data>"
   203.0.113.210-212  DNS :53 (UDP, TCP) for the names in NAMES, NXDOMAIN for the rest
   127.0.0.1:10801/2  SOCKS5 test exits exit-A and exit-B, which leave from 203.0.113.201 and .202
-A direct connection (past Clash) leaves from 203.0.113.193. The exits connect to 203.0.113.200
+  203.0.113.241      the same services as .200. Only engineers ask for it, by address or as
+                     eng<slot>.eng.test, so a packet to it on the router's WAN port is a leak (leaks.py)
+  203.0.113.194      the engineers' proxy server: SOCKS5 on port 10910 + slot, which leaves from
+                     203.0.113.(160 + slot)
+A direct connection (past Clash) leaves from 203.0.113.193. The exits connect to 203.0.113.200 and .241
 only, and the container has no default route, so nothing leaves it.
 """
 import os
@@ -21,7 +25,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 from exits import pipe, recvn  # noqa: E402
 
 ORIGIN, RESOLVERS = "203.0.113.200", ("203.0.113.210", "203.0.113.211", "203.0.113.212")
+CANARY, PROXY, SLOTS = "203.0.113.241", "203.0.113.194", range(1, 32)
 NAMES = {"whoami.test": ("203.0.113.200", "2001:db8:ffff::200"), "stream.test": ("203.0.113.200", None)}
+NAMES.update(("eng%d.eng.test" % n, (CANARY, None)) for n in SLOTS)
 
 
 class Echo(BaseHTTPRequestHandler):
@@ -134,7 +140,7 @@ def socks(c, src):
         host = NAMES.get(host, (host,))[0]
         if cmd == 3:
             return socks_udp(c, src)
-        if cmd != 1 or host != ORIGIN:
+        if cmd != 1 or host not in (ORIGIN, CANARY):
             c.sendall(b"\x05\x02\x00\x01" + b"\x00" * 6)
             return c.close()
         u = socket.socket()
@@ -151,7 +157,7 @@ def socks(c, src):
 
 def socks_udp(c, src):
     near = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # slirp maps 10.0.2.2 to 127.0.0.1
-    near.bind(("127.0.0.1", 0))
+    near.bind((c.getsockname()[0], 0))
     far = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     far.bind((src, 0))
     c.sendall(b"\x05\x00\x00\x01" + b"\x00" * 4 + struct.pack("!H", near.getsockname()[1]))
@@ -172,7 +178,7 @@ def socks_udp(c, src):
             else:
                 continue
             host = NAMES.get(host, (host,))[0]
-            if host == ORIGIN:
+            if host in (ORIGIN, CANARY):
                 st["head"] = d[:i + 2]
                 far.sendto(d[i + 2:], (host, struct.unpack("!H", d[i:i + 2])[0]))
 
@@ -202,13 +208,16 @@ def socks_udp(c, src):
 
 if __name__ == "__main__":
     jobs = [(serve, listen("127.0.0.1", 10801), socks, "203.0.113.201"),
-            (serve, listen("127.0.0.1", 10802), socks, "203.0.113.202"),
-            (serve, listen(ORIGIN, 7007), echo), (udp_echo, ORIGIN, 7008),
-            (serve, listen(ORIGIN, 7009), say_exit)]
+            (serve, listen("127.0.0.1", 10802), socks, "203.0.113.202")]
+    for n in SLOTS:
+        jobs.append((serve, listen(PROXY, 10910 + n), socks, "203.0.113.%d" % (160 + n)))
+    for a in (ORIGIN, CANARY):
+        jobs += [(serve, listen(a, 7007), echo), (udp_echo, a, 7008), (serve, listen(a, 7009), say_exit)]
     for a in RESOLVERS:
         jobs += [(dns_udp, a), (serve, listen(a, 53), dns_tcp)]
     for fn, *args in jobs:
         threading.Thread(target=fn, args=args, daemon=True).start()
     # the default queue of 5 loses a connection now and then when many new ones come at once
     ThreadingHTTPServer.request_queue_size = 256
+    threading.Thread(target=ThreadingHTTPServer((CANARY, 80), Echo).serve_forever, daemon=True).start()
     ThreadingHTTPServer((ORIGIN, 80), Echo).serve_forever()

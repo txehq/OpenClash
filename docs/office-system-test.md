@@ -39,9 +39,9 @@ In the order in which they matter.
 
 | # | gap | what will be added | state |
 |---|---|---|---|
-| 1 | **An existing client that leaves past Clash for a moment.** Who asks by name then gets silence, which the check sees. Who asks by address leaves directly and is answered, which it did not see: with Clash's rules away for 5 s the laptop had the direct exit, and no line said so | the UDP probes now note the exit in each answer (done; it found [what a reboot does](office-rollout.md#3-one-planned-reboot), with stock too). Still missing: a flow that is already open can stay with Clash, so two more probes that open a **new** TCP and UDP flow by address each time. Self-test: Clash's rules taken away for 5 s have to be found | now |
-| 2 | **The administrator's own way in.** Only the login page and the ssh banner are read | an open ssh session and a signed-in LuCI session that ask through the whole step; both have to live | now |
-| 3 | **The WAN side.** The office check does not look at it; the engineers' own scenarios do | qemu writes every frame of the WAN port; engineers ask for addresses that nothing else asks for. One packet there that is not their core's fails. Control: the router sends one itself and it is found | now |
+| 1 | **An existing client that leaves past Clash for a moment.** Who asks by name then gets silence, which the check sees. Who asks by address leaves directly and is answered, which it did not see | two probes open a **new** TCP and UDP flow by address each time, and every answer names its exit. Self-test: Clash's rules taken away for 5 s are found. [What it says about the earlier results](#what-gap-1-says-about-the-earlier-results) | **done** |
+| 2 | **The administrator's own way in.** Only the login page and the ssh banner were read | an open ssh session and a signed-in LuCI session that ask through the whole step; both have to live. Self-test: both are ended | **done** |
+| 3 | **The WAN side.** The office check did not look at it; the engineers' own scenarios do | qemu writes every frame of the WAN port; engineers ask for addresses that nothing else asks for. One packet there that is not their core's fails. Self-test: the router sends one itself | **done** |
 | 4 | WAN reconnect, `network reload`, `network restart`, `firewall restart` with the existing networks beside engineers | four steps, each run on stock too: what stock also does is no fault of ours | now |
 | 5 | A new device that joins during a step | a client without a lease asks for one every few seconds | now |
 | 6 | Port forward from the WAN | one in the made-up office, with an open connection through it | now |
@@ -52,6 +52,24 @@ In the order in which they matter.
 | 11 | A VPN with encryption that reconnects, one that takes all traffic, one that makes a host route for a DNS server | WireGuard to a far end in the container; its host route must be reported as the reason | now |
 | 12 | Other instances beside engineers: instance 2 with its own clients | instance 2 in the office for every step with engineers | now |
 | 13 | Sign-in on the portal from an engineer's device, through their own core | the made-up sign-in service behind the made-up internet | cores |
+
+### What gap 1 says about the earlier results
+
+All 62 operations that existed ran again with the new probes, on master 41106ab67, one run each (three for nine of them). **The earlier results hold:**
+in no install, upgrade or way back through the helper did an existing client leave past Clash, also where it was killed half-way, and no ssh or
+LuCI session ended. They leave directly, with the office's own address, only where it was known that Clash is away:
+
+| | for how long |
+|---|---|
+| plain `opkg` over stock, over our version, or back to stock | 17 to 19 s |
+| plain `opkg` over the release v0.48.002_p1 | the same, and in some runs 3 s more half a minute later |
+| the package removed | until it is back; stock does the same |
+| a reboot | about 15 s after the network is back; stock does the same |
+
+New, and only visible since software flow offloading is on: **an open UDP flow can stay past Clash after Clash is back.** While the rules are away
+the router offloads it, and an offloaded flow skips every rule until it pauses. In 3 of 3 self-tests and 3 of 4 rollbacks with plain `opkg` it did not
+come back while the test ran; with offloading off, in none of 6. It is OpenClash's own behaviour, stock included. Engineers are not
+affected: their connections are never offloaded.
 
 **Not possible in the VM:** the switch, the access point and its private passwords, the router's real network
 card and its offloading, its processor, its disk, the real provider, and real proxy servers. These are
@@ -143,7 +161,8 @@ the VPN and the other engineers. One answer fails the run, unless the allow-list
 ## 6. Numbers that are recorded
 
 For 0, 2 and 31 engineers, idle and under the same load, **each load for at least three minutes** (closed connections count for two, so a
-table that is too small looks fine for the first 20 s) and with a connection table of 262,144: memory in all and of each core, CPU, delay to the
+table that is too small looks fine for the first 20 s) and with a connection table of 262,144. A device that uses one source port for two
+addresses loses a connection now and then with OpenClash alone too, so each failure is looked at before it counts. Recorded: memory in all and of each core, CPU, delay to the
 first byte (median and 99%), throughput, entries in the connection table, disk and `/tmp`. For each step: how long it took and
 the longest pause of each probe. They go into the rollout plan, each with the run it comes from.
 

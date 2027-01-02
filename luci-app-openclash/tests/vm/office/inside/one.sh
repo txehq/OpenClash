@@ -24,7 +24,18 @@ declare -F op >/dev/null || give_up "$NAME has no op"
 run() { ( set -e; "$1" ); }
 
 echo "== $NAME: the office, freshly booted"
+# an operation beside engineers says ENGINEERS=<n> (router/engineers.sh); then the WAN port is watched. One in which
+# they only come and go says DEVICES=<n>: then their devices are there, but no snapshot and no probe asks for them
+export OFFICE_ENGINEERS=${ENGINEERS:-${DEVICES:-0}}
+CLIENTS=(laptop printer lab)
+if [ "$OFFICE_ENGINEERS" -gt 0 ]; then
+   export OC_VM_WANDUMP=/work/wan; rm -f /work/wan.*.pcap
+   : > "$OUT/watched"
+   seq 1 "${ENGINEERS:-0}" > "$OUT/engineers"
+   for s in $(seq 1 "${ENGINEERS:-0}"); do CLIENTS+=("eng$s"); done
+fi
 office_net_up || give_up "no office network"
+[ ! -f "$OUT/engineers" ] || cp "$OUT/engineers" /run/office/engineers   # for clients.py
 cp --sparse=always /state/base/owrt-office.img "$IMG"
 boot "$IMG" || give_up "the router did not boot"
 { office_ready 240 && core_ready 1; } || give_up "the office did not come up"
@@ -41,10 +52,10 @@ sockets.py "$OUT/before" & watcher=$!
 mkdir -p "$OUT/steady"; ln -sfn ../calm "$OUT/steady/before"; ln -sfn ../before "$OUT/steady/after"
 compare.py "$OUT/steady" --steady > "$OUT/steady.txt" || { cat "$OUT/steady.txt"; give_up "two snapshots before the operation differ, or the office does not work"; }
 
-for c in laptop printer lab; do
+for c in "${CLIENTS[@]}"; do
    setsid ip netns exec $c python3 "$OFF/inside/probes.py" $c "$OUT/probes/$c.json" > "$OUT/probes/$c.log" 2>&1 < /dev/null &
 done
-for c in laptop printer lab; do
+for c in "${CLIENTS[@]}"; do
    for i in $(seq 1 60); do [ -f "$OUT/probes/$c.json.started" ] && break; sleep 0.5; done
    [ -f "$OUT/probes/$c.json.started" ] || { cat "$OUT/probes/$c.log"; give_up "the traffic of $c did not start"; }
 done
@@ -52,7 +63,7 @@ sleep 15
 wait "$watcher" || give_up "the UDP sockets could not be watched"
 
 echo "== operation"
-t0=$(mono)
+t0=$(mono) w0=$(date +%s.%N)
 run op; rc=$?
 t1=$(mono)
 echo "operation took $(awk "BEGIN { printf \"%.1f\", $t1 - $t0 }") s, rc=$rc"
@@ -60,12 +71,13 @@ sleep "$SETTLE"
 t2=$(mono)
 echo "{\"op\": $t0, \"done\": $t1, \"settled\": $t2, \"rc\": $rc}" > "$OUT/marks"
 sleep 2
-for c in laptop printer lab; do touch "$OUT/probes/$c.json.stop"; done
-for i in $(seq 1 40); do [ "$(ls "$OUT"/probes/*.json 2>/dev/null | wc -l)" = 3 ] && break; sleep 0.5; done
+for c in "${CLIENTS[@]}"; do touch "$OUT/probes/$c.json.stop"; done
+for i in $(seq 1 40); do [ "$(ls "$OUT"/probes/*.json 2>/dev/null | wc -l)" = "${#CLIENTS[@]}" ] && break; sleep 0.5; done
 
 echo "== after"
 snapshot.sh "$OUT/after"
 sockets.py "$OUT/after" || echo "sockets.py failed"
+[ "$OFFICE_ENGINEERS" = 0 ] || { leaks.py "$w0" /work/wan.*.pcap > "$OUT/leaks"; head -n 1 "$OUT/leaks"; }
 vm "logread" > "$OUT/logread.txt" 2>/dev/null
 cp "$IMG.console" "$OUT/console.txt" 2>/dev/null
 grep -a "Kernel panic" "$OUT/console.txt" | sed 's/^/console: /'

@@ -422,6 +422,8 @@ known_offloaded() {
    local w="TXE-13765 an open UDP flow stays past Clash, because it was offloaded meanwhile" e=$(($1 + $2 + (${3:-1} - 1) * 70))
    sometimes "lost udp through Clash: no answer from <0-$e> s until the end, <20-300> s later" "$w"
    known "past udp through Clash: exit=203.0.113.193, from <0-$e> s to <1-400> s" "$w" "0-${3:-1}"
+   # where the rules go away more than once, it can come back with a later time
+   [ "${3:-1}" = 1 ] || known "gap udp through Clash: <20-$((${3:-1} * 70))> s without an answer, from <0-$e> s" "$w" "0-${3:-1}"
 }
 # known_clash_away "<ticket> <reason>" <least seconds> <most seconds>
 known_clash_away() {
