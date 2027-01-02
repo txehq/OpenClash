@@ -46,9 +46,17 @@ func (l Limits) Open() int  { return l.All / 2 }
 func (l Limits) Short() int { return l.All * 7 / 16 }
 func (l Limits) Spare() int { return l.All / 16 }
 
-// perEngineer is what an engineer at work needs of All: 600 entries were measured for a page a
-// second all the time.
-const perEngineer = 1000
+// What decides how many engineers a table carries is not what is open, but how fast new TCP connections
+// come: each stays in Short for shortFor seconds, and takes two entries when it goes through a core.
+// perEngineer is how many an engineer at work opens in a second, averaged over two minutes, when all work at once:
+// with 4 each, 1 of 22,052 failed for 31 engineers on a table of 262,144, and half of them on one of 65,536.
+const (
+	shortFor    = 125
+	perEngineer = 4
+)
+
+// PerSecond is how many new TCP connections all engineers together can open through their cores, for long.
+func (l Limits) PerSecond() int { return l.Short() / (2 * shortFor) }
 
 // Notes says what is good to know about a table of connections of this size. 0: not known.
 func (c Config) Notes(table int) []Problem {
@@ -63,9 +71,20 @@ func (c Config) Notes(table int) []Problem {
 	if c.MaxConnectionsAll > l.All {
 		note("max_connections_all", "max_connections_all is %d and the router's table has %d entries: %d are used, so that a quarter stays free of engineers", c.MaxConnectionsAll, table, l.All)
 	}
-	if need := c.MaxEngineers * perEngineer; l.All < need {
-		note("max_engineers", "the router's table of connections is small for %d engineers: it has %d entries and they may use %d. When many work at once, new connections of engineers are refused; nobody else is affected. An administrator can raise net.netfilter.nf_conntrack_max to %d, which takes up to %d MiB of memory",
-			c.MaxEngineers, table, l.All, 2*need, 2*need*400/(1<<20)+1)
+	if good := l.PerSecond() / perEngineer; good < c.MaxEngineers {
+		// the smallest power of two that would do with the limits as they are worked out from the table
+		size := 1 << 14
+		for (Config{}).Limits(size).PerSecond() < c.MaxEngineers*perEngineer {
+			size *= 2
+		}
+		do := fmt.Sprintf("raise net.netfilter.nf_conntrack_max to %d, which takes up to %d MiB of memory", size, size*400/(1<<20)+1)
+		if size <= table {
+			do = "leave max_connections_all at 0"
+		} else if c.MaxConnectionsAll != 0 {
+			do += ", and leave max_connections_all at 0"
+		}
+		note("max_engineers", "the router's table of connections has %d entries: that is good for about %d engineers who work at the same time, and max_engineers is %d. All engineers together can open about %d new TCP connections a second for long, and this counts on %d for each. With more, new connections of engineers fail; nobody else is affected. For %d engineers an administrator can %s",
+			table, good, c.MaxEngineers, l.PerSecond(), perEngineer, c.MaxEngineers, do)
 	}
 	return out
 }

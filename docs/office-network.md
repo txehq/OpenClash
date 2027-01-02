@@ -236,6 +236,8 @@ minute, and then nobody gets a new one. So engineers have limits, in a table of 
 | what one engineer's core opens | 9/4 of that | 4,608 | 18,432 |
 | new TCP connections of one engineer, for long | a quarter of the limit a minute | 8.5 a second | 34 a second |
 | and at once | half of the limit, at most 1,024 | 1,024 | 1,024 |
+| new TCP connections of all engineers through their cores, for long | | 57 a second | 229 a second |
+| engineers who work at the same time, with 4 a second each | | 14 | 57 |
 
 - Half stays free of engineers, whatever they do and however many there are. At most three quarters can be
   given to them by `max_connections_all`.
@@ -250,7 +252,24 @@ minute, and then nobody gets a new one. So engineers have limits, in a table of 
   and the portal. The kernel keeps a closed one for two minutes, and its own counter leaves those out. That
   is why short ones are counted apart.
 - The daemon never changes `nf_conntrack_max`. The check has a note when the table is small for
-  `max_engineers` (1,000 entries each).
+  `max_engineers`, and says how many engineers it is good for and which size would do. It counts on 4 new TCP
+  connections a second for each, averaged over two minutes, when all work at the same time.
+- New connections, not open ones, decide how many engineers a table carries: 7/32 of the table is for TCP connections that are
+  new or were just closed, each counts for 125 seconds, and one through a core counts twice. Above that rate new connections of
+  all engineers fail in waves; the LAN is not affected. Measured for five minutes, with two cores and the limit of one engineer
+  raised:
+
+  | table | new a second | failed |
+  |---|---|---|
+  | 65,536 | 50 | 0 of 15,025 |
+  | 65,536 | 60 | 4% |
+  | 262,144 | 219 | 9 of 65,956 |
+  | 262,144 | 228 | 239 of 68,954 |
+  | 262,144 | 238 | 4% |
+  | 262,144 | 298 | 20% |
+
+  The 9 are not refused by a limit. When a device has the same source port open to another address, both are the same connection after the
+  redirect to the core, and the second fails. OpenClash itself has that too.
 - Open connections are counted by the kernel, so a count is right after a reload, a closed gate or a restart of the
   daemon. When the limits themselves change, or the table was deleted, the counters are made anew: the kernel
   keeps the old number in each. An open connection is then counted with its next packet and never
