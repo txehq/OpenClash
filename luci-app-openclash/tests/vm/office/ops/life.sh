@@ -7,6 +7,8 @@ proves installed engineers installed off installed
 allow_package_files
 known_web_restart 1 1 600
 known_nginx_files
+known "process openclash_11-watchdog/openclash_11-watchdog: new: not running" "TXE-13741 procd keeps an empty entry of the removed instance"
+known "process openclash_12-watchdog/openclash_12-watchdog: new: not running" "TXE-13741 procd keeps an empty entry of the removed instance"
 prepare() { next_version "$PACKAGE" /work/next.ipk; }
 op() {
    engineers_up
@@ -19,6 +21,6 @@ op() {
    on_router 60 "$NETCTL off"
    prove off vm "! ip link show oceng1 2>/dev/null && ! ip link show oceng2 2>/dev/null && ! nft list table inet oc_office 2>/dev/null && ! nft list table inet oc_office_limits 2>/dev/null && echo 'no interface or table is left'"
    engineers_gone 1 2
-   on_router 20 "rm $NETCTL /etc/config/openclash_instances"
+   on_router 20 "rm $NETCTL /etc/config/openclash_instances"; table_as_before
    hot_rollback
 }

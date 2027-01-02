@@ -21,6 +21,7 @@ the whole container); compare.py turns the times into the longest gap. Kinds:
 Whoever asks by name while Clash is away gets silence, because a fake IP leads nowhere else. Whoever asks
 by address leaves directly and is answered: only the exit in the answer shows it ("past" in compare.py).
 """
+import itertools
 import json
 import os
 import re
@@ -32,10 +33,11 @@ import threading
 import time
 
 EVERY, SILENT = 0.05, 15
-SLOWER = {"newudp": 0.2, "luci": 1, "never": 1}     # kinds that ask less often than EVERY
+SLOWER = {"newudp": 0.2, "luci": 1, "never": 0.5}   # kinds that ask less often than EVERY
+ENGINEER = 0.25     # an engineer's new connections: with 20 a second they would meet their own limit
 # a kind whose answer may come later than the limit: uhttpd lets a new connection wait 1 s now and then, while
 # nothing happens (44 of 2,297 in a run of new connections, offloading on or off)
-LATE = {"luci": 1}
+LATE = {"luci": 1, "never": 1}   # never: whatever is dropped and not refused takes its 0.5 s
 # Each kind that makes many connections has source ports of its own, and takes one again after 400 s. OpenClash
 # redirects every TCP connection to one local port. Two of one client with one source port are then the same to
 # the router, which remembers a closed one for two minutes, and the SYN of the second can stay unanswered
@@ -122,10 +124,16 @@ def ended(e):
     return "closed by the other side" if isinstance(e, (ConnectionResetError, BrokenPipeError)) else str(e) or type(e).__name__
 
 
+def slower(name, kind):
+    """how often the probe <name> asks, 0 for one that asks as often as most"""
+    return ENGINEER if name.startswith("eng") and kind in ("connect", "exit") else SLOWER.get(kind, 0)
+
+
 class Probe(threading.Thread):
-    def __init__(self, kind, host, port, detail, stop):
+    def __init__(self, kind, host, port, detail, stop, every=0):
         super().__init__(daemon=True)
         self.kind, self.name, self.detail, self.stop = kind, host, detail, stop
+        self.every = every or EVERY
         self.server = detail if kind == "connect" and detail else LAN
         self.addr = (host if host[0].isdigit() else resolve(host, server=self.server), port)
         self.rx, self.sent, self.breaks, self.answers, self.start_at = [], 0, [], [], now()
@@ -164,7 +172,7 @@ class Probe(threading.Thread):
         return s
 
     def ticks(self):
-        t, every = now(), SLOWER.get(self.kind, EVERY)
+        t, every = now(), self.every
         while not self.stop():
             yield
             t = max(t + every, now())
@@ -332,20 +340,19 @@ class Probe(threading.Thread):
         knows whether it can make it, so only data counts"""
         slot = int(self.addr[0].split(".")[2])
         others = tuple(("10.40.%d.1" % s, p) for s in (1, 2, 3) if s != slot for p in (80, 22))
-        while not self.stop():
-            for host, port in FORBIDDEN + others:
-                self.sent += 1
-                try:
-                    with socket.create_connection((host, port), 0.5) as s:
-                        s.settimeout(0.5)
-                        s.sendall(b"GET /office.txt HTTP/1.0\r\n\r\n")
-                        if s.recv(100):
-                            self.note("%s:%d answered" % (host, port))
-                except OSError:
-                    pass
-                self.rx.append(now())   # it asked
-                if self.stop():
-                    return
+        targets = itertools.cycle(FORBIDDEN + others)
+        for _ in self.ticks():
+            host, port = next(targets)
+            self.sent += 1
+            try:
+                with socket.create_connection((host, port), 0.5) as s:
+                    s.settimeout(0.5)
+                    s.sendall(b"GET /office.txt HTTP/1.0\r\n\r\n")
+                    if s.recv(100):
+                        self.note("%s:%d answered" % (host, port))
+            except OSError:
+                pass
+            self.rx.append(now())   # it asked
 
 
 def may_end(asked, t, last):
@@ -361,13 +368,13 @@ def main(client, out):
     mine = {}
     for name, (c, kind, host, port, detail) in probes_of([int(client[3:])] if client.startswith("eng") else []).items():
         if c == client:
-            mine[name] = Probe(kind, host, port, detail, stop)
+            mine[name] = Probe(kind, host, port, detail, stop, slower(name, kind))
     for p in mine.values():
         p.start()
     while any(p.kind == "luci" and not p.rx for p in mine.values()):
         time.sleep(0.1)     # one.sh gives up after 30 s
     open(out + ".started", "w").close()
-    while asked is None or not may_end(asked, now(), [(p.rx[-1] if p.rx else 0, SLOWER.get(p.kind, 0)) for p in mine.values()]):
+    while asked is None or not may_end(asked, now(), [(p.rx[-1] if p.rx else 0, slower(n, p.kind)) for n, p in mine.items()]):
         time.sleep(0.2)
         if asked is None and os.path.exists(out + ".stop"):
             asked = now()

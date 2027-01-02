@@ -29,8 +29,8 @@ State of a line: **done** (runs on master today), **now** (can be built with wha
 | VPN | its exit before and after, one connection during | done |
 | containers | published port, direct address, one connection during | done |
 | nginx, uhttpd | before and after, one open connection each during | done |
-| LuCI, ssh | login page and banner, before and after | done, too little: gap 2 |
-| connections that stay open | 12 probes, every 50 ms; above 0.5 s without an answer, or one reset, fails | done |
+| LuCI, ssh | login page and banner before and after, one session of each during | done |
+| connections that stay open | 17 probes, most every 50 ms; above 0.5 s without an answer, or one reset, fails | done |
 | mode, group choice and exit of the other OpenClash instances | compared | done |
 
 ## 2. What the check does not see yet
@@ -104,7 +104,7 @@ marked, and runs again then.
 ## 4. The steps
 
 "Nothing" means: for everybody who was there before. Steps marked * exist. Each runs beside 2 engineers;
-those marked 31 run again beside 31.
+those marked 31 run again beside 31. "By hand": with the real networks, and cores that the test makes until the daemon does.
 
 | step | what existing users may notice | and for the engineers | state |
 |---|---|---|---|
@@ -114,30 +114,31 @@ those marked 31 run again beside 31.
 | turn on | nothing; one daemon is new | | now |
 | preflight on a router with a conflict, one for each kind | nothing | refused, with the reason | now |
 | control instance set up | nothing | | cores |
-| engineer added, first and second * (network only) | nothing | own exit, own DNS; no LAN, no router but the portal | now, then cores |
+| engineer added, first and second * | nothing | own exit, own DNS; no LAN, no router but the portal | done by hand, then cores |
 | 31st engineer added (31) | nothing | the 32nd is refused | now, then cores |
-| stop, start | nothing | no internet; the portal answers | now, then cores |
-| suspend, resume | nothing | nothing answers; open connections end | now, then cores |
+| stop, start * | nothing | no internet; the portal answers | done by hand, then cores |
+| suspend, resume * | nothing | nothing answers; open connections end | done by hand, then cores |
 | reload of one, Reload All (31) | nothing | open connections stay | cores |
 | another link, a broken link, a profile that is refused | nothing | the last good one stays | cores |
-| delete, and the slot given to somebody else * (network only) | nothing | nothing of the first one is left | now, then cores |
+| delete, and the slot given to somebody else * | nothing | nothing of the first one is left | done by hand, then cores |
 | office allow-list changed * | nothing | the address answers, and no other | done |
 | company rules, personal rules, undo, a control choice | nothing | the others keep their rules | cores |
 | Wi-Fi password: show, replace, remove | nothing | the step waits for a person | Wi-Fi |
-| a core killed; a core that hangs; a core at its memory limit | nothing | no internet, no packet past the core, back by itself | now, then cores |
+| a core killed *; a core that hangs * | nothing | no internet, no packet past the core, back by itself | done by hand, then cores |
+| a core at its memory limit | nothing | the same | now, then cores |
 | daemon killed, alone and during each operation | nothing | who is online stays so | cores |
 | `fw4 reload`, `firewall restart`, `network reload` | as with stock | open proxied connections stay | now |
 | `network restart` | as with stock | networks come back by themselves | cores (needs the daemon) |
 | WAN away and back | as with stock | open connections freeze, as everybody's do; new ones work | now |
-| reboot * (without engineers) (31) | the reboot, no longer than with stock | nothing leaves before the checks are done | now, then cores |
+| reboot * (31) | the reboot, no longer than with stock | nothing leaves before the checks are done | done by hand, then cores |
 | power cut during an operation | as a reboot | goes on or is undone, never half open | cores |
 | disk full, `/tmp` nearly full, memory short | nothing | no operation half done; no packet past the core | now, then cores |
-| upgrade of `luci-app-openclash` with the helper beside engineers | nothing | their connections stay | now |
+| upgrade of `luci-app-openclash` with the helper beside engineers * | nothing | their connections stay | done |
 | upgrade of `openclash-office`, and one killed half-way | nothing | who is online stays so | now, then cores |
 | install killed at any moment, power cut * | nothing, or the reboot | | done without engineers; now with them |
-| **turn off** (31) | nothing | nothing is left running; the people stay stored | now, then cores |
+| **turn off** (31) | nothing | nothing is left running; the people stay stored | done by hand in the one life *, then cores |
 | **remove `openclash-office`** (31) | nothing; the router compares equal to before the install | everything of theirs is erased | now, then cores |
-| **back to stock OpenClash with the helper** * | open connections to uhttpd and nginx close once | | done; now with the feature used before |
+| **back to stock OpenClash with the helper** * | open connections to uhttpd and nginx close once | | done, also after engineers were there |
 | **backup put back** | a reboot | | now |
 
 ### Refused by design

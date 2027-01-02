@@ -35,12 +35,14 @@ Every address is a documentation range and every name ends in `.test`.
 | Clash | instance 1, catch-all, group PROXY with exit-A (selected) and exit-B |
 | containers | `docker0` 203.0.113.0/27 and `br-dev0` 203.0.113.32/27 (unknown to netifd), nftables table `ip docker`, ports 8085 and 8086 published |
 | VPN | `vpn0`, mark 0x2000, policy rules 1000 and 1010, route table 200, nftables table `inet office_vpn` |
+| another office | `tailscale0`, as Tailscale makes it: policy rules 5210 to 5270, route table 52, its chains. 203.0.113.232/29 is behind it; the LAN gets there, the lab does not |
+| WAN | three DNS servers of the provider, 203.0.113.210 to .212, the last with a route of its own. Software flow offloading is on |
 | services on the router | nginx :8088, uhttpd and LuCI :80 |
 | test internet | `inside/world.py`: 203.0.113.200 answers with the address it was asked from: .201 exit-A, .202 exit-B, .193 directly. The container has no default route, so nothing leaves it |
 
-It differs from a real office in three ways: the containers are network namespaces with a container
-engine's kind of bridges and rules, not dockerd; the VPN is a veth pair without encryption; and
-there is no Wi-Fi.
+It differs from a real office in four ways: the containers are network namespaces with a container
+engine's kind of bridges and rules, not dockerd; the VPN and the way to the other office are veth pairs
+without encryption; the WAN is a plain Ethernet port, not PPPoE over a VLAN; and there is no Wi-Fi.
 
 ## What is compared
 
@@ -59,7 +61,8 @@ there is no Wi-Fi.
 | config, file | every uci option, the sha256 of every other file in `/etc` |
 | listener, sysctl, package, clash | listening sockets, network sysctls, installed packages, each instance's mode and group selection |
 | gap, broken | the long-lived traffic |
-| past | the exit that each answer to the two UDP probes names: another one than before, and when |
+| past | the exit that each answer to the UDP probes and to the new connections by address names: another one than before, and when |
+| leak, reached | only beside engineers ([below](#beside-engineers)) |
 
 Meaning is compared, not text. Left out is only what was seen to change while nothing does: nftables
 handles and counters, the time left of leases, addresses, routes and bridge timers, the number of
@@ -84,15 +87,18 @@ Seven more things fail it, and nothing can excuse them:
 
 ## Long-lived traffic
 
-Twelve probes ask every 50 ms, from 15 s before the operation until 65 s after it (OpenClash's watchdog
+Seventeen probes ask every 50 ms, from 15 s before the operation until 65 s after it (OpenClash's watchdog
 acts every 60 s; 20 s for a self-test): TCP, UDP, DNS,
-HTTP and new connections, through Clash, past Clash, to a container, over the VPN and to the
+HTTP and new connections, through Clash, past Clash, to a container, over the VPN, to the other office and to the
 router (`inside/probes.py`). For each, the report gives the longest time without an answer, when it
-began, and whether the connection broke.
+began, and whether the connection broke. Two of them open a new connection or a new UDP flow by address each
+time and note the exit that the answer names: whoever asks by name while Clash is away gets silence, but whoever asks by
+address leaves directly and is answered. Two are the administrator: an ssh session that sends back every
+line, and a signed-in LuCI session, asked once a second.
 
 **What it can see.** With nothing happening, no probe was ever silent for more than 0.07 s, and
-the DNS chain of the LAN for no more than 0.20 s (about 200 runs of the twelve probes). The run fails above 0.5 s
-(`OFFICE_GAP_LIMIT`), so:
+the DNS chain of the LAN for no more than 0.20 s (about 200 runs of the first twelve probes). The run fails above 0.5 s
+(`OFFICE_GAP_LIMIT`; 0.7 s for new UDP flows, which are made every 0.2 s, and 2.5 s for LuCI, because uhttpd alone lets a new connection wait a second now and then), so:
 
 - an interruption longer than 0.5 s always fails the run, and is reported to about 0.05 s for UDP, DNS and new
   connections. TCP waits for its next retransmission, so an interruption of 1 s is reported as 1.5 to
@@ -101,6 +107,26 @@ the DNS chain of the LAN for no more than 0.20 s (about 200 runs of the twelve p
 - a shorter one is visible in the printed table from about 0.1 s (0.2 s for the LAN's DNS chain), but
   does not fail the run;
 - a connection that is closed or reset fails the run however short it was.
+
+## Beside engineers
+
+The operations `eng-*` and `life` run with engineers of `openclash-office` in the same office (TXE-13765,
+[the plan](../../../../docs/office-system-test.md)). `router/engineers.sh` makes them: the real networks, by `netctl` in the state
+directory (`go build -o "$OCVM_DIR/netctl" ./tests/vm/netctl` in `office/`), and instances 11 and up as their cores until the daemon makes those. Each
+has a device of its own, `eng1` and on, on VLAN 401 and up, and a profile that sends everything internal out directly, so
+that only the router keeps the core away from it.
+
+Everything above holds for the office as before. In addition:
+
+- each device asks all the time, as the other clients do, and for everything it may not reach. An answer is `reached`;
+- qemu writes every frame of the router's WAN port, and `inside/leaks.py` reads them. Engineers ask for an address and names that
+  nobody else asks for, so what goes there directly is a `leak`. A capture without traffic to their proxy server is
+  `unread`: it would show no leak either.
+
+Nothing excuses `leak`, `reached` or an engineer's `past`, a reboot neither. What an operation does to one engineer's own
+traffic can be allowed: `engineer_notices <slot> "<reason>"`.
+
+An operation says `ENGINEERS=<n>` when they are there in both snapshots, and `DEVICES=<n>` when they come and go in between.
 
 ## Adding an operation
 
@@ -165,6 +191,8 @@ often (once without a count). **When it is gone the run fails** (`GONE`) until t
   - For a command that is known to end with an error, put `reports` in front of it:
     `reports on_router 60 "..."`. Its status and last line are then `operation reported: rc=1: <line>`, which has to be a
     known failure. A timeout never is.
+  - Of all losses only `lost udp through Clash` may be known: an open UDP flow that left while Clash's rules were away was
+    offloaded, and skips them from then on.
   - `sometimes` is the same for one exact line that does not appear in every run (0-1).
 
 **Self-tests** (`selftest-*.sh`) make one deliberate change and use `want` instead of `proves`. One passes

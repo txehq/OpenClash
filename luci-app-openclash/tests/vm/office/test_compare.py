@@ -629,6 +629,11 @@ class Engineers(Case):
         # before the operation too
         self.differs("reached eng1 forbidden", **self.both({"eng1 forbidden": probe(kind="never", answers=[[5, "192.0.2.1:80 answered"]])}))
 
+    def test_a_silence_from_just_before_the_operation(self):
+        # the last answer 0.2 s before it: the operation did this. Silent for longer: it was not steady
+        self.differs("gap eng1 new connections: 10.20 s", **self.both({"eng1 new connections": probe(kind="exit", gaps=[(19.8, 30)])}))
+        self.differs("unread probe eng1 new connections: it was not steady", **self.both({"eng1 new connections": probe(kind="exit", gaps=[(18, 30)])}))
+
     def test_their_own_interruption_can_be_meant(self):
         cut = {"eng1 tcp": probe(gaps=[(22, 26)], breaks=[(23, "reset")]), "eng1 udp": probe(kind="udp", gaps=[(22, 99)])}
         kw = {"allow": "gap eng1 *\tx\nbroken eng1 *\tx\nlost eng1 udp: *\tx"}

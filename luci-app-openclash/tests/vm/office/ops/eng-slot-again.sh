@@ -4,6 +4,7 @@ ENGINEERS=2
 proves deleted made
 engineer_notices 2 "they are deleted, and the next one is set up"
 for p in "openclash_12/*" "openclash_12-watchdog/*" "oc-office-dhcp/oceng2"; do allow_replaced "$p" "the next one's"; done
+allow "interface oceng2: *" "the next one's"
 # every instance gets new passwords, and an id of its own
 allow "config openclash_12.*" "the next one's"
 allow "file /etc/openclash_12/*" "the next one's"

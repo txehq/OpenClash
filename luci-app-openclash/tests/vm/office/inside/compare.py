@@ -45,7 +45,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from probes import LATE, SLOWER  # noqa: E402
+from probes import LATE, slower  # noqa: E402
 from sockets import query_ports  # noqa: E402
 
 GAP_LIMIT = float(os.environ.get("OFFICE_GAP_LIMIT", "0.5"))
@@ -533,8 +533,9 @@ def probe_report(probes, marks, limit, away=()):
     usual_limit = limit
     for name, p in sorted(probes.items()):
         rx, end = sorted(p["rx"]), p["end"]
-        limit = usual_limit + SLOWER.get(p["kind"], 0) + LATE.get(p["kind"], 0)
-        quiet, _ = longest_gap(rx, p["start"] + 1, op) if rx else (float("inf"), 0)
+        limit = usual_limit + slower(name, p["kind"]) + LATE.get(p["kind"], 0)
+        # a silence that the operation began is none before it, also for a probe that asks every 0.25 s only
+        quiet, _ = longest_gap([t for t in rx if t < op] + [op], p["start"] + 1, op) if rx else (float("inf"), 0)
         gap, at = longest_gap(rx, op, end) if rx else (float("inf"), op)
         breaks = [(t - op, why) for t, why in p["breaks"] if t >= op]
         early = len(p["breaks"]) - len(breaks)

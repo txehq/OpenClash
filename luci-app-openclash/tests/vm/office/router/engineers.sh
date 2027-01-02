@@ -40,11 +40,14 @@ engineers_cores() {
       sh /usr/share/openclash/openclash_instance.sh add \$n >/dev/null || exit 1
       mkdir -p /etc/\$c/config && mv /tmp/eng-\$s.yaml /etc/\$c/config/e.yaml
       uci set \$c.config.config_path=/etc/\$c/config/e.yaml
+      printf '#!/bin/sh\nsed -i /^routing-mark:/d \"\$1\"; echo \"routing-mark: %s\" >> \"\$1\"\n' \$((0x14000 + s)) > /etc/\$c/custom/openclash_custom_overwrite.sh
       uci add_list \$c.config.instance_src_cidr=10.40.\$s.0/24
       uci set \$c.config.enable_redirect_dns=0; uci set \$c.config.china_ip_route=0
       uci set \$c.config.external_firewall=1; uci set \$c.config.enable=1; uci commit \$c; /etc/init.d/\$c enable
    done
    for s in \$(seq $1 $2); do /etc/init.d/openclash_\$((10 + s)) start >/dev/null 2>&1 & done; wait" || return 1
+   # the mark by which the router knows what a core sends. Without it none of the rules about a core applies
+   for s in $(seq "$1" "$2"); do vm "grep -qx 'routing-mark: $((0x14000 + s))' /etc/openclash_$((10 + s))/*.yaml" || { echo "the core of engineer $s has no mark"; return 1; }; done
    for s in $(seq "$1" "$2"); do n=$((10 + s)); core_ready "$n" && core_answers "$n" || return 1; done
 }
 # engineers_nets <first> <last>: their networks, made and opened, and a lease for each device
@@ -70,8 +73,12 @@ engineers_ready() {
       done
    done
 }
+# the connection table that the rollout asks for, and what was there before
+TABLE=/etc/sysctl.d/99-office-table.conf
+table_for_engineers() { vm "sysctl -n net.netfilter.nf_conntrack_max > /root/table-before; echo net.netfilter.nf_conntrack_max=262144 > $TABLE; sysctl -p $TABLE"; }
+table_as_before() { vm "rm $TABLE && sysctl -w net.netfilter.nf_conntrack_max=\$(cat /root/table-before) && rm /root/table-before"; }
 # engineers_up: for "prepare": our package, and all of them at work
-engineers_up() { hot_install "$PACKAGE" && put_netctl && engineers_cores 1 "$OFFICE_ENGINEERS" && engineers_nets 1 "$OFFICE_ENGINEERS" && engineers_ready; }
+engineers_up() { hot_install "$PACKAGE" && table_for_engineers && put_netctl && engineers_cores 1 "$OFFICE_ENGINEERS" && engineers_nets 1 "$OFFICE_ENGINEERS" && engineers_ready; }
 # engineer_notices <slot> "<reason>": what an operation on this engineer may do to their own traffic while
 # it lasts. What leaves past their core, or what they reach and may not, is never allowed (compare.py)
 engineer_notices() {
