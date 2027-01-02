@@ -31,14 +31,30 @@ func TestBurst(t *testing.T) {
 }
 
 func TestNotes(t *testing.T) {
-	c := Default()
-	for table, want := range map[int]int{0: 0, 65536: 0, 16384: 1} {
-		if got := c.Notes(table); len(got) != want || want > 0 && (!got[0].Note || !strings.Contains(got[0].Message, "62000")) {
-			t.Errorf("%d: %+v", table, got)
+	for _, c := range []struct {
+		table, engineers, all int
+		want                  []string // in the one note; none: no note
+	}{
+		{0, 31, 0, nil},
+		{65536, 31, 0, []string{"about 14 engineers", "max_engineers is 31", "about 57 new", "nf_conntrack_max to 262144, which takes up to 101 MiB"}},
+		{65536, 14, 0, nil},
+		{262144, 31, 0, nil},
+		{262144, 57, 0, nil},
+		{262144, 58, 0, []string{"about 57 engineers", "about 229 new", "nf_conntrack_max to 524288,"}},
+		{262144, 254, 0, []string{"nf_conntrack_max to 2097152,"}},
+		{262144, 31, 20000, []string{"about 8 engineers", "can leave max_connections_all at 0"}},
+		{65536, 31, 20000, []string{"to 262144, which takes up to 101 MiB of memory, and leave max_connections_all at 0"}},
+	} {
+		got := Config{MaxEngineers: c.engineers, MaxConnectionsAll: c.all}.Notes(c.table)
+		if len(got) != min(len(c.want), 1) {
+			t.Errorf("%+v: %+v", c, got)
+			continue
 		}
-	}
-	if c.MaxEngineers = 254; len(c.Notes(65536)) != 1 {
-		t.Error("254 engineers, and no word about the stock table")
+		for _, w := range c.want {
+			if !got[0].Note || got[0].Field != "max_engineers" || !strings.Contains(got[0].Message, w) {
+				t.Errorf("%+v: no %q in %+v", c, w, got[0])
+			}
+		}
 	}
 }
 
