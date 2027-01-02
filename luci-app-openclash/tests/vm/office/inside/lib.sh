@@ -321,8 +321,7 @@ install_power_cut() {
 # allow_replaced "<service/instance>" "<reason>": its process was replaced by another that runs
 allow_replaced() {
    allow "process $1: pid <n> started <n> -> pid <n> started <n>" "$2"
-   allow "process $1 workers: 2 -> 2, 2 of them new" "$2"
-   allow "process $1 workers: 1 -> 1, 1 of them new" "$2"
+   local n; for n in 1 2 4; do allow "process $1 workers: $n -> $n, $n of them new" "$2"; done
 }
 # the package's own version and code, which an install, upgrade or rollback is meant to change. A
 # file under /etc/openclash that existed is the user's: it may not change

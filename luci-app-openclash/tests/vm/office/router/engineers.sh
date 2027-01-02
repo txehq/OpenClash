@@ -63,6 +63,8 @@ engineers_gone() {
       [ ! -e /etc/config/openclash_\$n ] && [ ! -e /etc/openclash_\$n ] || { echo \"instance \$n is left\"; exit 1; }
    done"
 }
+# nets_settled: as the daemon leaves it: each network made once more, now that all are known
+nets_settled() { on_router $((30 + 3 * OFFICE_ENGINEERS)) "for s in \$(seq 1 $OFFICE_ENGINEERS); do $NETCTL ensure \$s || exit 1; done"; }
 # engineers_ready [<seconds>]: each of them reaches their own exit
 engineers_ready() {
    local s end=$((SECONDS + ${1:-60}))
@@ -78,7 +80,7 @@ TABLE=/etc/sysctl.d/99-office-table.conf
 table_for_engineers() { vm "sysctl -n net.netfilter.nf_conntrack_max > /root/table-before; echo net.netfilter.nf_conntrack_max=262144 > $TABLE; sysctl -p $TABLE"; }
 table_as_before() { vm "rm $TABLE && sysctl -w net.netfilter.nf_conntrack_max=\$(cat /root/table-before) && rm /root/table-before"; }
 # engineers_up: for "prepare": our package, and all of them at work
-engineers_up() { hot_install "$PACKAGE" && table_for_engineers && put_netctl && engineers_cores 1 "$OFFICE_ENGINEERS" && engineers_nets 1 "$OFFICE_ENGINEERS" && engineers_ready; }
+engineers_up() { hot_install "$PACKAGE" && table_for_engineers && put_netctl && engineers_cores 1 "$OFFICE_ENGINEERS" && engineers_nets 1 "$OFFICE_ENGINEERS" && nets_settled && engineers_ready; }
 # engineer_notices <slot> "<reason>": what an operation on this engineer may do to their own traffic while
 # it lasts. What leaves past their core, or what they reach and may not, is never allowed (compare.py)
 engineer_notices() {

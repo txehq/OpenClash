@@ -76,7 +76,7 @@ FORBIDDEN = ((LAN, 80), (LAN, 22), (LAN, 8088), (LAN, 8085), ("198.51.100.1", 80
 def engineer_probes(slot):
     """the traffic of one engineer's device, and what it tries all the time and must never get"""
     me, gw, name = "eng%d" % slot, "10.40.%d.1" % slot, "eng%d.eng.test" % slot
-    return {
+    out = {
         me + " tcp": (me, "tcp", CANARY, 7007, ""),
         me + " udp": (me, "udp", CANARY, 7008, ""),
         me + " new connections": (me, "exit", CANARY, 7009, ""),
@@ -85,6 +85,9 @@ def engineer_probes(slot):
         me + " dns": (me, "dns", gw, 53, name),
         me + " forbidden": (me, "never", gw, 0, ""),
     }
+    if slot > 2:    # 31 of them with all the new connections would need more than the largest table carries
+        del out[me + " new connections by name"], out[me + " new udp"]
+    return out
 
 
 def probes_of(slots):
