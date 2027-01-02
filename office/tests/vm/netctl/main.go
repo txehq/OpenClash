@@ -11,6 +11,8 @@
 //	netctl hung <slot>        with an nft in /tmp/hangs that never returns
 //	netctl hear <seconds> <port>...   a program that listens on every address, TCP and UDP: what it got
 //	netctl office [<ip> <tcp|udp> <port>]...
+//	netctl daemon <flags of oc-officed>   the daemon with the real gate and network. The rest is package fake,
+//	                         so engineers 1 and 2 get the cores that the test router has
 package main
 
 import (
@@ -23,8 +25,10 @@ import (
 	"time"
 
 	"github.com/txehq/OpenClash/office/internal/backend"
+	"github.com/txehq/OpenClash/office/internal/backend/fake"
 	"github.com/txehq/OpenClash/office/internal/backend/router"
 	"github.com/txehq/OpenClash/office/internal/config"
+	"github.com/txehq/OpenClash/office/internal/daemon"
 	"github.com/txehq/OpenClash/office/internal/live"
 	"github.com/txehq/OpenClash/office/internal/numbering"
 )
@@ -40,6 +44,14 @@ func alloc(slot int) numbering.Alloc {
 
 func main() {
 	n, g := router.New()
+	if len(os.Args) > 1 && os.Args[1] == "daemon" {
+		os.Args = append(os.Args[:1], os.Args[2:]...)
+		pretend := fake.New(os.Getenv("OC_FAKE_WORLD"))
+		pretend.AddControl()
+		parts := pretend.Backends()
+		parts.Network, parts.Gate = n, g
+		os.Exit(daemon.Main(parts, &live.Static{}))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	args := os.Args[1:]

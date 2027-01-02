@@ -327,25 +327,89 @@ func readFlow(data []byte) (flow, bool) {
 	return f, f.src.IsValid() && f.dst.IsValid()
 }
 
-// endFlows deletes the connections that which names, and returns when there are none. Packets
-// of a deleted one belong to nothing: the table refuses them, and the hardware or software fast
-// path lets go of it as well.
-func endFlows(ctx context.Context, which func(flow) bool) error {
+// ending says what is to happen to a connection that the kernel knows.
+type ending int
+
+const (
+	keep ending = iota
+	// once: it is deleted, and then nothing more is asked. The rules in force let its next packet through, by
+	// another way perhaps, so the same addresses and ports can be back at once. What is back was judged by these rules.
+	once
+	// gone: the rules in force let no packet of it through, so it is over only when it is not found again.
+	gone
+)
+
+// allGone is for connections of which none can come back.
+func allGone(which func(flow) bool) func(flow) ending {
+	return func(f flow) ending {
+		if which(f) {
+			return gone
+		}
+		return keep
+	}
+}
+
+// endFlows deletes the connections that how names. The rules that refuse them must be in force before.
+// Packets of a deleted one belong to nothing: the table refuses them or judges them anew, and the
+// hardware or software fast path lets go of it as well.
+func endFlows(ctx context.Context, how func(flow) ending) error {
 	c, err := dial()
 	if err != nil {
 		return err
 	}
 	defer c.close()
-	for try := 0; ; try++ {
-		var found []flow
-		err := c.dump(func(seq uint32) []byte {
-			found = nil
+	seq := uint32(1000)
+	return sweep(ctx, how, func(each func(flow)) error {
+		return c.dump(func(seq uint32) []byte {
+			each(flow{})
 			return message(ctGet, syscall.NLM_F_DUMP, seq, syscall.AF_INET, 0, nil)
 		}, func(data []byte) {
-			if f, ok := readFlow(data); ok && which(f) {
-				f.tuple, f.id, f.zoneID = clone(f.tuple), clone(f.id), clone(f.zoneID)
-				found = append(found, f)
+			if f, ok := readFlow(data); ok {
+				each(f)
 			}
+		})
+	}, func(f flow) error {
+		b := attr(1|nested, f.tuple)
+		if f.id != nil {
+			b = append(b, attr(12, f.id)...)
+		}
+		if f.zoneID != nil {
+			b = append(b, attr(18, f.zoneID)...)
+		}
+		seq++
+		mine := seq
+		if err := c.send(message(ctDelete, syscall.NLM_F_ACK, mine, syscall.AF_INET, 0, b)); err != nil {
+			return err
+		}
+		return c.receive(func(m syscall.NetlinkMessage) (bool, error) {
+			return m.Header.Type == syscall.NLMSG_ERROR && m.Header.Seq == mine, answerTo(m, mine)
+		})
+	})
+}
+
+// sweep is endFlows without the kernel. list gives each connection, and one without a source whenever it
+// begins anew.
+//
+// Whether one that is to go once has gone is known by the answer to its deletion alone. To look for it again
+// says nothing: the kernel makes the id from the addresses, the ports and the place in memory, and a new
+// connection of the same device often gets that place at once.
+func sweep(ctx context.Context, how func(flow) ending, list func(each func(flow)) error, del func(flow) error) error {
+	name := func(f flow) string { return string(f.tuple) + string(f.id) + string(f.zoneID) }
+	var busy map[string]bool // to go once, and the kernel could not yet
+	for try := 0; ; try++ {
+		var found []flow
+		ends := map[string]ending{}
+		err := list(func(f flow) {
+			if !f.src.IsValid() {
+				found = nil
+				return
+			}
+			to := how(f)
+			if to == keep || to == once && try > 0 && !busy[name(f)] {
+				return
+			}
+			f.tuple, f.id, f.zoneID = clone(f.tuple), clone(f.id), clone(f.zoneID)
+			found, ends[name(f)] = append(found, f), to
 		})
 		if err != nil {
 			return fmt.Errorf("list the connections: %w", err)
@@ -356,30 +420,28 @@ func endFlows(ctx context.Context, which func(flow) bool) error {
 		if try == 20 {
 			return fmt.Errorf("%d connections could not be ended", len(found))
 		}
-		for i, f := range found {
+		busy = map[string]bool{}
+		again := false
+		for _, f := range found {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			b := attr(1|nested, f.tuple)
-			if f.id != nil {
-				b = append(b, attr(12, f.id)...)
-			}
-			if f.zoneID != nil {
-				b = append(b, attr(18, f.zoneID)...)
-			}
-			seq := uint32(1000 + i)
-			if err := c.send(message(ctDelete, syscall.NLM_F_ACK, seq, syscall.AF_INET, 0, b)); err != nil {
-				return err
-			}
-			err := c.receive(func(m syscall.NetlinkMessage) (bool, error) {
-				return m.Header.Type == syscall.NLMSG_ERROR && m.Header.Seq == seq, answerTo(m, seq)
-			})
 			// it may have ended by itself, and EBUSY is one the fast path is letting go of
+			err := del(f)
 			if err != nil && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.EBUSY) {
 				return fmt.Errorf("end a connection: %w", err)
 			}
+			switch {
+			case ends[name(f)] == gone:
+				again = true
+			case errors.Is(err, syscall.EBUSY):
+				busy[name(f)], again = true, true
+			}
 		}
-		if try > 0 {
+		if !again {
+			return nil
+		}
+		if try > 0 || len(busy) > 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

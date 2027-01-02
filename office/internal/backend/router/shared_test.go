@@ -177,7 +177,7 @@ func TestOfficeAccessAgain(t *testing.T) {
 	k := &fakeSets{comment: madeBy, sets: map[string][]string{"office": {"192.168.7.5 . tcp . 443"}}}
 	n.run = k.run
 	ended := 0
-	n.end = func(context.Context, func(flow) bool) error { ended++; return nil }
+	n.end = func(context.Context, func(flow) ending) error { ended++; return nil }
 	list := []backend.AccessRule{{Address: "192.168.7.5", Protocol: "tcp", Port: 443}}
 	if err := n.SetOfficeAccess(context.Background(), list); err != nil || ended != 1 {
 		t.Fatal(err, ended)

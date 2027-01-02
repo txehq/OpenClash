@@ -24,7 +24,7 @@ type Gate struct {
 	// the kernel; tests replace them
 	write func(add, del []element) error
 	read  func(set string) (map[string]bool, error)
-	end   func(ctx context.Context, which func(flow) bool) error
+	end   func(ctx context.Context, how func(flow) ending) error
 	ports func() Portal
 	// the interface is there and someone else made it
 	theirs func(iface string) bool
@@ -55,12 +55,16 @@ func (g *Gate) Set(ctx context.Context, a numbering.Alloc, to backend.Access, cu
 	// From here on nothing new gets through. What was open is known to the kernel by its
 	// connection entry; without it, neither side's packets belong to anything.
 	p := g.ports()
-	return g.end(ctx, func(f flow) bool {
-		if !a.CIDR.Contains(f.src) {
-			return false
-		}
+	return g.end(ctx, func(f flow) ending {
 		page := f.proto == syscall.IPPROTO_TCP && (f.port == p.Port || f.port == p.HTTPPort)
-		return to != backend.PortalOnly || !p.Enabled || !page || f.to != a.Gateway
+		name := f.dstPort == 53 && f.port == p.DNS
+		switch {
+		case !a.CIDR.Contains(f.src) || to == backend.PortalOnly && p.Enabled && (page || name) && f.to == a.Gateway:
+			return keep
+		case f.proto == syscall.IPPROTO_UDP && f.dstPort == 67:
+			return once // a device may renew its address at a closed gate too
+		}
+		return gone
 	})
 }
 
