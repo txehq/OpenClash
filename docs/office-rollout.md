@@ -320,7 +320,8 @@ One new name with a private password for each person, in the controller of the a
 Before each group, count: available memory now, less 110 MB for each new engineer, less 500 MB. Below zero is a stop. Carry only the
 VLANs on the switch that are in use.
 
-**Later upgrades:** OpenClash from its update page or with the helper, `openclash-office` with `opkg install`. It keeps the
+**Later upgrades:** OpenClash from its update page or with the helper, `openclash-office` with `opkg install`. Neither with `--force-reinstall`: one
+loses the engineers, the other [can lose OpenClash's settings](office-system-test.md#found-in-openclashs-package). It keeps the
 state, and who is online stays online [design]. One at a time, one day apart, with the round after each.
 
 **A new firmware** is not an upgrade like these: everybody is away for minutes, and every package is gone. On a router with a large disk partition it is a day of its own, with somebody on site:
@@ -381,4 +382,4 @@ it does not [VM]. Stock does the same. Go back to stock with the helper (d) inst
 | a WAN that is PPPoE over a VLAN: the VM has a plain Ethernet port. How long existing clients are past Clash after a reconnect there | step 3: pull the WAN cable once, and look at the exit address |
 | does stopping 31 cores at a reboot take as long with the daemon | the system test, once the cores are merged |
 | offloading in the router's network card | the system test covers software offloading; the card itself only step 6 |
-| what 31 engineers cost on this processor | step 8, from 5 on; [in the VM](office-system-test.md#6-numbers-that-are-recorded) about 1 ms more delay for the office |
+| what 31 engineers cost on this processor | step 8, from 5 on; [in the VM](office-system-test.md#6-numbers-that-are-recorded) about 1 ms more delay for the office in the median, and about 40 ms for one connection in a hundred |

@@ -9,7 +9,9 @@ cd /etc || exit 1
 ls rc.d | grep openclash
 [ "$1" != settings ] || exit 0
 grep -v '^/etc/openclash/\|^/etc/config/\|^/etc/uci-defaults/' /usr/lib/opkg/info/luci-app-openclash.list | sort | tr '\n' '\0' | xargs -0 md5sum 2>/dev/null
-opkg status luci-app-openclash | grep '^Version\|^Status'
+# an opkg that is just ending, such as that of the helper's guard, has the lock for a moment
+i=0; until s=$(opkg status luci-app-openclash 2>&1) && ! echo "$s" | grep -q 'Could not lock' || [ "$i" -ge 10 ]; do i=$((i + 1)); sleep 1; done
+echo "$s" | grep '^Version\|^Status'
 grep -c '^Package:' /usr/lib/opkg/status
 ls -d /etc/openclash.keep* /etc/uci-defaults/*openclash* 2>/dev/null
 true

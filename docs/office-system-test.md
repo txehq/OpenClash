@@ -82,7 +82,7 @@ affected: their connections are never offloaded.
 - **A core made without its firewall mark is not held back by any rule.** The router knows what a core sends by `routing-mark` alone. The test's first cores
   had none, and engineers reached a container and the other office through them. The daemon sets the mark and checks it in the running core (TXE-13759); this check will
   show whether it always does.
-- **Open: at a `network restart` a last answer for an engineer can leave through the WAN.** In RATE, one TCP packet for each engineer went to the provider, with the engineer's
+- **Open: at a `network restart` a last answer for an engineer can leave through the WAN.** In 4 of 22 runs (`eng-net-restart`, `eng-i2-net-restart`) one TCP packet for one engineer or for both went to the provider, with the engineer's
   private address as its destination. The restart deletes their interface and the policy rules that forbid their network any other way, and the core's answer to an open connection then
   follows the default route. Our table lets it pass (`oifgroup != GROUP accept` in the chain `output` of `office/internal/backend/router/table.go`). No connection comes of it, and the exit stays hidden; but it is a
   packet past the core, so the check stays red when it happens. A rule before that one, which drops what goes to engineers' networks by another interface, would close it.
@@ -91,6 +91,16 @@ affected: their connections are never offloaded.
   the same address and goes on. So nobody notices, unless the device sleeps through the last 7 minutes. Stopping or removing an OpenClash instance restarts that dnsmasq.
 - **Instance 2, added after engineers, is refused:** its usual fake-IP range is inside theirs. The message names both. With a free range (or as instance 9, whose range is free here) it works.
 - **Two instances that start at the same moment** can leave a link `/etc/openclash/core/core` that points to itself (`oc_instance_link_shared`). Nothing uses it.
+
+### Found in OpenClash's package
+
+- **Open: `opkg install --force-reinstall` can lose all settings when `opkg` alone is killed at one moment.** The `postrm` looks for a running `opkg` to tell a reinstall from a removal. Is `opkg`
+  killed just as the `postrm` begins, it finds none, takes it for a removal, and deletes the settings of every instance and the copy in `/etc/openclash.keep` that was made for this case.
+  It happened by itself in 1 of 17 runs of `plain-reinstall`; `plain-reinstall-postrm` brings that moment about, and there 3 of 3 runs lost them. The moment is short, and the helper
+  does not use this way. Until it is repaired: no `--force-reinstall` with plain `opkg`, and a backup first. The `postrm` could leave everything alone whenever a complete copy made by the `prerm`
+  (`/etc/openclash.keep/plain` and `complete`) is there.
+
+**Seen once, cause unknown:** in 1 of 17 runs of `eng-i2-wan-away` the open connection over the VPN stood still for 6.8 s, from the moment the WAN was back. Nothing else paused then.
 
 ### Who reloads the firewall
 
@@ -221,6 +231,27 @@ table that is too small looks fine for the first 20 s) and with a connection tab
 addresses loses a connection now and then with OpenClash alone too, so each failure is looked at before it counts. Recorded: memory in all and of each core, CPU, delay to the
 first byte (median and 99%), throughput, entries in the connection table, disk and `/tmp`. For each step: how long it took and
 the longest pause of each probe. They go into the rollout plan, each with the run it comes from.
+
+**So far, in the VM** (`load-0`, `load-2`, `load-31`; three runs each, 2 January 2027; the range is over the runs). Four processors of a server and 4 GB, cores made by the test with
+small profiles: good for comparing 0, 2 and 31 with each other, not for saying what the real router will show. The load, for 200 s: a laptop through Clash and a device past Clash,
+each with 25 new connections/s and 20 Mbit/s each way, and each engineer with 5 new connections/s and 2 Mbit/s each way.
+
+| | no engineer | 2 | 31 |
+|---|---|---|---|
+| idle, laptop: first byte, median | 2.4 to 2.9 ms | 2.8 to 3.0 | 2.7 to 3.7 |
+| load, laptop: median / 99% | 3.7 to 3.9 / 5.9 to 6.4 ms | 3.6 to 4.0 / 5.8 to 6.8 | 4.8 to 4.9 / **45 to 50** |
+| load, past Clash: median / 99% | 2.3 to 2.5 / 4.1 to 4.3 ms | 2.5 to 2.6 / 4.2 to 4.9 | 3.1 to 3.4 / **36 to 43** |
+| load, engineers: median / 99% | | 3.7 to 3.9 / 5.6 to 7.0 ms | 5.9 to 6.3 / 19 to 21 |
+| laptop: connections that failed, of 5,000 in each run | 3, 0, 0 | 1, 4, 1 | 0, 0, 1 |
+| engineers: connections that failed, in each run | | 0 of 2,000 | 4, 3, 2 of 31,000 |
+| most throughput of the laptop, each way | 720 to 754 Mbit/s | 719 to 726 | 729 to 748 |
+| processor under load | 3 to 10% | 3 to 5% | 13 to 17% |
+| least memory available under load | 3,698 MiB | 3,672 | 3,175 |
+| connection table, most entries | 24,361 | 25,928 | 49,593 |
+| disk / `/tmp` used | 185 / 11 MiB | 199 / 12 | 204 / 17 |
+
+Each engineer's core takes 46 to 47 MiB, the office's 89 to 90. With 31 engineers one connection in a hundred of the office waits about 40 ms longer; the cause is not
+looked into. The few connections that failed timed out, with no engineer there too. Past Clash none failed.
 
 
 ## 7. What "done" needs, and where it comes from
