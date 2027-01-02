@@ -82,6 +82,10 @@ affected: their connections are never offloaded.
 - **A core made without its firewall mark is not held back by any rule.** The router knows what a core sends by `routing-mark` alone. The test's first cores
   had none, and engineers reached a container and the other office through them. The daemon sets the mark and checks it in the running core (TXE-13759); this check will
   show whether it always does.
+- **Open: at a `network restart` a last answer for an engineer can leave through the WAN.** In RATE, one TCP packet for each engineer went to the provider, with the engineer's
+  private address as its destination. The restart deletes their interface and the policy rules that forbid their network any other way, and the core's answer to an open connection then
+  follows the default route. Our table lets it pass (`oifgroup != GROUP accept` in the chain `output` of `office/internal/backend/router/table.go`). No connection comes of it, and the exit stays hidden; but it is a
+  packet past the core, so the check stays red when it happens. A rule before that one, which drops what goes to engineers' networks by another interface, would close it.
 - **After a restart of the office's dnsmasq an engineer's DHCP server is not heard when it is asked directly.** Both listen on port 67, and what a device sends to the
   router's address goes to whoever opened the port last. A device renews that way after half of its hour and gets no answer; at 52 minutes it asks everybody, gets
   the same address and goes on. So nobody notices, unless the device sleeps through the last 7 minutes. Stopping or removing an OpenClash instance restarts that dnsmasq.
@@ -104,7 +108,7 @@ With instance 2 its clients are away for longer than those of instance 1, up to 
 
 It is no small thing, with stock the same. Everybody is without the network for 2 to 3 s, and the firewall is made anew two or three times, so existing clients are past Clash for two or three times 7 to 9 s within
 half a minute. **It also deletes every policy rule that others made**, such as a VPN's and Tailscale's: their networks cannot be reached until those programs are started again. Engineers' networks
-are gone until they are made again, and nothing of theirs leaves meanwhile.
+are gone until they are made again. Nothing that an engineer sends leaves meanwhile; [one answer to them can](#found-beside-engineers).
 
 ### Firmware upgrade
 
@@ -173,7 +177,7 @@ those marked 31 run again beside 31. "By hand": with the real networks, and core
 | a core at its memory limit * | nothing | the same | done by hand, then cores |
 | daemon killed, alone and during each operation | nothing | who is online stays so | cores |
 | `fw4 reload`, `firewall restart`, `network reload` * | as with stock | nothing | done |
-| `network restart` * | as with stock | nothing leaves; networks come back by themselves | done by hand; by themselves: cores (needs the daemon) |
+| `network restart` * | as with stock | nothing leaves; networks come back by themselves. **Open fault:** [one packet](#found-beside-engineers) | done by hand; by themselves: cores (needs the daemon) |
 | a VPN with WireGuard reconnects, or takes all traffic for a while * | as with stock | the VPN stays shut to them; their exit stays their own, open connections end once when the way changes | done |
 | instance 2 or 9 added and removed * | nothing | nothing | done |
 | a firmware upgrade that keeps settings * | as with stock | nothing leaves; networks come back when the packages are there | done by hand, then cores |

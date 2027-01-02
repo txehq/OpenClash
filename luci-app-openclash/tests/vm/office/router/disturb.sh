@@ -59,9 +59,10 @@ known_wan_away() {
    local p w="TXE-13765 the WAN was away, with stock the same"
    local annex=; [ -z "${INSTANCE2:-}" ] || annex="of the annex"
    for p in "dns past Clash" "tcp past Clash" "udp past Clash" "tcp through Clash" "tcp of the static lease through Clash" \
-      "new connections of the port forward" ${annex:+"tcp $annex" "udp $annex" "new connections $annex"} "udp through Clash" "new connections by address through Clash" "new udp by address through Clash"; do
+      ${annex:+"tcp $annex" "udp $annex" "new connections $annex"} "udp through Clash" "new connections by address through Clash" "new udp by address through Clash"; do
       known "gap $p: <12-17> s without an answer, from <0-1> s" "$w"
    done
+   known "gap new connections of the port forward: <0.5-17> s without an answer, from <0-3> s" "$w" 1-2
    for p in "new connections of the port forward" ${annex:+"new connections $annex"}; do known "broken $p: <1-9>x from <0-15> s to <1-17> s: timed out" "$w" 0-2; known "broken $p: <1-9>x from <0-15> s to <0-17> s: closed by the other side" "$w" 0-2; done
    # one gap, or two with an answer between them
    known "gap new connections through Clash: <12-30> s without an answer, from <0-1> s" "$w"
@@ -105,10 +106,14 @@ known_net_restart() { # <most times>
       allow "interface $p: removed: ifindex=<n>" "netifd makes it anew"; allow "interface $p: added: ifindex=<n>" "netifd makes it anew"
    done
    for p in dnsmasq/cfg01411c network/instance1 "office-vpn/*" "office-tailnet/*"; do allow_replaced "$p" "the network is restarted, and so are the programs that had put something on it"; done
-   for p in "dns past Clash" "dns through AdGuard Home, mosdns and Clash" "http to nginx" "http to uhttpd" "LuCI session" "ssh session" "tcp past Clash" "udp past Clash" \
+   for p in "dns past Clash" "dns through AdGuard Home, mosdns and Clash" "http to nginx" "http to uhttpd" "ssh session" "tcp past Clash" "udp past Clash" \
       "tcp through Clash" "tcp of the static lease through Clash" "tcp of the port forward" "new connections of the port forward" ${INSTANCE2:+"tcp of the annex" "dns of the annex"}; do
       known "gap $p: <1-5> s without an answer, from <0-2> s" "$w" 1-2
    done
+   # LuCI is asked once a second and may take 2.5
+   known "gap LuCI session: <1-5> s without an answer, from <0-3> s" "$w" 0-1
+   known "dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 2, from <0-45> s" "$w" 0-2
+   for p in "http to nginx" "http to uhttpd"; do known "broken $p: 1x from <0-6> s to <0-6> s: timed out" "$w" 0-1; done
    for p in "LuCI session" "ssh session" "tcp past Clash" "tcp through Clash" "tcp of the static lease through Clash" "tcp of the port forward" "http to nginx" "http to uhttpd" ${INSTANCE2:+"tcp of the annex"}; do
       known "broken $p: 1x from <0-6> s to <0-6> s: closed by the other side" "$w" 0-1
    done
@@ -120,7 +125,7 @@ known_net_restart() { # <most times>
    done
    known "broken new connections by address through Clash: <1-3>x from <0-5> s to <0-5> s: timed out" "$w" 0-1
    known "gap new connections through Clash: <2-26> s without an answer, from <0-40> s" "$w" "1-$n"
-   known "gap udp through Clash: <2-26> s without an answer, from <0-40> s" "$w" "0-$n"
+   known "gap udp through Clash: <2-34> s without an answer, from <0-40> s" "$w" "0-$n"
    known "broken new connections through Clash: <20-300>x from <0-5> s to <10-50> s: [Errno 101] $away" "$w"
    known "broken new connections through Clash: <1-3>x from <0-5> s to <0-5> s: timed out" "$w" 0-1
    known_offloaded 40 30

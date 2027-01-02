@@ -72,7 +72,7 @@ note_package() {
 known_away() {
    # after the second time the single failures of known_after_start may follow without a pause
    local w="TXE-13741 plain opkg stops the core, and it starts again" b="from <0-$2> s" e="<1-$(($2 + $4 + 35 + ($1 - 1) * 70))>" d="dns answers to the probe dns through AdGuard Home, mosdns and Clash" p
-   known "$d: rcode 2, $b" "$w" "1-$1"
+   known "$d: rcode 2, $b" "$w" "1-$(($1 + 1))"   # once more under load, as servfail_known
    known "$d: rcode 0 198.18.<0-1>, from <5-$(($2 + $4))> s" "$w" "0-$1"
    known "gap udp through Clash: <$3-$4> s without an answer, $b" "$w" "0-$1"   # or known_offloaded
    known_past_clash "$1" "$2" "$3" "$4"

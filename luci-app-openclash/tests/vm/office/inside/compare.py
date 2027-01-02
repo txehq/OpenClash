@@ -572,7 +572,7 @@ def probe_report(probes, marks, limit, away=()):
         for a, b in zip(points, points[1:]):
             if b - a > limit:
                 # one that asks less often began to miss answers later than its last one
-                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, max(a - op, 0) if p["kind"] == "joining" else a - op), min(a + limit - usual_limit, b) - op, b - op - AWAY_TAIL.get(p["kind"], 3)))
+                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, max(a - op, 0) if p["kind"] in ("joining", "luci") else a - op), min(a + limit - usual_limit, b) - op, b - op - AWAY_TAIL.get(p["kind"], 3)))
         if end - points[-1] > limit:
             out.append(("lost", name, "no answer from %+.1f s until the end, %.1f s later" % (points[-1] - op, end - points[-1]), 0, 0))
         for why in sorted({w for _, w in breaks}):
