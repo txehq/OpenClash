@@ -3,6 +3,8 @@ ENGINEERS=2
 . "$OFF/router/engineers.sh"
 proves hung
 engineer_notices 1 "their core hangs"
+# the sockets of its UDP flows, which it would have closed in the meantime
+known "listener udp :::<32768-60999>: gone (was: clash)" "TXE-13765 a core that hangs closes its idle UDP flows later" 0-9
 prepare() { engineers_up; }
 op() {
    local was; was=$(core_of 11)

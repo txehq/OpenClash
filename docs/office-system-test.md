@@ -42,12 +42,12 @@ In the order in which they matter.
 | 1 | **An existing client that leaves past Clash for a moment.** Who asks by name then gets silence, which the check sees. Who asks by address leaves directly and is answered, which it did not see | two probes open a **new** TCP and UDP flow by address each time, and every answer names its exit. Self-test: Clash's rules taken away for 5 s are found. [What it says about the earlier results](#what-gap-1-says-about-the-earlier-results) | **done** |
 | 2 | **The administrator's own way in.** Only the login page and the ssh banner were read | an open ssh session and a signed-in LuCI session that ask through the whole step; both have to live. Self-test: both are ended | **done** |
 | 3 | **The WAN side.** The office check did not look at it; the engineers' own scenarios do | qemu writes every frame of the WAN port; engineers ask for addresses that nothing else asks for. One packet there that is not their core's fails. Self-test: the router sends one itself | **done** |
-| 4 | WAN reconnect, `network reload`, `network restart`, `firewall restart` with the existing networks beside engineers | four steps, each run on stock too: what stock also does is no fault of ours | now |
+| 4 | WAN reconnect, `network reload`, `fw4 reload`, `firewall restart` with the existing networks beside engineers | four steps, each run on stock too: what stock also does is no fault of ours. Stock itself lets clients past Clash for 5 to 8 s in three of them. Nothing of the engineers leaves | **done**; `network restart` is left |
 | 5 | A new device that joins during a step | a client without a lease asks for one every few seconds | now |
 | 6 | Port forward from the WAN | one in the made-up office, with an open connection through it | now |
 | 7 | Load and time: does the LAN get slower? | delay and throughput of the LAN with 0, 2 and 31 engineers under load; memory, CPU, connection table, disk and `/tmp` noted every 5 s | frame now, numbers cores |
 | 8 | What grows slowly: memory, log, `/tmp`, connection table | 31 engineers for eight hours with the hourly work going on; the last hour must look like the second | cores |
-| 9 | A backup of the router put back (`sysupgrade -b`, `-r`), and a firmware upgrade that keeps settings | backup taken, feature installed and used, backup put back, compared | now |
+| 9 | A backup of the router put back (`sysupgrade -b`, `-r`), and a firmware upgrade that keeps settings | backup taken, feature used, turned off and removed, backup put back, reboot, compared. Without removing first, the engineers' cores come back with the boot | backup **done**; firmware upgrade now |
 | 10 | A real container engine, which writes its own rules when it restarts | `dockerd` in the VM, one restart beside engineers. Only if a site runs it | now, optional |
 | 11 | A VPN with encryption that reconnects, one that takes all traffic, one that makes a host route for a DNS server | WireGuard to a far end in the container; its host route must be reported as the reason | now |
 | 12 | Other instances beside engineers: instance 2 with its own clients | instance 2 in the office for every step with engineers | now |
@@ -108,9 +108,9 @@ those marked 31 run again beside 31. "By hand": with the real networks, and core
 
 | step | what existing users may notice | and for the engineers | state |
 |---|---|---|---|
-| do nothing * | nothing | | done |
+| do nothing * (31) | nothing | | done |
 | hot install over stock * | nothing | | done |
-| install `openclash-office`, turned off | nothing; only its own files and user are new | nothing runs | now; the package test has it on a smaller network |
+| install `openclash-office`, turned off, and remove it * | nothing; only its own files and user are new | nothing runs | done |
 | turn on | nothing; one daemon is new | | now |
 | preflight on a router with a conflict, one for each kind | nothing | refused, with the reason | now |
 | control instance set up | nothing | | cores |
@@ -127,9 +127,9 @@ those marked 31 run again beside 31. "By hand": with the real networks, and core
 | a core killed *; a core that hangs * | nothing | no internet, no packet past the core, back by itself | done by hand, then cores |
 | a core at its memory limit | nothing | the same | now, then cores |
 | daemon killed, alone and during each operation | nothing | who is online stays so | cores |
-| `fw4 reload`, `firewall restart`, `network reload` | as with stock | open proxied connections stay | now |
+| `fw4 reload`, `firewall restart`, `network reload` * | as with stock | nothing | done |
 | `network restart` | as with stock | networks come back by themselves | cores (needs the daemon) |
-| WAN away and back | as with stock | open connections freeze, as everybody's do; new ones work | now |
+| WAN away and back * | as with stock | open connections freeze, as everybody's do; new ones work | done |
 | reboot * (31) | the reboot, no longer than with stock | nothing leaves before the checks are done | done by hand, then cores |
 | power cut during an operation | as a reboot | goes on or is undone, never half open | cores |
 | disk full, `/tmp` nearly full, memory short | nothing | no operation half done; no packet past the core | now, then cores |
@@ -139,7 +139,7 @@ those marked 31 run again beside 31. "By hand": with the real networks, and core
 | **turn off** (31) | nothing | nothing is left running; the people stay stored | done by hand in the one life *, then cores |
 | **remove `openclash-office`** (31) | nothing; the router compares equal to before the install | everything of theirs is erased | now, then cores |
 | **back to stock OpenClash with the helper** * | open connections to uhttpd and nginx close once | | done, also after engineers were there |
-| **backup put back** | a reboot | | now |
+| **backup put back** * | a reboot | | done |
 
 ### Refused by design
 

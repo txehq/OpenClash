@@ -2,7 +2,7 @@
 
 Draft (TXE-13765), for the person who does it. **Not ready for use:** the engineers' real cores (TXE-13759) and the
 Wi-Fi steps (TXE-13764) are not merged, and the test of the whole system
-([office-system-test.md](office-system-test.md)) has not run. Names and addresses here are made up; write the real ones into
+([office-system-test.md](office-system-test.md)) has run in part only, with cores that the test made by hand. Names and addresses here are made up; write the real ones into
 a private copy.
 
 Where a number comes from:
@@ -212,6 +212,7 @@ The next reboot would start the new version anyway, perhaps at a bad moment. Do 
   connections break. A real router adds the time its firmware needs to start.
 - **For about 15 s of it, existing clients leave past Clash**, with the office's own address: the network is back, and Clash's rules are
   not yet. Only what asks by address, as names don't resolve yet. Stock does the same at every reboot: 14.4 s, ours 14.7 s [VM, one run each].
+  The same happens before the router goes down: OpenClash stops first, and the network goes on for 8 to 14 s more, with stock 8 s [VM, one run each].
   Who must never show that address should be told before. It does not hold for engineers: their networks don't exist until their core was checked.
 - **With software flow offloading on** (`uci -q get firewall.@defaults[0].flow_offloading`) a UDP flow that begins or goes on in those 15 s, such as a call, can stay past Clash
   until it pauses: an offloaded flow skips the rules that come later. In the VM it lasted 19 s in one run and more than 86 s, until the
@@ -279,7 +280,15 @@ depends on the test. Their subscription link is a spare one with its own exit ad
 
 - **Also true from now on, for the engineer only:** `/etc/init.d/network restart` takes their network away until the
   daemon has made it again; while the firewall is stopped they have no internet, but reach LuCI and ssh on
-  10.40.1.1. **For everybody, as before:** when the WAN reconnects, open connections freeze and new ones work.
+  10.40.1.1.
+- **For everybody else, as before with stock:** each time the firewall is reloaded (any change on a firewall page of LuCI does it) and each time **the WAN
+  reconnects**, firewall4 makes its rules anew, and OpenClash adds its own some seconds later. For those 5 to 8 s existing clients leave past Clash with the
+  office's own address when they ask by address, and get no new connection when they ask by name; open connections stay [VM]. A UDP flow can stay past Clash
+  for longer, as in step 3. Engineers are not affected: their rules are in a table of their own, and nothing of theirs left past their core [VM].
+  A provider that reconnects every night does this every night.
+- **A reboot takes longer with many engineers.** With 31, the existing clients were without Clash for 56 to 58 s instead of 47 with two. 18 s of it
+  instead of 9 are before the router goes down: the existing core stops first, then the others, and the network still works meanwhile.
+  The engineers were back after 66 s [VM, cores made by hand; again with the daemon].
 - **Check after two days:** the round; memory, disk, `/tmp` and connection table against step 0; `oc-office log`.
 - **Back:** suspend (one person, at once) or turn off.
 
@@ -317,10 +326,10 @@ From small to large. Take the first line that ends the trouble. No line needs th
 | | do | existing users notice | engineers | what is lost |
 |---|---|---|---|---|
 | a | suspend one engineer | nothing | that one is cut off at once | nothing |
-| b | turn off: `uci set oc-office.office.enabled=0; uci commit oc-office; /etc/init.d/oc-office restart` | nothing [VM for the networks] | all without network | nothing: people, links and choices stay for when it is turned on again [branch] |
+| b | turn off: `uci set oc-office.office.enabled=0; uci commit oc-office; /etc/init.d/oc-office restart` | nothing [VM, with 31 networks; cores made by hand] | all without network | nothing: people, links and choices stay for when it is turned on again [branch] |
 | c | `opkg remove openclash-office` | nothing [VM for the networks] | as b | **everything of the engineers**, see below |
 | d | stock OpenClash with the helper. Needs c, and no instance but the first: `/usr/share/openclash/openclash_instance.sh remove <n>` | open connections to uhttpd and nginx close once [VM] | | the other instances that were removed |
-| e | the backup of step 1: `sysupgrade -r before.tar.gz; reboot` | a reboot (step 3) | as b | every setting changed since step 1. It brings settings back, not packages: do c and d first [open: in the system test] |
+| e | the backup of step 1: `sysupgrade -r before.tar.gz; reboot` | a reboot (step 3) | as b | every setting changed since step 1. It brings settings back, not packages, **and deletes nothing: what is newer than the backup stays**. Put back while engineers are there, their cores start again with the reboot [VM]. So do b, c and d first |
 | f | the firmware image, settings from the backup | minutes, and packages are installed anew | as b | as e |
 
 After b and c, set the switch ports and the Wi-Fi name back too: an empty VLAN harms nobody, but a forgotten one
@@ -353,5 +362,7 @@ it does not [VM]. Stock does the same. Go back to stock with the helper (d) inst
 | all lines marked [branch] and [design] | the system test, on master |
 | does a change on the switch or a new Wi-Fi name interrupt others | a trial on a test site |
 | how long the first router needs to boot, and to bring the engineer back | step 3 and step 6 |
+| a WAN that is PPPoE over a VLAN: the VM has a plain Ethernet port. How long existing clients are past Clash after a reconnect there | step 3: pull the WAN cable once, and look at the exit address |
+| does stopping 31 cores at a reboot really cost 18 s with the daemon | the system test, once the cores are merged |
 | offloading in the router's network card | the system test covers software offloading; the card itself only step 6 |
 | what 31 engineers cost on this processor | step 8, from 5 on |

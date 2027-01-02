@@ -7,4 +7,4 @@ allow_reboot
 known_after_start 30
 for s in $(seq 1 31); do engineer_notices $s "they have no network until it is made again"; done
 prepare() { engineers_up; }
-op() { reboot_router; for n in $(seq 11 41); do core_ready $n; done; engineers_nets 1 31; engineers_ready 180; }
+op() { reboot_router; for n in $(seq 11 41); do core_ready $n; done; engineers_nets 1 31; nets_settled; engineers_ready 180; }

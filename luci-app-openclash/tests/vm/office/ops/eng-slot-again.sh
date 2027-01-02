@@ -14,7 +14,7 @@ op() {
    on_router 30 "$NETCTL block 2 && $NETCTL remove 2"
    engineers_gone 2 2
    prove deleted vm "! ip link show oceng2 2>/dev/null && ! nft list table inet oc_office | grep oceng2 && ! uci -q show openclash_12 && echo 'no interface, rule or core of slot 2 is left'"
-   engineers_cores 2 2; engineers_nets 2 2
+   engineers_cores 2 2; engineers_nets 2 2; nets_settled
    prove made core_of 12
    engineers_ready
 }

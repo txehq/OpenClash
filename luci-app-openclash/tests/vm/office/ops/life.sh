@@ -16,7 +16,7 @@ op() {
    on_router 60 "$NETCTL portal 1 && /etc/init.d/openclash_11 stop && /etc/init.d/openclash_11 start"; core_ready 11
    on_router 20 "$NETCTL open 1"; engineers_ready
    on_router 30 "$NETCTL block 2 && $NETCTL remove 2"; engineers_gone 2 2
-   engineers_cores 2 2; engineers_nets 2 2; engineers_ready
+   engineers_cores 2 2; engineers_nets 2 2; nets_settled; engineers_ready
    hot_install /work/next.ipk; engineers_ready
    on_router 60 "$NETCTL off"
    prove off vm "! ip link show oceng1 2>/dev/null && ! ip link show oceng2 2>/dev/null && ! nft list table inet oc_office 2>/dev/null && ! nft list table inet oc_office_limits 2>/dev/null && echo 'no interface or table is left'"
