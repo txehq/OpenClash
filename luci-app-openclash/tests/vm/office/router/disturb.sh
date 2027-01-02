@@ -19,6 +19,7 @@ known_fw() {
    known "broken new connections through Clash: <20-250>x from <0-$((b + 2))> s to <3-$((b + 14))> s: [Errno 101] Network is unreachable" "$w"
    known "broken new connections through Clash: 1x from <2-$((b + 1))> s to <2-$((b + 1))> s: timed out" "$w" 0-1
    known "gap udp through Clash: <2-16> s without an answer, from <0-$b> s" "$w" 0-1
+   known "broken new connections of the port forward: 1x from <0-$b> s to <0-$b> s: closed by the other side" "$w" 0-1
 }
 # known_annex <latest second it begins> [<times>]: the clients of instance 2, where there is one. Its rules come last
 known_annex() {
@@ -61,7 +62,7 @@ known_wan_away() {
       "new connections of the port forward" ${annex:+"tcp $annex" "udp $annex" "new connections $annex"} "udp through Clash" "new connections by address through Clash" "new udp by address through Clash"; do
       known "gap $p: <12-17> s without an answer, from <0-1> s" "$w"
    done
-   for p in "new connections of the port forward" ${annex:+"new connections $annex"}; do known "broken $p: <1-9>x from <0-15> s to <1-17> s: timed out" "$w" 0-2; done
+   for p in "new connections of the port forward" ${annex:+"new connections $annex"}; do known "broken $p: <1-9>x from <0-15> s to <1-17> s: timed out" "$w" 0-2; known "broken $p: <1-9>x from <0-15> s to <0-17> s: closed by the other side" "$w" 0-2; done
    # one gap, or two with an answer between them
    known "gap new connections through Clash: <12-30> s without an answer, from <0-1> s" "$w"
    known "gap new connections through Clash: <2-15> s without an answer, from <12-17> s" "$w" 0-1

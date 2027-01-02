@@ -16,8 +16,8 @@ fetch() {
    # shellcheck disable=SC2016
    grep -E '^[0-9a-f]{64} ' "$1" | xargs -P 8 -L 1 sh -c '
       f="$0/dl/$2"; echo "$1  $f" | sha256sum -c --status 2>/dev/null && exit 0
-      curl -fsSL --retry 3 -o "$f.part" "$3" && echo "$1  $f.part" | sha256sum -c --status && mv "$f.part" "$f" ||
-         { rm -f "$f.part"; echo "download failed or sha256 differs: $2"; exit 255; }' "$OCVM_DIR" 2>/dev/null
+      curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 -o "$f.part" "$3" 2>"$f.err" && echo "$1  $f.part" | sha256sum -c --status && mv "$f.part" "$f" && rm -f "$f.err" ||
+         { echo "download failed or sha256 differs: $2: $(cat "$f.err") $(ls -l "$f.part" 2>&1)"; rm -f "$f.part" "$f.err"; exit 255; }' "$OCVM_DIR" 2>/dev/null
 }
 
 ensure_base() {

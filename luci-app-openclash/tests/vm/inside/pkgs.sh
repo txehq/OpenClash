@@ -5,7 +5,7 @@
 # feed URL and the SHA256sum of the feed's index. The build itself never reads a feed index.
 set -euo pipefail
 . /src/vm/inside/common.sh
-OCPKGS="bash dnsmasq-full curl ca-bundle ip-full ruby ruby-yaml kmod-tun kmod-inet-diag unzip kmod-nft-tproxy luci-compat luci luci-base tcpdump"
+OCPKGS="bash dnsmasq-full curl ca-bundle ip-full ruby ruby-yaml kmod-tun kmod-inet-diag unzip kmod-nft-tproxy kmod-nft-connlimit luci-compat luci luci-base tcpdump"
 IMG=/work/pkgs.img
 net_up
 prepare-image.sh "$IMG" >/dev/null
