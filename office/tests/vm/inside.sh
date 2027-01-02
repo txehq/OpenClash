@@ -223,7 +223,8 @@ check "an open port is refused" has 'port 20020 is used by a running program' "o
 vm "kill \$(netstat -lntp | sed -n 's#.*:20020 .* \([0-9]*\)/.*#\1#p'); cp /etc/config/openclash /etc/config/openclash_2"
 check "a later instance 2 takes its fake-IP range" has 'OpenClash instance 2 uses 198.19.0.0/19' "oc-office preflight"
 vm "rm /etc/config/openclash_2"
-check "then nothing but the missing sign-in is left" vm "oc-office preflight | grep -c '\"message\"' | grep -qx 1 && oc-office preflight | grep -q 'nobody can sign in'"
+# the note: this router's table of connections has 65,536 entries, too few for 31 engineers
+check "then nothing but the missing sign-in and a note is left" vm "oc-office preflight | grep -c '\"message\"' | grep -qx 2 && oc-office preflight | grep -q 'nobody can sign in' && oc-office preflight | grep -q 'that is good for about 14 engineers'"
 
 luci_on
 
