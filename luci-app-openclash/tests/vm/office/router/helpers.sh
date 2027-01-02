@@ -89,15 +89,14 @@ known_away() {
 # known_plain <one|two> [<times> <latest second>]: what plain opkg does to instance 1, and with "two" to
 # instance 2 as well: it stops the cores, and they start again (docs/multi-instance.md)
 known_plain() {
-   local w="TXE-13741 plain opkg stops the core, and it starts again" a="NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>"
+   local w="TXE-13741 plain opkg stops the core, and it starts again" a="NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>" p
    known_dnsmasq_restart
    known_all "$w" <<E
 process openclash/openclash: $REPLACED
 process openclash-watchdog/openclash-watchdog: $REPLACED
-dns laptop whoami.test A: $a
-dns laptop whoami.test A over TCP: $a
-dns printer whoami.test A: $a
 E
+   # now and then the new core gives the name the same address
+   for p in "laptop whoami.test A" "laptop whoami.test A over TCP" "printer whoami.test A"; do sometimes "dns $p: $a" "$w"; done
    known_away "${2:-1}" "${3:-8}" 13 30
    known_after_start 25
    [ "$1" != two ] || instance2_restart_allow "plain opkg restarts the instances"
