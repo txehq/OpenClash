@@ -82,10 +82,11 @@ affected: their connections are never offloaded.
 - **A core made without its firewall mark is not held back by any rule.** The router knows what a core sends by `routing-mark` alone. The test's first cores
   had none, and engineers reached a container and the other office through them. The daemon sets the mark and checks it in the running core (TXE-13759); this check will
   show whether it always does.
-- **Open: at a `network restart` a last answer for an engineer can leave through the WAN.** In 4 of 22 runs (`eng-net-restart`, `eng-i2-net-restart`) one TCP packet for one engineer or for both went to the provider, with the engineer's
-  private address as its destination. The restart deletes their interface and the policy rules that forbid their network any other way, and the core's answer to an open connection then
-  follows the default route. Our table lets it pass (`oifgroup != GROUP accept` in the chain `output` of `office/internal/backend/router/table.go`). No connection comes of it, and the exit stays hidden; but it is a
-  packet past the core, so the check stays red when it happens. A rule before that one, which drops what goes to engineers' networks by another interface, would close it.
+- **At a `network restart` answers for an engineer could leave through the WAN. Repaired** (TXE-13749, pull request 28). In 4 of 22 runs (`eng-net-restart`, `eng-i2-net-restart`) one TCP packet for one engineer
+  or for both went to the provider, with the engineer's private address as its destination. While an engineer's interface is down and still has its address, their core can answer, and without the engineer's own
+  route the way is the default route; the policy rules do not hold that back. Answers of office services could leave the same way. Now the router drops what goes to engineers' networks by any other interface.
+  With that, 22 runs of the two steps had no such packet, and in 3 of them the counter shows that the new rule dropped one. In two of the 22 a single question to an engineer's exit, two minutes after the
+  restart, was not answered. The constant probes of both engineers had no gap then, the new rules had dropped nothing, and it was seen before them too; the cause is not known.
 - **After a restart of the office's dnsmasq an engineer's DHCP server is not heard when it is asked directly.** Both listen on port 67, and what a device sends to the
   router's address goes to whoever opened the port last. A device renews that way after half of its hour and gets no answer; at 52 minutes it asks everybody, gets
   the same address and goes on. So nobody notices, unless the device sleeps through the last 7 minutes. Stopping or removing an OpenClash instance restarts that dnsmasq.
@@ -94,11 +95,14 @@ affected: their connections are never offloaded.
 
 ### Found in OpenClash's package
 
-- **Open: `opkg install --force-reinstall` can lose all settings when `opkg` alone is killed at one moment.** The `postrm` looks for a running `opkg` to tell a reinstall from a removal. Is `opkg`
-  killed just as the `postrm` begins, it finds none, takes it for a removal, and deletes the settings of every instance and the copy in `/etc/openclash.keep` that was made for this case.
-  It happened by itself in 1 of 17 runs of `plain-reinstall`; `plain-reinstall-postrm` brings that moment about, and there 3 of 3 runs lost them. The moment is short, and the helper
-  does not use this way. Until it is repaired: no `--force-reinstall` with plain `opkg`, and a backup first. The `postrm` could leave everything alone whenever a complete copy made by the `prerm`
-  (`/etc/openclash.keep/plain` and `complete`) is there.
+- **`opkg install --force-reinstall` could lose all settings when `opkg` alone was killed at one moment. Repaired** (TXE-13744). The `postrm` looked for a running `opkg` to tell a reinstall from a
+  removal. With `opkg` killed just as the `postrm` began it found none, and deleted the settings of every instance and the copy in `/etc/openclash.keep` that was made for this case.
+  It happened by itself in 1 of 17 runs of `plain-reinstall`, and in each run where that moment was brought about. Now the `postrm` trusts the note of the `prerm`, and what puts everything back
+  waits for scripts that outlive their `opkg`. `plain-reinstall-postrm`, `reinstall-cut-scripts` and `reinstall-cut-files` kill `opkg` at ten moments; `remove-after-cut` shows that a removal
+  still takes everything, with such a note left from before. The release v0.48.002_p1 has none of this:
+  there `--force-reinstall` is a removal, with the settings only in `/tmp` meanwhile.
+- **Open, small: after `opkg remove luci-app-openclash` the helper does not bring back profiles and cores.** It uses the settings and lists that the removal left in `/tmp`; a plain `opkg install` brings back
+  all of it, until the router restarts.
 
 **Seen once, cause unknown:** in 1 of 17 runs of `eng-i2-wan-away` the open connection over the VPN stood still for 6.8 s, from the moment the WAN was back. Nothing else paused then.
 
@@ -118,7 +122,7 @@ With instance 2 its clients are away for longer than those of instance 1, up to 
 
 It is no small thing, with stock the same. Everybody is without the network for 2 to 3 s, and the firewall is made anew two or three times, so existing clients are past Clash for two or three times 7 to 9 s within
 half a minute. **It also deletes every policy rule that others made**, such as a VPN's and Tailscale's: their networks cannot be reached until those programs are started again. Engineers' networks
-are gone until they are made again. Nothing that an engineer sends leaves meanwhile; [one answer to them can](#found-beside-engineers).
+are gone until they are made again. Nothing of theirs leaves meanwhile.
 
 ### Firmware upgrade
 
@@ -187,7 +191,7 @@ those marked 31 run again beside 31. "By hand": with the real networks, and core
 | a core at its memory limit * | nothing | the same | done by hand, then cores |
 | daemon killed, alone and during each operation | nothing | who is online stays so | cores |
 | `fw4 reload`, `firewall restart`, `network reload` * | as with stock | nothing | done |
-| `network restart` * | as with stock | nothing leaves; networks come back by themselves. **Open fault:** [one packet](#found-beside-engineers) | done by hand; by themselves: cores (needs the daemon) |
+| `network restart` * | as with stock | nothing leaves; networks come back by themselves. | done by hand; by themselves: cores (needs the daemon) |
 | a VPN with WireGuard reconnects, or takes all traffic for a while * | as with stock | the VPN stays shut to them; their exit stays their own, open connections end once when the way changes | done |
 | instance 2 or 9 added and removed * | nothing | nothing | done |
 | a firmware upgrade that keeps settings * | as with stock | nothing leaves; networks come back when the packages are there | done by hand, then cores |

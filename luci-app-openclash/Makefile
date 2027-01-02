@@ -191,6 +191,9 @@ define Package/$(PKG_NAME)/prerm
 #! /bin/sh
 	# as in the preinst
 	for p in $$(pidof opkg); do tr '\0' '\n' < /proc/$$p/cmdline 2>/dev/null | grep -q '^--force[-_]reinstall$$' && [ ! -f /etc/openclash.legacy/complete ] && PKG_UPGRADE=1; done
+	# /etc/openclash.keep/plain is the note for the postrm that this is no removal. One that an earlier install
+	# left, which was cut short, is not true for a removal. In doubt, without an opkg, it stays
+	[ "$$PKG_UPGRADE" = 1 ] || ! pidof opkg >/dev/null || rm -f /etc/openclash.keep/plain
 	# TXE-13744: an upgrade with plain opkg keeps the settings on the disk, and postrm deletes
 	# nothing. Without room for that it is refused
 	if [ "$$PKG_UPGRADE" = 1 ] && [ -f /usr/share/openclash/openclash_hot_install.sh ]; then
@@ -235,6 +238,9 @@ define Package/$(PKG_NAME)/postrm
 	for p in $$(pidof opkg); do tr '\0' '\n' < /proc/$$p/cmdline 2>/dev/null | grep -q '^--force[-_]reinstall$$' && [ ! -f /etc/openclash.legacy/complete ] && PKG_UPGRADE=1; done
 	# TXE-13744: an upgrade: uci-defaults of the new version puts the settings back
 	[ "$$PKG_UPGRADE" = 1 ] && [ -f /etc/openclash.keep/complete ] && exit 0
+	# the same when that opkg has been killed meanwhile, and cannot be seen above: the prerm has noted it, and
+	# the guard puts everything back
+	[ -f /etc/openclash.keep/plain ] && [ -f /etc/openclash.keep/complete ] && exit 0
 	rm -rf /etc/openclash.keep /etc/uci-defaults/00_openclash_keep /etc/openclash.legacy.old
 	# the only copy of the settings, when a reinstall is to finish an upgrade that was cut short
 	[ ! -f /etc/openclash.legacy/complete ] || echo "luci-app-openclash: the settings from before an unfinished upgrade stay in /etc/openclash.legacy" >&2
