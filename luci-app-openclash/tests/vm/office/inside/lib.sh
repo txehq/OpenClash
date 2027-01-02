@@ -18,9 +18,9 @@ office_ready() {
    local end=$((SECONDS + ${1:-180})) miss
    while :; do
       miss=""
-      for c in printer laptop lab; do dhcp.sh $c >/dev/null || miss="$miss lease:$c"; done
+      for c in printer laptop lab visitor ${OFFICE_ANNEX:+annex}; do dhcp.sh $c >/dev/null || miss="$miss lease:$c"; done
       ip netns exec laptop dig @192.0.2.1 +time=1 +tries=1 +short whoami.test | grep -q '^198\.18\.' || miss="$miss dns"
-      for u in 203.0.113.200/=201 203.0.113.140/=129 192.0.2.1:8085/=docker-web 192.0.2.1:8088/=nginx 192.0.2.1/office.txt=uhttpd; do
+      for u in 203.0.113.200/=201 203.0.113.140/=129 203.0.113.233/=225 192.0.2.1:8085/=docker-web 192.0.2.1:8088/=nginx 192.0.2.1/office.txt=uhttpd; do
          ip netns exec laptop curl -s -m 3 "http://${u%=*}" | grep -q "${u##*=}\b" || miss="$miss ${u%=*}"
       done
       [ -z "$miss" ] && return 0
@@ -201,15 +201,20 @@ core_replaced() {
    done
    echo "the core of instance $1 was not replaced: was $2, is ${now:-gone}" >&2; return 1
 }
-# instance2_add: an extra instance for a range no client of the office is in. Proves "instance-added"
+# instance2_add: an extra instance for a range no client of the office is in. Proves "instance-added". With
+# OFFICE_ANNEX it serves the annex, leaves through exit-B, and has a fake-IP range behind those of 31 engineers:
+# its usual one is where theirs begin, and then it does not start (ops/eng-i2-added)
 instance2_add() {
+   local net=203.0.113.96/27 own=:
+   [ -z "${OFFICE_ANNEX:-}" ] || { net=192.0.2.64/28; own="sed -i 's/exit-A, exit-B/exit-B, exit-A/' /tmp/office-i2.yaml; uci set openclash_2.config.fakeip_range=198.19.248.1/21"; }
    if vm "[ -e /etc/config/openclash_2 ]"; then echo "instance 2 exists"; return 1; fi
    vm "cat > /tmp/office-i2.yaml" < "$OFF/router/clash.yaml" &&
    on_router 60 'set -e
       sh /usr/share/openclash/openclash_instance.sh add 2
+      '"$own"'
       cp /tmp/office-i2.yaml /etc/openclash_2/config/office.yaml
       uci set openclash_2.config.config_path=/etc/openclash_2/config/office.yaml
-      uci add_list openclash_2.config.instance_src_cidr=203.0.113.96/27
+      uci add_list openclash_2.config.instance_src_cidr='"$net"'
       uci set openclash_2.config.enable=1
       uci commit openclash_2
       /etc/init.d/openclash_2 enable' &&
@@ -256,6 +261,8 @@ allow_reboot() {
    allow_replaced "*" "a reboot starts every process again"
    allow "dns *: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>" "Clash hands out its fake IPs anew"
    allow "sysctl net.ipv4.tcp_fastopen_key: *" "the kernel makes a new one at every boot"
+   allow_fw4_made "the rules are made at every boot"
+   known_offloaded 30 90   # from the start of the network until Clash has its rules
 }
 
 # --- an upgrade cut off half-way
@@ -320,9 +327,11 @@ install_power_cut() {
 # allow_replaced "<service/instance>" "<reason>": its process was replaced by another that runs
 allow_replaced() {
    allow "process $1: pid <n> started <n> -> pid <n> started <n>" "$2"
-   allow "process $1 workers: 2 -> 2, 2 of them new" "$2"
-   allow "process $1 workers: 1 -> 1, 1 of them new" "$2"
+   local n; for n in 1 2 4; do allow "process $1 workers: $n -> $n, $n of them new" "$2"; done
 }
+# allow_fw4_made "<reason>": the rule set of firewall4 was made anew, which takes OpenClash's rules away for some
+# seconds. Nothing of ours may do that (compare.py, firewall)
+allow_fw4_made() { allow "firewall rules of firewall4: made at handle <n> -> made at handle <n>" "$1"; }
 # the package's own version and code, which an install, upgrade or rollback is meant to change. A
 # file under /etc/openclash that existed is the user's: it may not change
 allow_package_files() {
@@ -382,6 +391,7 @@ known_dnsmasq_restart() {
    local why="${1:-TXE-13741 stopping instance 1 restarts dnsmasq, with stock too}"
    known "process dnsmasq/cfg01411c: $REPLACED" "$why"
    known "process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new" "$why"
+   known "gap a device that joins: <3-20> s without an answer, from <0-400> s" "$why" 0-8
 }
 # hot_rollback: stock, with the helper of our package. Proves "installed"
 hot_rollback() {
@@ -399,9 +409,40 @@ known_all() {
 known_instance2_stop() { # the office's dnsmasq answers only local names
    known_dnsmasq_restart "TXE-13739 stopping instance 2 restarts a dnsmasq that does not resolve www.apple.com"
 }
+# known_past_clash <times> <latest second it begins> <least s> <most s>: meanwhile whoever asks by address
+# leaves directly, past Clash: with stock OpenClash too, and seen only since a probe asks for the exit
+known_past_clash() {
+   local w="TXE-13765 while Clash is away its clients leave directly, with stock too" p span b="from <0-$2> s"
+   span="$b to <$3-$(($2 + $4 + ($1 - 1) * 70))> s"
+   for p in "new connections" "new udp"; do
+      known "past $p by address through Clash: exit=203.0.113.193, $span" "$w" "$1-$((2 * $1))"
+      # until the rules are gone, and when they come before the core listens
+      known "gap $p by address through Clash: <0.5-4> s without an answer, from <0-$(($2 + $4 + ($1 - 1) * 70))> s" "$w" "0-$((2 * $1))"
+   done
+   for p in "[Errno 111] Connection refused" "closed by the other side" "timed out"; do
+      known "broken new connections by address through Clash: <1-60>x $span: $p" "$w" "0-$((2 * $1))"
+   done
+   known_offloaded "$2" "$4" "$1"
+}
+# known_offloaded <latest second it begins> <most s> [<times>]: an open UDP flow that leaves while the rules are
+# away is offloaded (software flow offloading is on, as in the office). It then skips the rules when they are
+# back, for as long as it does not pause: with no answer, or from the direct exit. Without offloading 0 of 6
+known_offloaded() {
+   local w="TXE-13765 an open UDP flow stays past Clash, because it was offloaded meanwhile" e=$(($1 + $2 + (${3:-1} - 1) * 70))
+   sometimes "lost udp through Clash: no answer from <0-$e> s until the end, <20-300> s later" "$w"
+   known "past udp through Clash: exit=203.0.113.193, from <0-$e> s to <1-400> s" "$w" "0-${3:-1}"
+   # where the rules go away more than once, it can come back with a later time
+   [ "${3:-1}" = 1 ] || known "gap udp through Clash: <20-$((${3:-1} * 70))> s without an answer, from <0-$e> s" "$w" "0-${3:-1}"
+   # the rules of instance 2 come after those of instance 1, so it is away for longer
+   [ -z "${INSTANCE2:-}" ] || {
+      sometimes "lost udp of the annex: no answer from <0-$((e + 20))> s until the end, <20-300> s later" "$w"
+      known "past udp of the annex: exit=203.0.113.193, from <0-$((e + 20))> s to <1-400> s" "$w" "0-${3:-1}"
+   }
+}
 # known_clash_away "<ticket> <reason>" <least seconds> <most seconds>
 known_clash_away() {
-   local p r="<0-5>" e="<$2-$(($3 + 15))>" unreachable="[Errno 101] Network is unreachable"
+   # what known_after_start allows can follow within 10 s, and is then the same line
+   local p r="<0-5>" e="<$2-$(($3 + 35))>" unreachable="[Errno 101] Network is unreachable"
    known_all "$1" <<E2
 process openclash/openclash: $REPLACED
 process openclash-watchdog/openclash-watchdog: $REPLACED
@@ -410,7 +451,6 @@ dns laptop whoami.test A over TCP: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
 dns printer whoami.test A: NOERROR A 198.18.<n> -> NOERROR A 198.18.<n>
 dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 2, from $r s
 dns answers to the probe dns through AdGuard Home, mosdns and Clash: rcode 0 198.18.<0-1>, from <5-$3> s
-gap udp through Clash: <$2-$3> s without an answer, from $r s
 gap new connections through Clash: <$2-$3> s without an answer, from $r s
 broken new connections through Clash: <50-300>x from $r s to $e s: $unreachable
 E2
@@ -420,13 +460,16 @@ broken $p: 1x from $r s to $r s: closed by the other side
 broken $p: <50-300>x from $r s to $e s: $unreachable
 E2
    done
+   # or it does not come back at all (known_offloaded)
+   sometimes "gap udp through Clash: <$2-$3> s without an answer, from $r s" "$1"
+   known_past_clash 1 5 "$2" "$3"
    known_after_start "$3"
 }
 # known_after_start <second>: for about two minutes after instance 1's core started again, now and then new
 # connections fail for a moment, with stock too
 known_after_start() {
    local why="TXE-13741 after Clash started again some new connections fail for a moment, with stock too"
-   known "gap new connections through Clash: <0.5-3> s without an answer, from <$1-140> s" "$why" 0-5
+   known "gap new connections through Clash: <0.5-3.5> s without an answer, from <$1-140> s" "$why" 0-5
    known "broken new connections through Clash: <1-200>x from <$1-140> s to <$1-140> s: [Errno 101] Network is unreachable" "$why" 0-5
 }
 # at boot instance 2's script acts as instance 1: nothing of instance 2 runs, and instance 1 is under

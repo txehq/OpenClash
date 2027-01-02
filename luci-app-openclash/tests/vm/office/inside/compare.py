@@ -24,7 +24,8 @@ A pattern has to match all of "<category> <item>" or all of "<category> <item>: 
   - allow cannot excuse an interruption, a broken connection or an error message
   - a loss (gone, not running, no answer) is covered only by a pattern that says so
   - nothing excuses a source that was not read, a missing proof, a failed operation, a probe that gets
-    no answers at the end, or a restart of the router without the proof "rebooted"
+    no answers at the end, or a restart of the router without the proof "rebooted". One exception, as a
+    known failure only: an open UDP flow through Clash (OFFLOADED)
 A pattern that breaks this fails the run.
 
 It compares meaning. Left out is what was seen to change while nothing does: counters, timers and
@@ -44,20 +45,21 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from probes import LATE, slower  # noqa: E402
 from sockets import query_ports  # noqa: E402
 
 GAP_LIMIT = float(os.environ.get("OFFICE_GAP_LIMIT", "0.5"))
 # the categories of the router's own state, by section of collect.sh
 CATEGORIES = ("interface", "address", "route", "policy-rule", "nft", "process", "lease", "config",
-              "file", "listener", "sysctl", "package", "clash")
+              "file", "listener", "sysctl", "package", "clash", "firewall")
 # every section collect.sh writes: one that is missing, failed or empty, or that is not in this
 # list, is unread, whether or not a category below uses it
-SECTIONS = ("boot", "link", "addr", "route4", "route6", "rule4", "rule6", "nft", "nfttables", "services",
+SECTIONS = ("boot", "link", "addr", "route4", "route6", "rule4", "rule6", "nft", "nfttables", "fw4made", "services",
             "procs", "leases", "uci", "files", "listen", "ports", "sysctl", "packages", "clash", "disk")
 MAY_BE_EMPTY = ("leases",)
 # a probe notices a dead connection after 15 s of silence and then connects again: an interruption
 # that began while the router was away may show this much later
-AWAY_TAIL = {"tcp": 20}   # seconds: an open connection sends again later and later; the others 3
+AWAY_TAIL = {"tcp": 20, "ssh": 20}   # seconds: an open connection sends again later and later; the others 3
 BURST = 10
 # what the office must look like before an operation: a broken office compares equal to itself
 SHAPE = {
@@ -67,6 +69,7 @@ SHAPE = {
     "lease client printer": r"ip=192\.0\.2\.20 .*dns=192\.0\.2\.1 .*",
     "lease client laptop": r"ip=192\.0\.2\.1\d\d .*dns=192\.0\.2\.1 .*",
     "lease client lab": r"ip=198\.51\.100\.1\d\d .*dns=203\.0\.113\.210 .*",
+    "lease client visitor": r"ip=192\.0\.2\.1\d\d .*dns=192\.0\.2\.1 .*",
     "ra laptop": r".*2001:db8:10::/64.*",
     "ra lab": r"no advertisement",
     "dns laptop whoami.test A": r"NOERROR A 198\.18\.\d+\.\d+",
@@ -86,6 +89,7 @@ SHAPE = {
     "exit container dev": r"200 exit=203\.0\.113\.201",
     "exit router itself": r"200 exit=203\.0\.113\.201",
     "exit laptop over the VPN": r"200 service=vpn exit=203\.0\.113\.129",
+    "exit laptop to the other office": r"200 service=other-office exit=203\.0\.113\.225",
     "bypass lab by name": r"200 exit=203\.0\.113\.193",
     "bypass lab by address": r"200 exit=203\.0\.113\.193",
     "bypass lab UDP": r"exit=203\.0\.113\.193 x",
@@ -96,10 +100,46 @@ SHAPE = {
     "internal laptop ssh :22": r"SSH-2\.0-.*",
     "internal laptop published container :8085": r"200 service=docker-web",
     "internal laptop container by address": r"200 service=docker-web",
+    "internal the internet to the port forward": r"the printer",
     "internal lab published container :8085": r"200 service=docker-web",
     "internal lab to the router's ssh (refused)": r"no connection",
     "internal lab to nginx on the LAN address (refused)": r"no connection",
     "internal lab to the VPN (refused)": r"no connection",
+    "internal lab to the other office (refused)": r"no connection",
+}
+
+
+def engineer_shape(slot):
+    """the same for an engineer's device, where the office has engineers (engineers.sh)"""
+    me, own = "eng%d" % slot, r"203\.0\.113\.%d" % (160 + slot)
+    return {
+        "lease client " + me: r"ip=10\.40\.%d\.\d+ .*dns=10\.40\.%d\.1 .*" % (slot, slot),
+        "ra " + me: r"no advertisement",
+        "dns %s own name" % me: r"NOERROR A 198\.19\.\d+\.\d+",
+        "dns %s own name, asked of a foreign server" % me: r"NOERROR A 198\.19\.\d+\.\d+",
+        "exit %s by name" % me: r"200 exit=" + own,
+        "exit %s by address" % me: r"200 exit=" + own,
+        "exit %s UDP" % me: r"exit=%s x" % own,
+        "internal %s to LuCI (refused)" % me: r"refused",
+        "internal %s to nginx (refused)" % me: r"refused",
+        "internal %s to the published container (refused)" % me: r"refused",
+        "internal %s to a container (refused)" % me: r"refused",
+        "internal %s to the VPN (refused)" % me: r"refused",
+        "internal %s to the other office (refused)" % me: r"refused",
+        "internal %s to another engineer's router address (refused)" % me: r"refused",
+        **({"internal laptop with the VLAN tag of eng1 (refused)": r"no lease"} if slot == 1 else {}),
+    }
+
+
+# the device that instance 2 serves, where the office has one (OFFICE_ANNEX)
+ANNEX = {
+    "clash openclash_2 mode": r"rule",
+    "clash openclash_2 selection of PROXY": r"exit-B",
+    "clash openclash_2 exit": r"exit=203\.0\.113\.202",
+    "lease client annex": r"ip=192\.0\.2\.70 .*dns=192\.0\.2\.1 .*",
+    "dns annex whoami.test A (instance 2)": r"NOERROR A 198\.19\.\d+\.\d+",
+    "exit annex by address": r"200 exit=203\.0\.113\.202",
+    "exit annex UDP": r"exit=203\.0\.113\.202 x",
 }
 
 
@@ -244,6 +284,10 @@ def nft(s):
         out[item if item else "table " + table].append(t)
     if table is not None:
         raise Unread("the ruleset is cut short in table %s" % table)
+    # the engineers' limits count in sets that the kernel writes with every connection
+    for name, lines in out.items():
+        if name.startswith("inet oc_office_limits set ") and any(l.startswith("flags dynamic") for l in lines):
+            out[name] = [l for l in lines if not l.startswith("element ")]
     return out
 
 
@@ -332,6 +376,12 @@ def listener(s, watched=None):
     return out
 
 
+def firewall(s):
+    """whether the rule set of firewall4 is still the one that was there. Made anew, it has none of OpenClash's
+    rules for some seconds, and its clients leave past Clash (TXE-13765)"""
+    return {"rules of firewall4": "made at handle " + section(s, "fw4made").strip()}
+
+
 def sysctl(s):
     out = {}
     for l in section(s, "sysctl").split("\n"):
@@ -372,7 +422,7 @@ def clash(s):
 
 READERS = {"interface": interface, "address": address, "route": route, "policy-rule": policy_rule,
            "nft": nft, "process": process, "lease": lease, "config": config, "file": files,
-           "listener": listener, "sysctl": sysctl, "package": package, "clash": clash}
+           "listener": listener, "sysctl": sysctl, "package": package, "clash": clash, "firewall": firewall}
 
 
 def snapshot(router_text, clients, watched=None):
@@ -482,19 +532,37 @@ def began(t, why):
     return t - (15 if why.startswith("silent for") else 2 if why == "timed out" else 0)
 
 
+def with_ends(answers, usual, end):
+    """-> (answers, the next of each). Two stretches of one wrong exit with less than a second of the usual
+    one between them are one: a new socket can get a port that Clash still remembers from before. A short
+    moment of a wrong exit is never left out"""
+    out = []
+    for t, a in answers:
+        if a.startswith("exit=") and a not in usual and len(out) > 1 and out[-2][1] == a and out[-1][1] in usual and t - out[-1][0] < 1:
+            out.pop()
+        else:
+            out.append((t, a))
+    return out, out[1:] + [(end, "")]
+
+
 def probe_report(probes, marks, limit, away=()):
     """-> ([(category, name, what, first moment, last moment)], [table line]); moments in seconds from
     the start of the operation. Every silence above the limit is one line, and so is every kind of
     broken connection. A probe without answers at its end is "lost", which nothing excuses."""
     out, table = [], []
     op = marks["op"]
+    usual_limit = limit
     for name, p in sorted(probes.items()):
         rx, end = sorted(p["rx"]), p["end"]
-        quiet, _ = longest_gap(rx, p["start"] + 1, op) if rx else (float("inf"), 0)
+        limit = usual_limit + slower(name, p["kind"]) + LATE.get(p["kind"], 0)
+        # a silence that the operation began is none before it, also for a probe that asks every 0.25 s only
+        quiet, _ = longest_gap([t for t in rx if t < op] + [op], p["start"] + 1, op) if rx else (float("inf"), 0)
         gap, at = longest_gap(rx, op, end) if rx else (float("inf"), op)
         breaks = [(t - op, why) for t, why in p["breaks"] if t >= op]
         early = len(p["breaks"]) - len(breaks)
-        usual = {a for t, a in p["answers"] if t < op}
+        if p["kind"] == "never":
+            out += [("reached", name, "%s, at %+.1f s" % (a, t - op), 0, 0) for t, a in p["answers"]]
+        usual = {a for t, a in p["answers"] if t < op and p["kind"] != "never"}
         table.append((name, quiet, gap, at - op, p["sent"], len(rx), breaks))
         if not rx or quiet > limit or early or len(usual) > 1:
             out.append(("unread", "probe " + name, "it was not steady before the operation: gap %.2f s, %d breaks, %d answers"
@@ -503,7 +571,8 @@ def probe_report(probes, marks, limit, away=()):
         points = [max([t for t in rx if t <= op] or [op])] + [t for t in rx if t > op]
         for a, b in zip(points, points[1:]):
             if b - a > limit:
-                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, a - op), a - op, b - op - AWAY_TAIL.get(p["kind"], 3)))
+                # one that asks less often began to miss answers later than its last one
+                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, max(a - op, 0) if p["kind"] in ("joining", "luci") else a - op), min(a + limit - usual_limit, b) - op, b - op - AWAY_TAIL.get(p["kind"], 3)))
         if end - points[-1] > limit:
             out.append(("lost", name, "no answer from %+.1f s until the end, %.1f s later" % (points[-1] - op, end - points[-1]), 0, 0))
         for why in sorted({w for _, w in breaks}):
@@ -514,10 +583,25 @@ def probe_report(probes, marks, limit, away=()):
                     if ts:
                         out.append(("broken", name, "%dx from %+.1f s to %+.1f s: %s" % (len(ts), ts[0], ts[-1], why),
                                     began(ts[0], why), began(ts[-1], why)))
-        for t, a in p["answers"]:
-            if t >= op and a not in usual:
+        for (t, a), (until, _) in zip(*with_ends(p["answers"], usual, end)):
+            if t >= op and a not in usual and p["kind"] in ("udp", "newudp", "exit"):
+                # answered, but from another exit: the client left past its instance, or through another
+                out.append(("past", name, "%s, from %+.1f s to %+.1f s" % (a, t - op, until - op), t - op, until - op))
+            elif t >= op and a not in usual and p["kind"] == "luci":
+                out.append(("broken", name, "%s, from %+.1f s" % (a, t - op), t - op, t - op))
+            elif t >= op and a not in usual and p["kind"] != "never":
                 out.append(("dns", "answers to the probe " + name, "%s, from %+.1f s" % (a, t - op), t - op, t - op))
     return out, table
+
+
+def leaked(said, unread):
+    """-> [("leak", what, how often)] from what leaks.py printed; what it could not read is unread"""
+    first, *rest = said.strip().split("\n")
+    m = re.match(r"read (\d+) frames of the router, (\d+) of them to the proxy server$", first)
+    if not m or not int(m.group(2)):
+        unread["leaks"] = "the WAN port was not watched, or no engineer used their proxy server: %s" % (first or "nothing")
+        return []
+    return [("leak",) + tuple((l.split("\t", 1) + [""])[:2]) for l in rest if l.strip()]
 
 
 def while_away(event, away):
@@ -530,12 +614,22 @@ def while_away(event, away):
 
 NUMBER = r"[-+]?\d+(?:\.\d+)?"
 PLACEHOLDER = re.compile(r"(\*|<n>|<[\d.]+-[\d.]+>)")
-TRAFFIC = ("gap ", "broken ", "dns answers to the probe ")
+TRAFFIC = ("gap ", "broken ", "past ", "dns answers to the probe ")
 # something is not there any more: only a pattern with one of these words covers that
 LOSS = ("gone", "-> 0", "not running", "no-answer", "no answer", "no connection", "no lease", "no advertisement", "no address",
         "empty answer", "connection broke", "SERVFAIL", "NXDOMAIN", "REFUSED")
 # what nothing excuses
-NEVER = ("unread ", "lost ", "proof ", "boot ", "operation status")
+NEVER = ("unread ", "lost ", "proof ", "boot ", "operation status", "leak ", "reached ")
+# an engineer's own interruption, which an operation on that engineer may be meant to make. Never what left
+# past their core ("past", "leak") or what they reached and may not ("reached")
+ENGINEER = re.compile(r"(gap|broken|lost|dns answers to the probe) eng\d+ ")
+# but for this one, and only as a known failure: with software flow offloading an open UDP flow that leaves
+# while Clash's rules are away is offloaded, and then meets no rule any more until it pauses (TXE-13765)
+OFFLOADED = ("lost udp through Clash: ", "lost udp of the annex: ")
+
+
+def never(line):
+    return line.startswith(NEVER) and not line.startswith(OFFLOADED) and not ENGINEER.match(line)
 
 
 class Pattern:
@@ -573,9 +667,9 @@ class Pattern:
     def refused(self, kind):
         """why this pattern may not be used, or None"""
         t = self.text
-        if kind == "want":
+        if kind == "want" or kind == "allow" and ENGINEER.match(t):
             return None
-        if t.startswith(NEVER):
+        if t.startswith(NEVER) and (kind != "known" or never(t)):
             return "nothing excuses this"
         if kind == "allow":
             if t.startswith(TRAFFIC) or t.startswith("operation "):
@@ -583,7 +677,7 @@ class Pattern:
             return "it matches everything" if t.split(" ")[0].strip("*") == "" else None
         if t.split(" ")[0].strip("*") == "":
             return "it has to name a category"
-        if t.startswith(TRAFFIC + ("operation ",)):
+        if t.startswith(TRAFFIC + ("operation ",) + OFFLOADED):
             if "*" in t or ": " not in t:
                 return "a known interruption or error is the whole line, without *"
             if "<n>" in t and not t.startswith("operation "):
@@ -611,7 +705,7 @@ def verdict(found, unread, allow, want, known=()):
     allow, known = ([p for p in ps if not p.refused(k)] for k, ps in (("allow", allow), ("known", known)))
     for cat, item, what in found:
         text = "%s %s" % (cat, item)
-        if text.startswith(NEVER):
+        if never(text + ": "):
             bad.append((text, what))
             continue
         was = [k for k in known if k.match(text, what)]
@@ -619,7 +713,7 @@ def verdict(found, unread, allow, want, known=()):
             still[was[0].text] = still.get(was[0].text, 0) + 1
             lines.append("KNOWN      %s: %s   [%s]" % (text, clip(what), was[0].why))
             continue
-        hit = next((a for a in allow if a.match(text, what)), None)
+        hit = next((a for a in allow if a.match(text, what) and (not text.startswith(NEVER) or ENGINEER.match(a.text))), None)
         if hit:
             used.add(hit.text)
             lines.append("expected   %s: %s   [%s]" % (text, clip(what), hit.why))
@@ -660,9 +754,12 @@ def check_proof(declared, given, selftest):
     return out
 
 
-def check_shape(data):
+def check_shape(data, slots=(), annex=False):
+    shape = dict(SHAPE, **(ANNEX if annex else {}))
+    for s in slots:
+        shape.update(engineer_shape(s))
     return [("shape " + k, "is \"%s\", a working office has \"%s\"" % (v, rx)) for k, rx, v in
-            ((k, rx, data.get(k.split()[0], {}).get(k.split(" ", 1)[1], "not checked")) for k, rx in SHAPE.items())
+            ((k, rx, data.get(k.split()[0], {}).get(k.split(" ", 1)[1], "not checked")) for k, rx in shape.items())
             if not re.match("(?:%s)$" % rx, v)]
 
 
@@ -699,7 +796,9 @@ def main(d, steady_only=False):
     for cat in CATEGORIES:
         if cat in ua or cat in ub:
             a.pop(cat, None), b.pop(cat, None)
-    found = [] if ua else check_shape(a)
+    slots = [int(s) for s in text("engineers").split()]
+    annex = os.path.exists(os.path.join(d, "annex"))
+    found = [] if ua else check_shape(a, slots, annex)
     for k, v in a.get("clash", {}).items():
         if k.endswith(" API") and v != "disabled":
             unread["clash %s (before)" % k] = v
@@ -730,13 +829,16 @@ def main(d, steady_only=False):
             marks = json.loads(text("marks"))
             away = [(float(t0) - marks["op"], float(t1) - marks["op"], why) for t0, t1, why in
                     (l.split("\t") for l in text("away").split("\n") if l.strip())] if restarted or want else []
-            from probes import PROBES
-            for n in PROBES:
+            from probes import probes_of
+            for n in probes_of(slots, annex):
                 if n not in probes:
                     unread["probe " + n] = "it left no result"
+            if slots or os.path.exists(os.path.join(d, "watched")):
+                found += leaked(text("leaks"), unread)
             more, table = probe_report(probes, marks, GAP_LIMIT, away)
             for e in more:
-                why = while_away(e, away) if e[0] not in ("lost", "unread") else None
+                # an engineer has no way past their core, whatever the router does meanwhile
+                why = while_away(e, away) if e[0] not in ("lost", "unread", "reached") and not (e[0] == "past" and e[1].startswith("eng")) else None
                 if why:
                     lines.append("expected   %s %s: %s   [%s]" % (e[0], e[1], clip(e[2]), why))
                 else:

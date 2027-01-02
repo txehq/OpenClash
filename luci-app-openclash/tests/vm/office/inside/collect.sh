@@ -45,6 +45,8 @@ clash_api() { # selection and mode of every instance, from the core's own API
    done
    [ "$n" = 1 ] || echo "no-instance"
 }
+# firewall4's own first rule has another handle after every reload of its rule set
+fw4made() { nft -a list chain inet fw4 input | sed -n 's/.*comment "!fw4: Handle inbound flows" # handle \([0-9]*\)$/\1/p'; }
 route6() { ip -j -6 route show table all; }
 sysctls() { # an unset stable_secret cannot be read; any other error is one
    local o; o=$(sysctl -a 2>&1)
@@ -61,6 +63,7 @@ sec rule4 ip -j -4 rule show
 sec rule6 ip -j -6 rule show
 sec nft nft list ruleset
 sec nfttables nft -a list tables
+sec fw4made fw4made
 sec services ubus call service list
 sec procs procs
 sec leases cat /tmp/dhcp.leases

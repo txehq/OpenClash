@@ -90,7 +90,8 @@ snapshot /work/before
 
 echo "== install"
 vm "opkg install /tmp/office.ipk" > /work/install.log 2>&1; rc=$?
-check "the package installs" [ "$rc" = 0 ]
+installs() { [ "$rc" = 0 ] || { cat /work/install.log; return 1; }; }
+check "the package installs" installs
 sleep 3
 snapshot /work/installed
 check "installing changes nothing but its own files and user" only_ours /work/before /work/installed

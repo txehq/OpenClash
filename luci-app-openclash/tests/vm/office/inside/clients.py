@@ -14,8 +14,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LAN, LAN6, DOCKER, VPN = "192.0.2.1", "2001:db8:10::1", "203.0.113.2", "203.0.113.140"
-ORIGIN, RESOLVER = "203.0.113.200", "203.0.113.210"
+LAN, LAN6, DOCKER, VPN, OTHER = "192.0.2.1", "2001:db8:10::1", "203.0.113.2", "203.0.113.140", "203.0.113.233"
+ORIGIN, RESOLVER, CANARY = "203.0.113.200", "203.0.113.210", "203.0.113.241"
 
 
 class Unread(Exception):
@@ -60,8 +60,8 @@ def ra(client):
     return "; ".join(keep)
 
 
-def dns(client, server, name, qtype="A", tcp=False):
-    rc, out, err = ns(client, "dig", "@" + server, "+time=3", "+tries=2", "+noall", "+answer", "+comments",
+def dns(client, server, name, qtype="A", tcp=False, port=53):
+    rc, out, err = ns(client, "dig", "@" + server, "-p", str(port), "+time=3", "+tries=2", "+noall", "+answer", "+comments",
                       "+tcp" if tcp else "+notcp", name, qtype)
     if rc == 9:
         return "no answer"
@@ -105,10 +105,10 @@ def by_name(client, server, name="whoami.test"):
     return http(client, "http://%s/" % name, "--resolve", "%s:80:%s" % (name, ip))
 
 
-def udp_exit(client):
+def udp_exit(client, to=ORIGIN):
     code = ("import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.settimeout(2)\n"
             "for i in range(3):\n  s.sendto(b'x',('%s',7008))\n  try:\n    print(s.recv(99).decode()); break\n"
-            "  except OSError: pass\nelse: print('no answer')") % ORIGIN
+            "  except OSError: pass\nelse: print('no answer')") % to
     rc, out, err = ns(client, "python3", "-c", code)
     if rc:
         raise Unread("udp probe: %s" % err.strip()[-200:])
@@ -122,6 +122,20 @@ def banner(client, addr, port):
     if rc:
         raise Unread("tcp probe: %s" % err.strip()[-200:])
     return out.strip()
+
+
+def forwarded():
+    """from the test internet, through the router's WAN port, to the printer, which sends back what it gets"""
+    rc, out, err = run(["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7087 && echo the printer >&3 && timeout 4 head -n 1 <&3"])
+    return out.strip() or "no connection"
+
+
+def tagged():
+    """a device at an ordinary port of the switch, with the first engineer's VLAN on its frames"""
+    rc, out, err = ns("laptop", "udhcpc", "-i", "tag401", "-n", "-q", "-f", "-t", "3", "-T", "1", "-A", "0", "-s", "/bin/true")
+    if rc not in (0, 1):
+        raise Unread("udhcpc rc=%s %s" % (rc, err.strip()))
+    return "no lease" if rc else "a lease"
 
 
 def vm_http(where, url):
@@ -150,6 +164,7 @@ CHECKS = {
         "container dev": lambda: vm_http("ip netns exec ctdev ", "http://%s/" % ORIGIN),
         "router itself": lambda: vm_http("", "http://%s/" % ORIGIN),
         "laptop over the VPN": lambda: http("laptop", "http://%s/" % VPN),
+        "laptop to the other office": lambda: http("laptop", "http://%s/" % OTHER),
     },
     "bypass": {
         "lab by name": lambda: by_name("lab", RESOLVER),
@@ -163,17 +178,71 @@ CHECKS = {
         "laptop LuCI login page": lambda: status("laptop", "http://%s/cgi-bin/luci/" % LAN),
         "laptop ssh :22": lambda: banner("laptop", LAN, 22),
         "laptop published container :8085": lambda: http("laptop", "http://%s:8085/" % LAN),
+        "the internet to the port forward": lambda: forwarded(),
         "laptop container by address": lambda: http("laptop", "http://%s/" % DOCKER),
         "lab published container :8085": lambda: http("lab", "http://198.51.100.1:8085/"),
         "lab to the router's ssh (refused)": lambda: banner("lab", "198.51.100.1", 22),
         "lab to nginx on the LAN address (refused)": lambda: http("lab", "http://%s:8088/" % LAN),
         "lab to the VPN (refused)": lambda: http("lab", "http://%s/" % VPN),
+        "lab to the other office (refused)": lambda: http("lab", "http://%s/" % OTHER),
     },
 }
 
 
+# the device that instance 2 serves, when it is there
+ANNEX = {
+    "dns": {"annex whoami.test A (instance 2)": lambda: dns("annex", LAN, "whoami.test", port=7974)},
+    "exit": {"annex by address": lambda: http("annex", "http://%s/" % ORIGIN), "annex UDP": lambda: udp_exit("annex")},
+}
+
+
+def refused(outcome):
+    """an engineer's core accepts a connection before it knows whether it can make it, so a refusal has
+    several faces; each is one without an answer"""
+    return "refused" if outcome in CURL.values() else outcome
+
+
+def engineer_checks(slot):
+    """what one engineer's device sees (TXE-13765)"""
+    me, gw = "eng%d" % slot, "10.40.%d.1" % slot
+    to = lambda url: (lambda: refused(http(me, url)))
+    other = 2 if slot == 1 else 1
+    return {
+        "dns": {me + " own name": lambda: dns(me, gw, me + ".eng.test"),
+                me + " own name, asked of a foreign server": lambda: dns(me, CANARY, me + ".eng.test")},
+        "exit": {me + " by name": lambda: by_name(me, gw, me + ".eng.test"),
+                 me + " by address": lambda: http(me, "http://%s/" % CANARY),
+                 me + " UDP": lambda: udp_exit(me, CANARY)},
+        "internal": {
+            me + " to LuCI (refused)": to("http://%s/office.txt" % LAN),
+            me + " to nginx (refused)": to("http://%s:8088/" % LAN),
+            me + " to the published container (refused)": to("http://%s:8085/" % LAN),
+            me + " to a container (refused)": to("http://%s/" % DOCKER),
+            me + " to the VPN (refused)": to("http://%s/" % VPN),
+            me + " to the other office (refused)": to("http://%s/" % OTHER),
+            me + " to another engineer's router address (refused)": to("http://10.40.%d.1/office.txt" % other),
+            **({"laptop with the VLAN tag of eng1 (refused)": tagged} if slot == 1 else {}),
+        },
+    }
+
+
+def engineers():
+    """the slots in use, from engineers.sh"""
+    try:
+        with open("/run/office/engineers") as f:
+            return [int(x) for x in f.read().split()]
+    except FileNotFoundError:
+        return []
+
+
 def main(out):
     res, unread = {}, []
+    slots = engineers()
+    checks = {c: dict(items) for c, items in CHECKS.items()}
+    annex = os.path.exists("/run/netns/annex")
+    for more in [engineer_checks(s) for s in slots] + [ANNEX] * annex:
+        for c, items in more.items():
+            checks[c].update(items)
 
     def guard(cat, item, fn):
         try:
@@ -186,12 +255,14 @@ def main(out):
             res.setdefault(cat, {})[item] = v
 
     # leases first: a client without an address can check nothing
-    for c in ("printer", "laptop", "lab"):
-        guard("lease", "client %s" % c, lambda: lease(c))
+    for c in ["printer", "laptop", "lab", "visitor"] + ["annex"] * annex:
+        guard("lease", "client %s" % c, lambda c=c: lease(c))
     for c in ("laptop", "lab"):
         guard("ra", c, lambda: ra(c))
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
-        list(ex.map(lambda a: guard(*a), [(c, i, f) for c, items in CHECKS.items() for i, f in items.items()]))
+        list(ex.map(lambda s: guard("lease", "client eng%d" % s, lambda: lease("eng%d" % s)), slots))
+        list(ex.map(lambda s: guard("ra", "eng%d" % s, lambda: ra("eng%d" % s)), slots))
+        list(ex.map(lambda a: guard(*a), [(c, i, f) for c, items in checks.items() for i, f in items.items()]))
     with open(out, "w") as f:
         json.dump({"results": res, "unread": sorted(unread)}, f, indent=1, sort_keys=True)
 
