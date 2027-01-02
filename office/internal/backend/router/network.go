@@ -65,7 +65,7 @@ type Network struct {
 	ProcDir   string // /proc/sys/net
 
 	run  func(ctx context.Context, stdin, name string, args ...string) ([]byte, error)
-	end  func(ctx context.Context, which func(flow) bool) error
+	end  func(ctx context.Context, how func(flow) ending) error
 	turn chan struct{} // one change at a time; never taken by the gate
 
 	office []string // the allow-list as set elements, for a table that has to be made again
@@ -501,7 +501,7 @@ func (n *Network) Remove(ctx context.Context, a alloc) error {
 		return err
 	}
 	if !theirs { // then this network was never made, and the connections are not an engineer's
-		if err := n.end(ctx, func(f flow) bool { return a.CIDR.Contains(f.src) }); err != nil {
+		if err := n.end(ctx, allGone(func(f flow) bool { return a.CIDR.Contains(f.src) })); err != nil {
 			return err
 		}
 	}
@@ -632,7 +632,7 @@ func (n *Network) Off(ctx context.Context) error {
 		}
 	}
 	if nets := prefixes(sets["cidrs"]); len(nets) > 0 {
-		if err := n.end(ctx, func(f flow) bool { return inAny(nets, f.src) }); err != nil {
+		if err := n.end(ctx, allGone(func(f flow) bool { return inAny(nets, f.src) })); err != nil {
 			return err
 		}
 	}
@@ -697,6 +697,9 @@ func prefixes(list []string) (out []netip.Prefix) {
 func inAny(nets []netip.Prefix, a netip.Addr) bool {
 	return slices.ContainsFunc(nets, func(p netip.Prefix) bool { return p.Contains(a) })
 }
+
+// settle is more than a packet needs on its way through the kernel.
+const settle = 50 * time.Millisecond
 
 // SetOfficeAccess implements backend.Network.
 func (n *Network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule) error {
@@ -767,13 +770,31 @@ func (n *Network) SetOfficeAccess(ctx context.Context, list []backend.AccessRule
 		nets := prefixes(sets["cidrs"])
 		// TCP that was not redirected to the core can only be an office connection, whatever its
 		// address. UDP to the core looks the same as UDP to an office service, so only what was on
-		// the list is ended. The first time everything is: the core's UDP goes on by itself.
-		if err := n.end(ctx, func(f flow) bool {
+		// the list is ended. The first time everything is. The core's UDP goes on by itself: its next packet
+		// makes the same connection again, so these end once. A packet that the old rules let through may not
+		// be in the kernel's list yet. That takes it microseconds.
+		select {
+		case <-time.After(settle):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := n.end(ctx, func(f flow) ending {
 			name := map[int]string{6: "tcp", 17: "udp"}[f.proto]
 			service := fmt.Sprintf("%s . %s . %d", f.dst, name, f.dstPort)
-			return inAny(nets, f.src) && (slices.Contains(joining, service) ||
-				!inAny(nets, f.dst) && f.to == f.dst && f.port == f.dstPort &&
-					!slices.Contains(want, service) && (name == "tcp" || !n.swept || n.dropped[service]))
+			switch {
+			case !inAny(nets, f.src):
+			case slices.Contains(joining, service):
+				if f.dstPort == 53 { // DNS goes to the core, whatever the list says
+					return once
+				}
+				return gone
+			case inAny(nets, f.dst) || f.to != f.dst || f.port != f.dstPort || slices.Contains(want, service):
+			case name == "tcp":
+				return gone
+			case !n.swept || n.dropped[service]:
+				return once
+			}
+			return keep
 		}); err != nil {
 			return err
 		}
@@ -1571,9 +1592,9 @@ func (n *Network) ensureElements(ctx context.Context, a alloc) error {
 	// a network that was not there begins closed, whatever a removal that was cut off left, and
 	// without old connections to office services, as in SetOfficeAccess
 	if !slices.ContainsFunc(sets["src"], func(e string) bool { return belongs(a, "src", e) }) {
-		if err := n.end(ctx, func(f flow) bool {
+		if err := n.end(ctx, allGone(func(f flow) bool {
 			return a.CIDR.Contains(f.src) && slices.Contains(sets["office"], fmt.Sprintf("%s . %s . %d", f.dst, map[int]string{6: "tcp", 17: "udp"}[f.proto], f.dstPort))
-		}); err != nil {
+		})); err != nil {
 			return err
 		}
 		for _, gate := range []string{"open", "portal"} {
