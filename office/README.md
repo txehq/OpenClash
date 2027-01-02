@@ -140,6 +140,7 @@ port outside the router, not from what the client sees.
 | beside-instance-1 | instance 1 stopped, as a catch-all and as the router's own proxy; strict source checks |
 | reboot | from the first packet after a reboot, without a daemon |
 | gateway-address | an engineer's gateway address from the LAN, WAN, VPN, a container network and another engineer; what a core may reach |
+| gone | the interfaces go down or away during open connections, the policy rules too: no answer to an engineer leaves by the WAN, and the connections go on afterwards |
 | gate | closing ends open connections of that engineer only, offloaded ones too; a command that hangs; no table |
 | router | existing clients and services, refusals, DHCP, portal, removal |
 | limits-long | not in the list that runs by itself: the new TCP connections a second that a table carries for five minutes (`RATE`, `TABLE`) |
