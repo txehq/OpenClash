@@ -391,6 +391,7 @@ known_dnsmasq_restart() {
    local why="${1:-TXE-13741 stopping instance 1 restarts dnsmasq, with stock too}"
    known "process dnsmasq/cfg01411c: $REPLACED" "$why"
    known "process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new" "$why"
+   known "gap a device that joins: <3-14> s without an answer, from <0-400> s" "$why" 0-4
 }
 # hot_rollback: stock, with the helper of our package. Proves "installed"
 hot_rollback() {
@@ -432,6 +433,11 @@ known_offloaded() {
    known "past udp through Clash: exit=203.0.113.193, from <0-$e> s to <1-400> s" "$w" "0-${3:-1}"
    # where the rules go away more than once, it can come back with a later time
    [ "${3:-1}" = 1 ] || known "gap udp through Clash: <20-$((${3:-1} * 70))> s without an answer, from <0-$e> s" "$w" "0-${3:-1}"
+   # the rules of instance 2 come after those of instance 1, so it is away for longer
+   [ -z "${INSTANCE2:-}" ] || {
+      sometimes "lost udp of the annex: no answer from <0-$((e + 20))> s until the end, <20-300> s later" "$w"
+      known "past udp of the annex: exit=203.0.113.193, from <0-$((e + 20))> s to <1-400> s" "$w" "0-${3:-1}"
+   }
 }
 # known_clash_away "<ticket> <reason>" <least seconds> <most seconds>
 known_clash_away() {

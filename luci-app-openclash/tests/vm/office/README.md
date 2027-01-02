@@ -30,12 +30,14 @@ Every address is a documentation range and every name ends in `.test`.
 |---|---|
 | router | OpenWrt 24.10.3 x86_64, firewall4, stock luci-app-openclash 0.48.002 |
 | LAN | `br-lan` 192.0.2.1/24; clients `laptop` (dynamic lease) and `printer` (static lease 192.0.2.20); router advertisements for 2001:db8:10::/64, Clash's IPv6 off |
+| devices that come | `visitor` starts from nothing every 3 s, as a device that joins does; `annex` is there with instance 2 and is its client |
 | lab | VLAN 20 on the LAN bridge, 198.51.100.1/24; client `lab`, past Clash (`lan_ac_black_ips`), its DNS is the test internet's |
 | DNS of the LAN | AdGuard Home :53, then mosdns 127.0.0.1:5335, then Clash :7874 (fake-IP); `office.test` goes from AdGuard Home to dnsmasq :5453. No cache on the way |
 | Clash | instance 1, catch-all, group PROXY with exit-A (selected) and exit-B |
 | containers | `docker0` 203.0.113.0/27 and `br-dev0` 203.0.113.32/27 (unknown to netifd), nftables table `ip docker`, ports 8085 and 8086 published |
 | VPN | `vpn0`, mark 0x2000, policy rules 1000 and 1010, route table 200, nftables table `inet office_vpn` |
 | another office | `tailscale0`, as Tailscale makes it: policy rules 5210 to 5270, route table 52, its chains. 203.0.113.232/29 is behind it; the LAN gets there, the lab does not |
+| port forward | port 7087 of the WAN goes to a service of the printer |
 | WAN | three DNS servers of the provider, 203.0.113.210 to .212, the last with a route of its own. Software flow offloading is on |
 | services on the router | nginx :8088, uhttpd and LuCI :80 |
 | test internet | `inside/world.py`: 203.0.113.200 answers with the address it was asked from: .201 exit-A, .202 exit-B, .193 directly. The container has no default route, so nothing leaves it |
@@ -61,6 +63,7 @@ without encryption; the WAN is a plain Ethernet port, not PPPoE over a VLAN; and
 | config, file | every uci option, the sha256 of every other file in `/etc` |
 | listener, sysctl, package, clash | listening sockets, network sysctls, installed packages, each instance's mode and group selection |
 | gap, broken | the long-lived traffic |
+| firewall | whether firewall4 made its rules anew, which takes OpenClash's rules away for some seconds (`allow_fw4_made "<reason>"`) |
 | past | the exit that each answer to the UDP probes and to the new connections by address names: another one than before, and when |
 | leak, reached | only beside engineers ([below](#beside-engineers)) |
 
@@ -87,7 +90,7 @@ Seven more things fail it, and nothing can excuse them:
 
 ## Long-lived traffic
 
-Seventeen probes ask every 50 ms, from 15 s before the operation until 65 s after it (OpenClash's watchdog
+Twenty probes ask, most every 50 ms, from 15 s before the operation until 65 s after it (OpenClash's watchdog
 acts every 60 s; 20 s for a self-test): TCP, UDP, DNS,
 HTTP and new connections, through Clash, past Clash, to a container, over the VPN, to the other office and to the
 router (`inside/probes.py`). For each, the report gives the longest time without an answer, when it
@@ -113,7 +116,7 @@ the DNS chain of the LAN for no more than 0.20 s (about 200 runs of the first tw
 The operations `eng-*` and `life` run with engineers of `openclash-office` in the same office (TXE-13765,
 [the plan](../../../../docs/office-system-test.md)). `router/engineers.sh` makes them: the real networks, by `netctl` in the state
 directory (`go build -o "$OCVM_DIR/netctl" ./tests/vm/netctl` in `office/`), and instances 11 and up as their cores until the daemon makes those. `office-package` needs the built package as
-`office.ipk` there, and `eng31-*` need `OC_VM_MEM=4096 OC_VM_CPUS=4`. Each
+`office.ipk` there, and so do `office-on` and `office-upgrade`; `eng31-*` and `load-*` need `OC_VM_MEM=4096 OC_VM_CPUS=4`. Each
 has a device of its own, `eng1` and on, on VLAN 401 and up, and a profile that sends everything internal out directly, so
 that only the router keeps the core away from it.
 
@@ -127,7 +130,8 @@ Everything above holds for the office as before. In addition:
 Nothing excuses `leak`, `reached` or an engineer's `past`, a reboot neither. What an operation does to one engineer's own
 traffic can be allowed: `engineer_notices <slot> "<reason>"`.
 
-An operation says `ENGINEERS=<n>` when they are there in both snapshots, and `DEVICES=<n>` when they come and go in between.
+An operation says `ENGINEERS=<n>` when they are there in both snapshots, and `DEVICES=<n>` when they come and go in between. `INSTANCE2=1` adds
+instance 2 with a client of its own, and `WATCHED=0` leaves the capture out. `load-0`, `load-2` and `load-31` measure (`router/load.sh`): the numbers are in `load.txt` of the run.
 
 ## Adding an operation
 
@@ -192,7 +196,7 @@ often (once without a count). **When it is gone the run fails** (`GONE`) until t
   - For a command that is known to end with an error, put `reports` in front of it:
     `reports on_router 60 "..."`. Its status and last line are then `operation reported: rc=1: <line>`, which has to be a
     known failure. A timeout never is.
-  - Of all losses only `lost udp through Clash` may be known: an open UDP flow that left while Clash's rules were away was
+  - Of all losses only `lost udp through Clash` and `lost udp of the annex` may be known: an open UDP flow that left while Clash's rules were away was
     offloaded, and skips them from then on.
   - `sometimes` is the same for one exact line that does not appear in every run (0-1).
 

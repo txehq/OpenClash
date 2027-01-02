@@ -25,7 +25,7 @@ A pattern has to match all of "<category> <item>" or all of "<category> <item>: 
   - a loss (gone, not running, no answer) is covered only by a pattern that says so
   - nothing excuses a source that was not read, a missing proof, a failed operation, a probe that gets
     no answers at the end, or a restart of the router without the proof "rebooted". One exception, as a
-    known failure only: the open UDP flow through Clash (OFFLOADED)
+    known failure only: an open UDP flow through Clash (OFFLOADED)
 A pattern that breaks this fails the run.
 
 It compares meaning. Left out is what was seen to change while nothing does: counters, timers and
@@ -572,7 +572,7 @@ def probe_report(probes, marks, limit, away=()):
         for a, b in zip(points, points[1:]):
             if b - a > limit:
                 # one that asks less often began to miss answers later than its last one
-                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, a - op), min(a + limit - usual_limit, b) - op, b - op - AWAY_TAIL.get(p["kind"], 3)))
+                out.append(("gap", name, "%.2f s without an answer, from %+.1f s" % (b - a, max(a - op, 0) if p["kind"] == "joining" else a - op), min(a + limit - usual_limit, b) - op, b - op - AWAY_TAIL.get(p["kind"], 3)))
         if end - points[-1] > limit:
             out.append(("lost", name, "no answer from %+.1f s until the end, %.1f s later" % (points[-1] - op, end - points[-1]), 0, 0))
         for why in sorted({w for _, w in breaks}):
@@ -625,7 +625,7 @@ NEVER = ("unread ", "lost ", "proof ", "boot ", "operation status", "leak ", "re
 ENGINEER = re.compile(r"(gap|broken|lost|dns answers to the probe) eng\d+ ")
 # but for this one, and only as a known failure: with software flow offloading an open UDP flow that leaves
 # while Clash's rules are away is offloaded, and then meets no rule any more until it pauses (TXE-13765)
-OFFLOADED = "lost udp through Clash: "
+OFFLOADED = ("lost udp through Clash: ", "lost udp of the annex: ")
 
 
 def never(line):
@@ -677,7 +677,7 @@ class Pattern:
             return "it matches everything" if t.split(" ")[0].strip("*") == "" else None
         if t.split(" ")[0].strip("*") == "":
             return "it has to name a category"
-        if t.startswith(TRAFFIC + ("operation ", OFFLOADED)):
+        if t.startswith(TRAFFIC + ("operation ",) + OFFLOADED):
             if "*" in t or ": " not in t:
                 return "a known interruption or error is the whole line, without *"
             if "<n>" in t and not t.startswith("operation "):

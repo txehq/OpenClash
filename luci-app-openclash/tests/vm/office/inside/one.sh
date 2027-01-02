@@ -25,14 +25,14 @@ run() { ( set -e; "$1" ); }
 
 echo "== $NAME: the office, freshly booted"
 # an operation beside engineers says ENGINEERS=<n> (router/engineers.sh); then the WAN port is watched. One in which
-# they only come and go says DEVICES=<n>: then their devices are there, but no snapshot and no probe asks for them
+# they only come and go says DEVICES=<n>: then their devices are there, but no snapshot and no probe asks for them.
+# WATCHED=0: one that measures (router/load.sh), and writing down every frame would cost more than what is measured
 export OFFICE_ENGINEERS=${ENGINEERS:-${DEVICES:-0}}
 CLIENTS=(laptop printer lab visitor internet)
 # INSTANCE2=1: instance 2 is there too, with a device of its own (router/engineers.sh)
 if [ -n "${INSTANCE2:-}" ]; then export OFFICE_ANNEX=1; : > "$OUT/annex"; CLIENTS+=(annex); fi
 if [ "$OFFICE_ENGINEERS" -gt 0 ]; then
-   export OC_VM_WANDUMP=/work/wan; rm -f /work/wan.*.pcap
-   : > "$OUT/watched"
+   if [ "${WATCHED:-1}" = 1 ]; then export OC_VM_WANDUMP=/work/wan; rm -f /work/wan.*.pcap; : > "$OUT/watched"; fi
    seq 1 "${ENGINEERS:-0}" > "$OUT/engineers"
    for s in $(seq 1 "${ENGINEERS:-0}"); do CLIENTS+=("eng$s"); done
 fi
@@ -80,7 +80,7 @@ for i in $(seq 1 40); do [ "$(ls "$OUT"/probes/*.json 2>/dev/null | wc -l)" = "$
 echo "== after"
 snapshot.sh "$OUT/after"
 sockets.py "$OUT/after" || echo "sockets.py failed"
-[ "$OFFICE_ENGINEERS" = 0 ] || { leaks.py "$w0" /work/wan.*.pcap > "$OUT/leaks"; head -n 1 "$OUT/leaks"; }
+[ ! -f "$OUT/watched" ] || { leaks.py "$w0" /work/wan.*.pcap > "$OUT/leaks"; head -n 1 "$OUT/leaks"; }
 vm "logread" > "$OUT/logread.txt" 2>/dev/null
 cp "$IMG.console" "$OUT/console.txt" 2>/dev/null
 grep -a "Kernel panic" "$OUT/console.txt" | sed 's/^/console: /'

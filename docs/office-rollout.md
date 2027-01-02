@@ -60,7 +60,7 @@ Everything here only reads. Write the answers down; each has a reason to stop.
 | `/tmp` and memory | `df -k /tmp; free -m` | below [what is needed](#memory) |
 | connection table | `cat /proc/sys/net/netfilter/nf_conntrack_max /proc/sys/net/netfilter/nf_conntrack_count` at a busy hour | see [below](#the-connection-table) |
 | DNS servers of the cores | see [below](#dns-servers-of-the-cores) | no server that the cores can reach |
-| other OpenClash instances | `ls /etc/config/openclash*` | instances 2 to 9 take room from the fake-IP range: with any of them, 31 engineers need a second range |
+| other OpenClash instances | `ls /etc/config/openclash*` | instances 2 to 9 take room from the fake-IP range: with any of them, 31 engineers need a second range. One that is added **later** needs a fake-IP range of its own, outside 198.19.0.0/16, or it is refused [VM]. And: [who reloads the firewall](office-system-test.md#who-reloads-the-firewall) |
 | ways to other offices (a VPN such as Tailscale) | `ip rule; ip route show table all \| grep -v '^default'` | the other side uses 10.40.0.0/16. Otherwise nothing: its policy rules may stay, and a network it has a route for is refused to engineers by itself |
 | offloading | `uci show firewall \| grep flow_offloading` | never: engineers are not offloaded. Note it, for step 3 |
 | VPN that takes all traffic | `ip route show table all` | many routes that together cover everything: no core would get out |
@@ -198,6 +198,7 @@ pidof clash                              # the same numbers
   reload of it is due; do that in a quiet moment. It closes the open connections to nginx.
 - **Stop** when `--check` or the install prints `refused, nothing was changed`. It says what is missing. Don't use
   `--without-rollback` for the first upgrade; free some space instead.
+- **No step of this plan reloads the firewall** [VM]: not this one, not step 4, not an engineer set up or removed. Only an instance from 2 to 9, added or removed, does, at the next "Save & Apply" in LuCI.
 - **If it is cut short:** do nothing for a minute. The version that was there comes back by itself, after a power cut with the
   next boot [VM: 30 installs killed at different moments, all 30 came back].
 - **Check:** the round; `opkg list-installed | grep openclash`; LuCI shows the same settings and the same choice of node.
@@ -235,6 +236,7 @@ oc-office preflight --offline
   A line with `"note": true` is only a remark. Change the numbers now: some cannot be changed once somebody is set up. The round.
 - **Back:** `opkg remove openclash-office`. The router is as before, down to the last rule [VM]. Never add `--autoremove`: other programs, OpenClash
   too, may use the same kernel modules.
+- **Never `opkg install --force-reinstall` for this package**, from now on: for opkg that is a removal, and with it goes [everything of the engineers](#what-removing-takes-with-it) [VM]. A plain `opkg install` of a newer version keeps it all.
 
 ## 5. One switch port for the test engineer
 
@@ -262,7 +264,7 @@ depends on the test. Their subscription link is a spare one with its own exit ad
 | exit address, in a browser and with UDP (a call, a speed test) | their own one, not that of the office |
 | IPv6 test page | no IPv6 |
 | LuCI, ssh, the printer, a container, another network, the VPN's far side | none answers |
-| one service on the allow-list, when there is one | answers; its neighbour does not. If it stays shut and the log says "connections could not be ended": an engineer is in a call ([open fault](office-system-test.md#found-beside-engineers)). Suspend, and it goes on |
+| one service on the allow-list, when there is one | answers; its neighbour does not. Also while an engineer is in a call [VM] |
 | the portal | opens, signs in, a personal rule works and can be undone |
 | the test at an ordinary socket from [The switch](#the-switch) | no lease |
 
@@ -281,6 +283,8 @@ depends on the test. Their subscription link is a spare one with its own exit ad
 - **Also true from now on, for the engineer only:** `/etc/init.d/network restart` takes their network away until the
   daemon has made it again; while the firewall is stopped they have no internet, but reach LuCI and ssh on
   10.40.1.1.
+- **`/etc/init.d/network restart` is for emergencies only**, with stock too: everybody is away for 2 to 3 s, then past Clash for about 20 s in all, and the policy rules of VPN programs
+  such as Tailscale are gone until those are restarted [VM].
 - **For everybody else, as before with stock:** each time the firewall is reloaded (any change on a firewall page of LuCI does it) and each time **the WAN
   reconnects**, firewall4 makes its rules anew, and OpenClash adds its own some seconds later. For those 5 to 8 s existing clients leave past Clash with the
   office's own address when they ask by address, and get no new connection when they ask by name; open connections stay [VM]. A UDP flow can stay past Clash
@@ -319,6 +323,15 @@ VLANs on the switch that are in use.
 **Later upgrades:** OpenClash from its update page or with the helper, `openclash-office` with `opkg install`. It keeps the
 state, and who is online stays online [design]. One at a time, one day apart, with the round after each.
 
+**A new firmware** is not an upgrade like these: everybody is away for minutes, and every package is gone. On a router with a large disk partition it is a day of its own, with somebody on site:
+
+1. Engineers off (b below). Then a backup, off the router, and a copy of `/etc/openclash/core`.
+2. `/etc/sysupgrade.conf` names what no package knows: own start scripts, `/etc/sysctl.d/`, settings of programs put in by hand. Note which instances are on.
+3. **The settings have to fit on the boot partition.** `sysupgrade` does not say when they don't, and cuts them off [VM]. Delete the files in `/etc/openclash/core` (what runs goes on), then compare
+   `sysupgrade -b /tmp/b.tgz; ls -l /tmp/b.tgz` with `df -k /boot`. Not clearly smaller: stop.
+4. Use an image with the partition sizes of this router. With the one as published the disk is small again, and the packages do not fit.
+5. After it: the packages, the core back in its place **before** OpenClash is installed, OpenClash, `openclash-office`. Turn on again every instance that was on: the installation turns them all off [VM]. One more reboot, then the round.
+
 ## Going back
 
 From small to large. Take the first line that ends the trouble. No line needs the ones above it, unless it says so.
@@ -329,8 +342,11 @@ From small to large. Take the first line that ends the trouble. No line needs th
 | b | turn off: `uci set oc-office.office.enabled=0; uci commit oc-office; /etc/init.d/oc-office restart` | nothing [VM, with 31 networks; cores made by hand] | all without network | nothing: people, links and choices stay for when it is turned on again [branch] |
 | c | `opkg remove openclash-office` | nothing [VM for the networks] | as b | **everything of the engineers**, see below |
 | d | stock OpenClash with the helper. Needs c, and no instance but the first: `/usr/share/openclash/openclash_instance.sh remove <n>` | open connections to uhttpd and nginx close once [VM] | | the other instances that were removed |
-| e | the backup of step 1: `sysupgrade -r before.tar.gz; reboot` | a reboot (step 3) | as b | every setting changed since step 1. It brings settings back, not packages, **and deletes nothing: what is newer than the backup stays**. Put back while engineers are there, their cores start again with the reboot [VM]. So do b, c and d first |
+| e | **first b and c**, and d where stock is wanted. Then the backup of step 1: `sysupgrade -r before.tar.gz; reboot` | a reboot (step 3) | as c | every setting changed since step 1. **It does not remove engineers, see below** |
 | f | the firmware image, settings from the backup | minutes, and packages are installed anew | as b | as e |
+
+**A backup put back does not remove engineers.** It brings old settings back and deletes nothing: what is newer than the backup stays, packages too. Put back while engineers are there, their
+cores start again with the reboot [VM]. So, in this order: turn off (b); `opkg remove openclash-office` (c); see that `ls /etc/config/openclash*` shows only what was there in step 1; then the backup.
 
 After b and c, set the switch ports and the Wi-Fi name back too: an empty VLAN harms nobody, but a forgotten one
 is open to the next use of the number.
@@ -365,4 +381,4 @@ it does not [VM]. Stock does the same. Go back to stock with the helper (d) inst
 | a WAN that is PPPoE over a VLAN: the VM has a plain Ethernet port. How long existing clients are past Clash after a reconnect there | step 3: pull the WAN cable once, and look at the exit address |
 | does stopping 31 cores at a reboot take as long with the daemon | the system test, once the cores are merged |
 | offloading in the router's network card | the system test covers software offloading; the card itself only step 6 |
-| what 31 engineers cost on this processor | step 8, from 5 on |
+| what 31 engineers cost on this processor | step 8, from 5 on; [in the VM](office-system-test.md#6-numbers-that-are-recorded) about 1 ms more delay for the office |

@@ -3,6 +3,7 @@
 proves upgraded
 allow_replaced "oc-office/*" "the daemon is the new one"
 allow "package openclash-office" "the package itself"
+allow "config oc-office-opkg.*: new: *" "opkg keeps the settings that were changed, and puts the new version's own beside them"
 # the next version: the same package with a higher number
 next_office() {
    local t; t=$(mktemp -d)

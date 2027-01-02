@@ -22,19 +22,26 @@ fw_keep() {
 /etc/init.d/office-vpn
 /etc/init.d/office-tailnet
 /etc/sysctl.d/
-/usr/bin/mosdns
-/usr/bin/office-peer
 /www/office/
 /www/office.txt
 E2
 }
-# fw_flash <image.gz>: proves "flashed"
+# fw_flash <image.gz>: proves "too-big" and "flashed". sysupgrade keeps the settings on the small boot partition and does
+# not say when they do not fit: it cuts them off. OpenClash's core alone is more than that, so the cores are put away, and the
+# office's own programs are not among the settings
+fw_settings() { vm "sysupgrade -b /tmp/b.tgz > /dev/null 2>&1; set -- \$(ls -l /tmp/b.tgz) \$(df -kP /boot | tail -n 1); rm /tmp/b.tgz; echo \$((\$5 / 1024)) \${13}"; }
 fw_flash() {
-   local was now="" i; was=$(boot_id) && put_package "$1" /tmp/fw.img.gz || return 1
+   local now="" i size free
+   read -r size free < <(fw_settings)
+   prove too-big eval "[ $size -gt $free ] && echo 'the settings take $size KiB, the boot partition has $free'"
+   vm "cat /etc/openclash/core/clash_meta" > /work/core && vm "rm -f /etc/openclash*/core/*" && vm "tar -C / -czf - usr/bin/mosdns usr/bin/office-peer" > /work/own.tgz || return 1
+   read -r size free < <(fw_settings); echo "without the cores $size KiB, free $free"; [ "$size" -lt "$free" ] || return 1
+   FW_ON=$(vm "for c in openclash \$(ls /etc/config | grep '^openclash_[0-9]'); do [ \"\$(uci -q get \$c.config.enable)\" != 1 ] || echo \$c; done" | tr '\n' ' ')
+   FW_SINCE=$(mono); FW_WAS=$(boot_id) && put_package "$1" /tmp/fw.img.gz || return 1
    vm "ls -l /usr/bin/lua > /dev/null && setsid sh -c 'sleep 1; sysupgrade /tmp/fw.img.gz > /tmp/fw.log 2>&1' > /dev/null 2>&1 < /dev/null &"
-   for i in $(seq 1 180); do now=$(boot_id 2>/dev/null) && [ -n "$now" ] && [ "$now" != "$was" ] && break; now=""; sleep 1; done
+   for i in $(seq 1 180); do now=$(boot_id 2>/dev/null) && [ -n "$now" ] && [ "$now" != "$FW_WAS" ] && break; now=""; sleep 1; done
    [ -n "$now" ] || { echo "the router did not come back"; vm "cat /tmp/fw.log"; return 1; }
-   prove flashed vm "[ ! -e /usr/share/openclash ] && echo \"boot $was -> $now, \$(opkg list-installed | grep -c .) packages, no OpenClash\""
+   prove flashed vm "[ ! -e /usr/share/openclash ] && echo \"boot $FW_WAS -> $now, \$(opkg list-installed | grep -c .) packages, no OpenClash\""
 }
 # fw_packages <OpenClash's package>: every package again, and what the office started by itself
 fw_packages() {
@@ -42,6 +49,23 @@ fw_packages() {
    vm "mkdir -p /tmp/pkgs"
    for f in $(awk '$3 ~ /^https:\/\/downloads\.openwrt\.org\/.*\.ipk$/ { print $2 }' /src/vm/pins "$OFF/pins"); do vm "cat > /tmp/pkgs/$f" < "/state/dl/$f" || return 1; done
    on_router 200 "opkg remove dnsmasq; opkg install /tmp/pkgs/*.ipk; rc=\$?; rm -r /tmp/pkgs; exit \$rc" || return 1
-   put_package "$1" /tmp/office-pkg.ipk && on_router 200 "opkg install /tmp/office-pkg.ipk; rc=\$?; rm /tmp/office-pkg.ipk
-      for s in adguardhome mosdns nginx office-docker office-vpn office-tailnet openclash; do /etc/init.d/\$s enable; done; exit \$rc"
+   # the core before OpenClash: without it an instance's link to it leads nowhere while the package is installed
+   vm "tar -C / -xzf -" < /work/own.tgz && vm "mkdir -p /etc/openclash/core && cat > /etc/openclash/core/clash_meta && chmod 755 /etc/openclash/core/clash_meta" < /work/core || return 1
+   put_package "$1" /tmp/office-pkg.ipk && on_router 200 "opkg install /tmp/office-pkg.ipk; rc=\$?; rm -f /tmp/office-pkg.ipk /etc/config/*-opkg; exit \$rc" || return 1
+   # an installation on a new firmware turns every instance off
+   on_router 60 "for c in $FW_ON; do [ \"\$(uci get \$c.config.enable)\" = 0 ] && echo \"\$c was turned off\"; uci set \$c.config.enable=1; uci commit \$c; done
+      for s in adguardhome mosdns nginx office-docker office-vpn office-tailnet openclash; do /etc/init.d/\$s enable; done; for s in /etc/init.d/openclash_[1-9]*; do [ ! -e \$s ] || \$s enable; done"
+}
+# fw_reboot: everything starts as at any boot. The office is without its router, or without its programs, since fw_flash
+fw_reboot() {
+   local mid i; mid=$(boot_id) && [ -n "$mid" ] || return 125
+   vm "{ setsid sh -c 'sleep 1; reboot' < /dev/null > /dev/null 2>&1 & echo started; }"
+   for i in $(seq 1 60); do [ "$(boot_id 2>/dev/null)" = "$mid" ] || break; sleep 1; done
+   router_back "$FW_WAS" "$FW_SINCE"
+}
+# what is another after it, all else has to be as it was
+known_firmware() {
+   allow_reboot
+   allow "config *-opkg*: gone (was: *" "the defaults that opkg had put beside changed settings are cleaned up"
+   allow "file /etc/urandom.seed: *" "the firmware makes a new one"
 }

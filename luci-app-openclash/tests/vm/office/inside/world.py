@@ -13,6 +13,9 @@ adds the addresses):
                      203.0.113.(160 + slot)
 A direct connection (past Clash) leaves from 203.0.113.193. The exits connect to 203.0.113.200 and .241
 only, and the container has no default route, so nothing leaves it.
+
+WORLD_WORKERS=<n>: so many processes of it, among which the kernel shares the connections out. One is enough for the
+probes; under load (router/load.sh) one would be slower than the router, and its delay would be measured.
 """
 import os
 import socket
@@ -42,9 +45,27 @@ class Echo(BaseHTTPRequestHandler):
         pass
 
 
+WORKERS = int(os.environ.get("WORLD_WORKERS", "1"))
+
+
+def share(s):
+    if WORKERS > 1:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+
+
+class Web(ThreadingHTTPServer):
+    # the default queue of 5 loses a connection now and then when many new ones come at once
+    request_queue_size = 256
+
+    def server_bind(self):
+        share(self.socket)
+        super().server_bind()
+
+
 def listen(addr, port):
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    share(s)
     s.bind((addr, port))
     s.listen(256)
     return s
@@ -85,6 +106,7 @@ def say_exit(c, peer):
 
 def udp_echo(addr, port):
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    share(u)
     u.bind((addr, port))
     while True:
         d, peer = u.recvfrom(65536)
@@ -109,6 +131,7 @@ def dns_answer(q):
 
 def dns_udp(addr):
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    share(u)
     u.bind((addr, 53))
     while True:
         q, peer = u.recvfrom(4096)
@@ -207,6 +230,9 @@ def socks_udp(c, src):
 
 
 if __name__ == "__main__":
+    for _ in range(WORKERS - 1):
+        if os.fork() == 0:
+            break
     jobs = [(serve, listen("127.0.0.1", 10801), socks, "203.0.113.201"),
             (serve, listen("127.0.0.1", 10802), socks, "203.0.113.202")]
     for n in SLOTS:
@@ -217,7 +243,5 @@ if __name__ == "__main__":
         jobs += [(dns_udp, a), (serve, listen(a, 53), dns_tcp)]
     for fn, *args in jobs:
         threading.Thread(target=fn, args=args, daemon=True).start()
-    # the default queue of 5 loses a connection now and then when many new ones come at once
-    ThreadingHTTPServer.request_queue_size = 256
-    threading.Thread(target=ThreadingHTTPServer((CANARY, 80), Echo).serve_forever, daemon=True).start()
-    ThreadingHTTPServer((ORIGIN, 80), Echo).serve_forever()
+    threading.Thread(target=Web((CANARY, 80), Echo).serve_forever, daemon=True).start()
+    Web((ORIGIN, 80), Echo).serve_forever()

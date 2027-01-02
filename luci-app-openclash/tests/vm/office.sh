@@ -9,8 +9,9 @@
 # --tests runs the tests of the check itself instead, without a VM.
 set -uo pipefail
 . "$(dirname "$0")/common-host.sh"
-# the clients run beside the VM. With 512 MiB for them qemu was killed when the router had used all of its memory once
-OC_VM_ROOM=2048
+# the clients run beside the VM. What a VM writes to its disk counts too: with 512 MiB
+# qemu was killed when the router's disk filled up, with 2 GiB it stood still for 2 s
+OC_VM_ROOM=4096
 PKG=$OCVM_DIR/dl/luci-app-openclash_0.48.002_p1_all.ipk JOBS=8 KEEP=0 OPS=()
 list() { (cd "$VMD/office/ops" && ls ./*.sh | sed 's#^\./##; s#\.sh$##'); }
 while [ $# -gt 0 ]; do

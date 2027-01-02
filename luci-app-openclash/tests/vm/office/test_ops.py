@@ -15,6 +15,7 @@ import test_compare as tc  # noqa: E402
 
 PRELUDE = """
 . %(here)s/inside/lib.sh
+OFF=%(here)s
 OUT=$T IMG=$T/vm.img STOCK=$T/s.ipk PACKAGE=$T/p.ipk RELEASE=$T/p.ipk
 for f in allow want known proves proof away reported; do : > $OUT/$f; done
 mkdir -p $T/bin; printf '#!/bin/sh\\nexec /bin/sleep 0.01\\n' > $T/bin/sleep; chmod +x $T/bin/sleep; PATH=$T/bin:$PATH

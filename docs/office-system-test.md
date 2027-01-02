@@ -42,15 +42,15 @@ In the order in which they matter.
 | 1 | **An existing client that leaves past Clash for a moment.** Who asks by name then gets silence, which the check sees. Who asks by address leaves directly and is answered, which it did not see | two probes open a **new** TCP and UDP flow by address each time, and every answer names its exit. Self-test: Clash's rules taken away for 5 s are found. [What it says about the earlier results](#what-gap-1-says-about-the-earlier-results) | **done** |
 | 2 | **The administrator's own way in.** Only the login page and the ssh banner were read | an open ssh session and a signed-in LuCI session that ask through the whole step; both have to live. Self-test: both are ended | **done** |
 | 3 | **The WAN side.** The office check did not look at it; the engineers' own scenarios do | qemu writes every frame of the WAN port; engineers ask for addresses that nothing else asks for. One packet there that is not their core's fails. Self-test: the router sends one itself | **done** |
-| 4 | WAN reconnect, `network reload`, `fw4 reload`, `firewall restart` with the existing networks beside engineers | four steps, each run on stock too: what stock also does is no fault of ours. Stock itself lets clients past Clash for 5 to 8 s in three of them. Nothing of the engineers leaves | **done**; `network restart` is left |
-| 5 | A new device that joins during a step | a client without a lease asks for one every few seconds | now |
-| 6 | Port forward from the WAN | one in the made-up office, with an open connection through it | now |
-| 7 | Load and time: does the LAN get slower? | delay and throughput of the LAN with 0, 2 and 31 engineers under load; memory, CPU, connection table, disk and `/tmp` noted every 5 s | frame now, numbers cores |
+| 4 | WAN reconnect, `network reload`, `fw4 reload`, `firewall restart` with the existing networks beside engineers | four steps, each run on stock too: what stock also does is no fault of ours. Stock itself lets clients past Clash for 5 to 8 s in three of them. Nothing of the engineers leaves. `network restart` too: [what it does](#network-restart) | **done** |
+| 5 | A new device that joins during a step | a client that starts from nothing every 3 s, in every step: lease, then a local name | **done** |
+| 6 | Port forward from the WAN | one in the made-up office, with an open connection and a new one every 50 ms through it, in every step | **done** |
+| 7 | Load and time: does the LAN get slower? | delay and throughput of the LAN with 0, 2 and 31 engineers under load; memory, CPU, connection table, disk and `/tmp` noted every 5 s. [The numbers so far](#6-numbers-that-are-recorded) | **done** with small profiles; with the real cores again |
 | 8 | What grows slowly: memory, log, `/tmp`, connection table | 31 engineers for eight hours with the hourly work going on; the last hour must look like the second | cores |
-| 9 | A backup of the router put back (`sysupgrade -b`, `-r`), and a firmware upgrade that keeps settings | backup taken, feature used, turned off and removed, backup put back, reboot, compared. Without removing first, the engineers' cores come back with the boot | backup **done**; firmware upgrade now |
+| 9 | A backup of the router put back (`sysupgrade -b`, `-r`), and a firmware upgrade that keeps settings | backup taken, feature used, turned off and removed, backup put back, reboot, compared. Without removing first, the engineers' cores come back with the boot. [What a firmware upgrade needs](#firmware-upgrade) | **done** |
 | 10 | A real container engine, which writes its own rules when it restarts | `dockerd` in the VM, one restart beside engineers. Only if a site runs it | now, optional |
-| 11 | A VPN with encryption that reconnects, one that takes all traffic, one that makes a host route for a DNS server | WireGuard to a far end in the container; its host route must be reported as the reason | now |
-| 12 | Other instances beside engineers: instance 2 with its own clients | instance 2 in the office for every step with engineers | now |
+| 11 | A VPN with encryption that reconnects, one that takes all traffic, one that makes a host route for a DNS server | WireGuard to a far end in the container; its host route is the reason that a core may not ask that server any more, and `ip route show table all match` shows it | **done** |
+| 12 | Other instances beside engineers: instance 2 with its own clients | instance 2, with a client of its own, beside two engineers: do nothing, reboot, upgrade, a core killed, firewall reload, `network restart`, WAN away. And an instance added while engineers are there | **done** |
 | 13 | Sign-in on the portal from an engineer's device, through their own core | the made-up sign-in service behind the made-up internet | cores |
 
 ### What gap 1 says about the earlier results
@@ -74,14 +74,47 @@ affected: their connections are never offloaded.
 
 ### Found beside engineers
 
-- **An office service cannot be allowed while engineers use UDP** (`SetOfficeAccess` in `office/internal/backend/router/network.go`). The first change of the list
+- **An office service could not be allowed while engineers used UDP. Repaired** (TXE-13749, pull request 27); `eng-allow-list` now checks the right behaviour, and fails with the
+  version before. The first change of the list
   after a start ends every UDP flow of every engineer. One that is in use is back at once, so after 20 tries the change ends with "connections could not be ended",
   and the new service stays shut for everybody. With a packet every 5 ms it failed in 6 of 6 tries; on a busy router the light traffic of two test devices was
-  enough, ten tries in a row, in 2 of 3 runs. Nothing leaks. Here it was `netctl`, which is a new start each time; the daemon has it until its first change succeeds. Way
-  round: shut the engineers' networks for the moment of the change.
+  enough, ten tries in a row, in 2 of 3 runs. Nothing leaked.
 - **A core made without its firewall mark is not held back by any rule.** The router knows what a core sends by `routing-mark` alone. The test's first cores
   had none, and engineers reached a container and the other office through them. The daemon sets the mark and checks it in the running core (TXE-13759); this check will
   show whether it always does.
+- **After a restart of the office's dnsmasq an engineer's DHCP server is not heard when it is asked directly.** Both listen on port 67, and what a device sends to the
+  router's address goes to whoever opened the port last. A device renews that way after half of its hour and gets no answer; at 52 minutes it asks everybody, gets
+  the same address and goes on. So nobody notices, unless the device sleeps through the last 7 minutes. Stopping or removing an OpenClash instance restarts that dnsmasq.
+- **Instance 2, added after engineers, is refused:** its usual fake-IP range is inside theirs. The message names both. With a free range (or as instance 9, whose range is free here) it works.
+- **Two instances that start at the same moment** can leave a link `/etc/openclash/core/core` that points to itself (`oc_instance_link_shared`). Nothing uses it.
+
+### Who reloads the firewall
+
+Each time firewall4 makes its rules anew, existing clients are past Clash for 5 to 8 s. The check now sees it in every step. **None of our own steps does it:** not the install with the
+helper, not engineers set up, stopped or removed, not `openclash-office` installed, turned on, off, upgraded or removed, and not "Save & Apply" in LuCI after any of them. It happens when
+
+- **an OpenClash instance from 2 to 9 was added or removed**: it has an entry in the firewall's settings, and the next "Save & Apply" on any page of LuCI reloads the firewall because of
+  it, perhaps days later. Instances from 10 up, the engineers' ones, have none;
+- a network of OpenWrt comes up: the WAN after a reconnect, a WireGuard VPN that is started;
+- somebody changes the firewall, restarts the network or the router.
+
+With instance 2 its clients are away for longer than those of instance 1, up to 16 s: its rules come last.
+
+### `network restart`
+
+It is no small thing, with stock the same. Everybody is without the network for 2 to 3 s, and the firewall is made anew two or three times, so existing clients are past Clash for two or three times 7 to 9 s within
+half a minute. **It also deletes every policy rule that others made**, such as a VPN's and Tailscale's: their networks cannot be reached until those programs are started again. Engineers' networks
+are gone until they are made again, and nothing of theirs leaves meanwhile.
+
+### Firmware upgrade
+
+Every package is gone after it, and only what a package calls a setting stays. Tried with stock and with two engineers who were not turned off. Nothing of theirs left, as without the packages neither their networks nor
+their cores exist. But four things need care, and the first one destroys settings without a word:
+
+- **`sysupgrade` puts the kept settings on the boot partition, and cuts them off when they do not fit.** That partition has 10 MB free, and one OpenClash core takes more. Only without the cores did they fit (4 MB);
+- the image as published has a smaller second partition than a router whose disk was enlarged. Then the whole disk is written anew and has the small size again;
+- own programs, `/etc/sysctl.d` and own scripts are not kept unless `/etc/sysupgrade.conf` names them;
+- an installation of OpenClash on the new firmware **turns every instance off**, stock the same.
 
 **Not possible in the VM:** the switch, the access point and its private passwords, the router's real network
 card and its offloading, its processor, its disk, the real provider, and real proxy servers. These are
@@ -123,33 +156,39 @@ those marked 31 run again beside 31. "By hand": with the real networks, and core
 | do nothing * (31) | nothing | | done |
 | hot install over stock * | nothing | | done |
 | install `openclash-office`, turned off, and remove it * | nothing; only its own files and user are new | nothing runs | done |
-| turn on | nothing; one daemon is new | | now |
-| preflight on a router with a conflict, one for each kind | nothing | refused, with the reason | now |
+| turn on, with nobody set up, and off * | nothing; one daemon is new | | done |
+| preflight on a router with a conflict, one for each kind * | nothing | refused, with the reason | done: 10 conflicts named, 6 networks refused |
 | control instance set up | nothing | | cores |
 | engineer added, first and second * | nothing | own exit, own DNS; no LAN, no router but the portal | done by hand, then cores |
-| 31st engineer added (31) | nothing | the 32nd is refused | now, then cores |
+| 31st engineer added (31) | nothing | the 32nd is refused | cores: the daemon counts them |
 | stop, start * | nothing | no internet; the portal answers | done by hand, then cores |
 | suspend, resume * | nothing | nothing answers; open connections end | done by hand, then cores |
 | reload of one, Reload All (31) | nothing | open connections stay | cores |
 | another link, a broken link, a profile that is refused | nothing | the last good one stays | cores |
 | delete, and the slot given to somebody else * | nothing | nothing of the first one is left | done by hand, then cores |
-| office allow-list changed * | nothing | the address answers, and no other. **Open fault:** the first change after a start is refused while any engineer sends UDP, [see below](#found-beside-engineers) | done, one fault open |
+| office allow-list changed * | nothing | the address answers, and no other, also while an engineer is in a call | done by hand, then cores |
 | company rules, personal rules, undo, a control choice | nothing | the others keep their rules | cores |
 | Wi-Fi password: show, replace, remove | nothing | the step waits for a person | Wi-Fi |
 | a core killed *; a core that hangs * | nothing | no internet, no packet past the core, back by itself | done by hand, then cores |
-| a core at its memory limit | nothing | the same | now, then cores |
+| a core at its memory limit * | nothing | the same | done by hand, then cores |
 | daemon killed, alone and during each operation | nothing | who is online stays so | cores |
 | `fw4 reload`, `firewall restart`, `network reload` * | as with stock | nothing | done |
-| `network restart` | as with stock | networks come back by themselves | cores (needs the daemon) |
+| `network restart` * | as with stock | nothing leaves; networks come back by themselves | done by hand; by themselves: cores (needs the daemon) |
+| a VPN with WireGuard reconnects, or takes all traffic for a while * | as with stock | the VPN stays shut to them; their exit stays their own, open connections end once when the way changes | done |
+| instance 2 or 9 added and removed * | nothing | nothing | done |
+| a firmware upgrade that keeps settings * | as with stock | nothing leaves; networks come back when the packages are there | done by hand, then cores |
+| daemon restarted, `openclash-office` upgraded, **while several engineers send UDP all the time** | nothing | who is online stays so | cores |
 | WAN away and back * | as with stock | open connections freeze, as everybody's do; new ones work | done |
 | reboot * (31) | the reboot, no longer than with stock | nothing leaves before the checks are done | done by hand, then cores |
 | power cut during an operation | as a reboot | goes on or is undone, never half open | cores |
-| disk full, `/tmp` nearly full, memory short | nothing | no operation half done; no packet past the core | now, then cores |
+| disk full and a core killed meanwhile * | nothing | it comes back; no packet past the core | done by hand, then cores |
+| `/tmp` nearly full, memory of the router short | nothing | no operation half done | cores |
 | upgrade of `luci-app-openclash` with the helper beside engineers * | nothing | their connections stay | done |
-| upgrade of `openclash-office`, and one killed half-way | nothing | who is online stays so | now, then cores |
-| install killed at any moment, power cut * | nothing, or the reboot | | done without engineers; now with them |
+| upgrade of `openclash-office` with nobody set up * | nothing | | done |
+| the same with engineers, and one killed half-way | nothing | who is online stays so | cores |
+| install killed at any moment, power cut * | nothing, or the reboot | | done, also beside engineers |
 | **turn off** (31) | nothing | nothing is left running; the people stay stored | done by hand in the one life *, then cores |
-| **remove `openclash-office`** (31) | nothing; the router compares equal to before the install | everything of theirs is erased | now, then cores |
+| **remove `openclash-office`** (31) | nothing; the router compares equal to before the install | everything of theirs is erased | done with nobody set up *, then cores |
 | **back to stock OpenClash with the helper** * | open connections to uhttpd and nginx close once | | done, also after engineers were there |
 | **backup put back** * | a reboot | | done |
 
@@ -178,6 +217,7 @@ table that is too small looks fine for the first 20 s) and with a connection tab
 addresses loses a connection now and then with OpenClash alone too, so each failure is looked at before it counts. Recorded: memory in all and of each core, CPU, delay to the
 first byte (median and 99%), throughput, entries in the connection table, disk and `/tmp`. For each step: how long it took and
 the longest pause of each probe. They go into the rollout plan, each with the run it comes from.
+
 
 ## 7. What "done" needs, and where it comes from
 

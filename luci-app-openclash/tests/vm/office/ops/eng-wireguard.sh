@@ -3,7 +3,10 @@
 ENGINEERS=2
 . "$OFF/router/engineers.sh"; . "$OFF/router/disturb.sh"; . "$OFF/router/wireguard.sh"
 proves down up refused
-known_fw
+known_fw 9
+known_rule_moves
+allow "interface wg0: removed: ifindex=<n>" "the VPN is made anew"; allow "interface wg0: added: ifindex=<n>" "the VPN is made anew"
+allow "listener udp *: new: ?" "WireGuard takes another port"; allow "listener udp *: gone (was: ?)" "WireGuard takes another port"
 prepare() { wg_up && engineers_up && wg_works; }
 op() {
    on_router 60 "ifdown wg0; sleep 5"
