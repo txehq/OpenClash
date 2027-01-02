@@ -57,3 +57,13 @@ known_wan_away() {
    done
    known_past_clash 1 17 2 14
 }
+# twice there is no default route for a moment. Whoever asks just then loses one connection, or waits for its second
+# SYN: in 3 of 10 runs on stock, in 6 of 10 beside engineers, where twice as many ask (2027-01-02)
+known_net_reload() { # <probes of engineers...>
+   local p w="TXE-13765 while the WAN's route changes one connection can fail, with stock too"
+   for p in "tcp past Clash" "tcp through Clash" "tcp of the static lease through Clash" "new connections through Clash" "new connections by address through Clash" "$@"; do
+      known "broken $p: 1x from <0-14> s to <0-14> s: closed by the other side" "$w" 0-2
+      known "broken $p: 1x from <0-14> s to <0-14> s: timed out" "$w" 0-2
+      known "gap $p: <0.5-3> s without an answer, from <0-14> s" "$w" 0-2
+   done
+}

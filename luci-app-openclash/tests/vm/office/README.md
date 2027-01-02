@@ -112,7 +112,8 @@ the DNS chain of the LAN for no more than 0.20 s (about 200 runs of the first tw
 
 The operations `eng-*` and `life` run with engineers of `openclash-office` in the same office (TXE-13765,
 [the plan](../../../../docs/office-system-test.md)). `router/engineers.sh` makes them: the real networks, by `netctl` in the state
-directory (`go build -o "$OCVM_DIR/netctl" ./tests/vm/netctl` in `office/`), and instances 11 and up as their cores until the daemon makes those. Each
+directory (`go build -o "$OCVM_DIR/netctl" ./tests/vm/netctl` in `office/`), and instances 11 and up as their cores until the daemon makes those. `office-package` needs the built package as
+`office.ipk` there, and `eng31-*` need `OC_VM_MEM=4096 OC_VM_CPUS=4`. Each
 has a device of its own, `eng1` and on, on VLAN 401 and up, and a profile that sends everything internal out directly, so
 that only the router keeps the core away from it.
 

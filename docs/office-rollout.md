@@ -207,14 +207,14 @@ pidof clash                              # the same numbers
 
 The next reboot would start the new version anyway, perhaps at a bad moment. Do it now, while somebody is there.
 
-- **Interrupted: everybody.** In the VM everything was away for 20 s, DNS for 27 s, traffic through Clash for 47 to 51 s with two instances
-  (42 s with stock and one). For about two minutes more a new connection may fail for a moment [VM]. All open
+- **Interrupted: everybody.** In the VM everything was away for 20 s, DNS for 27 s, traffic through Clash for 48 to 53 s with two instances
+  (41 to 45 s with stock and one; 12 runs each). For about two minutes more a new connection may fail for a moment [VM]. All open
   connections break. A real router adds the time its firmware needs to start.
-- **For about 15 s of it, existing clients leave past Clash**, with the office's own address: the network is back, and Clash's rules are
-  not yet. Only what asks by address, as names don't resolve yet. Stock does the same at every reboot: 14.4 s, ours 14.7 s [VM, one run each].
-  The same happens before the router goes down: OpenClash stops first, and the network goes on for 8 to 14 s more, with stock 8 s [VM, one run each].
+- **For about 16 s of it, existing clients leave past Clash**, with the office's own address: the network is back, and Clash's rules are
+  not yet. Only what asks by address, as names don't resolve yet. Stock does the same at every reboot, as long [VM].
+  The same happens before the router goes down: OpenClash stops first, and the network goes on for about 14 s more with two instances, 7 s with stock and one [VM].
   Who must never show that address should be told before. It does not hold for engineers: their networks don't exist until their core was checked.
-- **With software flow offloading on** (`uci -q get firewall.@defaults[0].flow_offloading`) a UDP flow that begins or goes on in those 15 s, such as a call, can stay past Clash
+- **With software flow offloading on** (`uci -q get firewall.@defaults[0].flow_offloading`) a UDP flow that begins or goes on in those 16 s, such as a call, can stay past Clash
   until it pauses: an offloaded flow skips the rules that come later. In the VM it lasted 19 s in one run and more than 86 s, until the
   measurement ended, in another; the second was stock [VM]. Ending and starting the call helps.
 - **Check:** the round, and the list of step 1 compared with its first version.
@@ -262,7 +262,7 @@ depends on the test. Their subscription link is a spare one with its own exit ad
 | exit address, in a browser and with UDP (a call, a speed test) | their own one, not that of the office |
 | IPv6 test page | no IPv6 |
 | LuCI, ssh, the printer, a container, another network, the VPN's far side | none answers |
-| one service on the allow-list, when there is one | answers; its neighbour does not |
+| one service on the allow-list, when there is one | answers; its neighbour does not. If it stays shut and the log says "connections could not be ended": an engineer is in a call ([open fault](office-system-test.md#found-beside-engineers)). Suspend, and it goes on |
 | the portal | opens, signs in, a personal rule works and can be undone |
 | the test at an ordinary socket from [The switch](#the-switch) | no lease |
 
@@ -286,9 +286,9 @@ depends on the test. Their subscription link is a spare one with its own exit ad
   office's own address when they ask by address, and get no new connection when they ask by name; open connections stay [VM]. A UDP flow can stay past Clash
   for longer, as in step 3. Engineers are not affected: their rules are in a table of their own, and nothing of theirs left past their core [VM].
   A provider that reconnects every night does this every night.
-- **A reboot takes longer with many engineers.** With 31, the existing clients were without Clash for 56 to 58 s instead of 47 with two. 18 s of it
-  instead of 9 are before the router goes down: the existing core stops first, then the others, and the network still works meanwhile.
-  The engineers were back after 66 s [VM, cores made by hand; again with the daemon].
+- **A reboot takes longer with many engineers.** With 31, the existing clients were without Clash for 56 to 68 s in 8 runs, with two for 45 to 51. 18 to 29 s of it
+  instead of about 10 are before the router goes down: the existing core stops first, then the others, and the network still works meanwhile.
+  The engineers were back after 66 to 81 s, with two of them after 41 to 45 [VM, cores made by hand; again with the daemon].
 - **Check after two days:** the round; memory, disk, `/tmp` and connection table against step 0; `oc-office log`.
 - **Back:** suspend (one person, at once) or turn off.
 
@@ -363,6 +363,6 @@ it does not [VM]. Stock does the same. Go back to stock with the helper (d) inst
 | does a change on the switch or a new Wi-Fi name interrupt others | a trial on a test site |
 | how long the first router needs to boot, and to bring the engineer back | step 3 and step 6 |
 | a WAN that is PPPoE over a VLAN: the VM has a plain Ethernet port. How long existing clients are past Clash after a reconnect there | step 3: pull the WAN cable once, and look at the exit address |
-| does stopping 31 cores at a reboot really cost 18 s with the daemon | the system test, once the cores are merged |
+| does stopping 31 cores at a reboot take as long with the daemon | the system test, once the cores are merged |
 | offloading in the router's network card | the system test covers software offloading; the card itself only step 6 |
 | what 31 engineers cost on this processor | step 8, from 5 on |

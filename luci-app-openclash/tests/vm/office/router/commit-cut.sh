@@ -74,5 +74,6 @@ done
 now=$(md5sum < /etc/config/openclash) text=$(uci -q get openclash.office_long.text)
 [ "$bad" = 0 ] || { rm -rf $U; fail "OpenClash's settings were cut short or lost sections after $bad of $m merges"; }
 [ "$now" = "$merged" ] && [ ! -e $U ] && [ "$text" = "$long" ] || { rm -rf $U; fail "with enough space the sections are not merged"; }
-umount /etc/config; rm -rf /tmp/config.was
+# somebody may just be reading there
+for i in 1 2 3 4 5 6 7 8 9 10; do umount /etc/config 2>/dev/null && break; sleep 1; done; ! grep -q " /etc/config tmpfs" /proc/mounts || fail "the settings of the test are still there"; rm -rf /tmp/config.was
 echo "$m merges of old sections: whole each time; $n runs on a full disk, $killed killed: the live file was never cut, $done times new and whole" > /tmp/office-evidence

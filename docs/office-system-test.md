@@ -55,7 +55,7 @@ In the order in which they matter.
 
 ### What gap 1 says about the earlier results
 
-All 62 operations that existed ran again with the new probes, on master 41106ab67, one run each (three for nine of them). **The earlier results hold:**
+All 62 operations that existed ran again with the new probes, on master 41106ab67, three times each (the four that always fail, stock's own and the removals, once). **The earlier results hold:**
 in no install, upgrade or way back through the helper did an existing client leave past Clash, also where it was killed half-way, and no ssh or
 LuCI session ended. They leave directly, with the office's own address, only where it was known that Clash is away:
 
@@ -64,12 +64,24 @@ LuCI session ended. They leave directly, with the office's own address, only whe
 | plain `opkg` over stock, over our version, or back to stock | 17 to 19 s |
 | plain `opkg` over the release v0.48.002_p1 | the same, and in some runs 3 s more half a minute later |
 | the package removed | until it is back; stock does the same |
-| a reboot | about 15 s after the network is back; stock does the same |
+| a reboot | 7 to 14 s before the router goes down, and about 16 s after the network is back; stock does the same |
+| the firewall reloaded or restarted, and after the WAN was away | 5 to 8 s; stock does the same |
 
 New, and only visible since software flow offloading is on: **an open UDP flow can stay past Clash after Clash is back.** While the rules are away
 the router offloads it, and an offloaded flow skips every rule until it pauses. In 3 of 3 self-tests and 3 of 4 rollbacks with plain `opkg` it did not
 come back while the test ran; with offloading off, in none of 6. It is OpenClash's own behaviour, stock included. Engineers are not
 affected: their connections are never offloaded.
+
+### Found beside engineers
+
+- **An office service cannot be allowed while engineers use UDP** (`SetOfficeAccess` in `office/internal/backend/router/network.go`). The first change of the list
+  after a start ends every UDP flow of every engineer. One that is in use is back at once, so after 20 tries the change ends with "connections could not be ended",
+  and the new service stays shut for everybody. With a packet every 5 ms it failed in 6 of 6 tries; on a busy router the light traffic of two test devices was
+  enough, ten tries in a row, in 2 of 3 runs. Nothing leaks. Here it was `netctl`, which is a new start each time; the daemon has it until its first change succeeds. Way
+  round: shut the engineers' networks for the moment of the change.
+- **A core made without its firewall mark is not held back by any rule.** The router knows what a core sends by `routing-mark` alone. The test's first cores
+  had none, and engineers reached a container and the other office through them. The daemon sets the mark and checks it in the running core (TXE-13759); this check will
+  show whether it always does.
 
 **Not possible in the VM:** the switch, the access point and its private passwords, the router's real network
 card and its offloading, its processor, its disk, the real provider, and real proxy servers. These are
@@ -121,7 +133,7 @@ those marked 31 run again beside 31. "By hand": with the real networks, and core
 | reload of one, Reload All (31) | nothing | open connections stay | cores |
 | another link, a broken link, a profile that is refused | nothing | the last good one stays | cores |
 | delete, and the slot given to somebody else * | nothing | nothing of the first one is left | done by hand, then cores |
-| office allow-list changed * | nothing | the address answers, and no other | done |
+| office allow-list changed * | nothing | the address answers, and no other. **Open fault:** the first change after a start is refused while any engineer sends UDP, [see below](#found-beside-engineers) | done, one fault open |
 | company rules, personal rules, undo, a control choice | nothing | the others keep their rules | cores |
 | Wi-Fi password: show, replace, remove | nothing | the step waits for a person | Wi-Fi |
 | a core killed *; a core that hangs * | nothing | no internet, no packet past the core, back by itself | done by hand, then cores |
