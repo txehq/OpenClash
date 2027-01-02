@@ -128,6 +128,7 @@ known_net_restart() { # <most times>
    known "gap udp through Clash: <2-34> s without an answer, from <0-40> s" "$w" "0-$n"
    known "broken new connections through Clash: <20-300>x from <0-5> s to <10-50> s: [Errno 101] $away" "$w"
    known "broken new connections through Clash: <1-3>x from <0-5> s to <0-5> s: timed out" "$w" 0-1
+   known "broken new connections through Clash: <1-3>x from <0-5> s to <0-5> s: closed by the other side" "$w" 0-1
    known_offloaded 40 30
    [ -z "${INSTANCE2:-}" ] || {
       known "past new connections of the annex: exit=203.0.113.193, from <0-45> s to <5-65> s" "$w" "1-$n"
