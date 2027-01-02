@@ -167,6 +167,13 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
 - A service that joins the allow-list can have connections that went to the core until then, without that helper.
   So it stays shut until the engineers' connections to it are ended, a few milliseconds. If that is
   cut off, it stays shut until the daemon has done it. Nobody else's connections are touched.
+- When a UDP service leaves the allow-list, and with the first list after a start of the daemon (then for all UDP of engineers), the connections
+  end once. The next packet of a device makes them again, by the rules that are in force then, so a call goes on:
+  with a packet every 5 ms the longest pause measured was 0.01 s. A device that only listens hears nothing until it sends again.
+- An answer is forwarded to a device only from a service that is on the list. So one that left it is not heard any more, even
+  if it goes on sending.
+- A gate that closes is different: nothing of it may come back, so the daemon looks until nothing is there. DNS to
+  the portal and renewing an address are still allowed then, and are not waited for.
 - `mark_base` cannot change while there are engineers: the table knows one base.
 - DHCP is one small dnsmasq for each network, run by procd, next to the router's own. Both hold port 67;
   each answers on its own interfaces only. While an engineer has no instance to ask, it also answers the

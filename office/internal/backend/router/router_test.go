@@ -65,8 +65,8 @@ func (k *kernel) gate(p Portal) *Gate {
 			}
 			return out, nil
 		},
-		end: func(_ context.Context, which func(flow) bool) error {
-			k.flows = slices.DeleteFunc(k.flows, which)
+		end: func(_ context.Context, how func(flow) ending) error {
+			k.flows = slices.DeleteFunc(k.flows, func(f flow) bool { return how(f) != keep })
 			return nil
 		},
 		ports: func() Portal { return p },
@@ -129,15 +129,17 @@ func TestGateEndsConnections(t *testing.T) {
 	page := flow{src: netip.MustParseAddr("10.40.1.50"), dst: gw, to: gw, proto: 6, dstPort: 443, port: 19443}
 	core := flow{src: netip.MustParseAddr("10.40.1.50"), dst: web, to: gw, proto: 6, dstPort: 443, port: 20012}
 	udp := flow{src: netip.MustParseAddr("10.40.1.50"), dst: web, to: web, proto: 17, dstPort: 19443, port: 19443}
+	name := flow{src: netip.MustParseAddr("10.40.1.50"), dst: web, to: gw, proto: 17, dstPort: 53, port: 19053}
+	lease := flow{src: netip.MustParseAddr("10.40.1.50"), dst: gw, to: gw, proto: 17, dstPort: 67, port: 67}
 	other := flow{src: netip.MustParseAddr("10.40.2.50"), dst: web, to: web, proto: 6, dstPort: 443, port: 20022}
-	all := []flow{page, core, udp, other}
-	on := Portal{Enabled: true, Port: 19443, HTTPPort: 19080}
+	all := []flow{page, core, udp, name, lease, other}
+	on := Portal{Enabled: true, Port: 19443, HTTPPort: 19080, DNS: 19053}
 	for _, c := range []struct {
 		to   backend.Access
 		p    Portal
 		want []flow
 	}{
-		{backend.Open, on, all}, {backend.PortalOnly, on, []flow{page, other}}, {backend.Blocked, on, []flow{other}},
+		{backend.Open, on, all}, {backend.PortalOnly, on, []flow{page, name, other}}, {backend.Blocked, on, []flow{other}},
 		{backend.PortalOnly, Portal{Port: 19443, HTTPPort: 19080}, []flow{other}},
 	} {
 		k := newKernel()
@@ -148,6 +150,61 @@ func TestGateEndsConnections(t *testing.T) {
 		if !reflect.DeepEqual(k.flows, c.want) {
 			t.Errorf("%v, portal on %v: %v are left", c.to, c.p.Enabled, k.flows)
 		}
+	}
+}
+
+// A kernel in which connections come back, with the same id as the real one often gives them.
+func TestSweep(t *testing.T) {
+	src := netip.MustParseAddr("10.40.1.50")
+	named := func(s string) flow { return flow{src: src, tuple: []byte(s), id: []byte("1")} }
+	for _, c := range []struct {
+		what         string
+		to           ending
+		back         int // how often it is there again
+		busy         int // how often the kernel cannot delete it
+		asked, lists int // wanted
+		fails        bool
+	}{
+		{"nothing to do", keep, 0, 0, 0, 1, false},
+		{"back at once", once, 1000, 0, 1, 1, false},
+		{"busy, then back", once, 1000, 3, 4, 4, false},
+		{"always busy", once, 1000, 1000, 20, 21, true},
+		{"back though refused", gone, 2, 0, 3, 4, false},
+		{"back for ever though refused", gone, 1000, 0, 20, 21, true},
+	} {
+		there, asked, lists := true, 0, 0
+		err := sweep(context.Background(), func(f flow) ending {
+			if string(f.tuple) == "a" {
+				return c.to
+			}
+			return keep
+		}, func(each func(flow)) error {
+			lists++
+			each(named("a"))
+			each(flow{}) // the kernel was interrupted, and begins anew
+			if there {
+				each(named("a"))
+			}
+			each(named("b"))
+			return nil
+		}, func(f flow) error {
+			if asked++; string(f.tuple) != "a" {
+				t.Errorf("%s: %s was deleted", c.what, f.tuple)
+			}
+			if asked <= c.busy {
+				return syscall.EBUSY
+			}
+			there = asked-c.busy <= c.back
+			return nil
+		})
+		if (err != nil) != c.fails || asked != c.asked || lists != c.lists {
+			t.Errorf("%s: %v, deleted %d times, listed %d times", c.what, err, asked, lists)
+		}
+	}
+	refused := errors.New("no")
+	if err := sweep(context.Background(), func(flow) ending { return once }, func(each func(flow)) error { each(named("a")); return nil },
+		func(flow) error { return refused }); !errors.Is(err, refused) {
+		t.Error(err)
 	}
 }
 
@@ -268,7 +325,7 @@ func TestGateWhileAnotherHangs(t *testing.T) {
 	hangs, left := make(chan struct{}), make(chan error)
 	end := g.end
 	var once sync.Once
-	g.end = func(c context.Context, which func(flow) bool) error {
+	g.end = func(c context.Context, how func(flow) ending) error {
 		first := false
 		once.Do(func() { first = true })
 		if first {
@@ -276,7 +333,7 @@ func TestGateWhileAnotherHangs(t *testing.T) {
 			<-c.Done()
 			return c.Err()
 		}
-		return end(c, which)
+		return end(c, how)
 	}
 	if err := g.Set(ctx, one, backend.Open, always); err != nil {
 		t.Fatal(err)
@@ -360,7 +417,7 @@ func onDisk(t *testing.T, files map[string]string) *Network {
 	}
 	return &Network{ConfigDir: dir, RunDir: filepath.Join(dir, "run"), FW4Dir: filepath.Join(dir, "fw4"), FW4Lock: filepath.Join(dir, "lock"),
 		SysDir: filepath.Join(dir, "sys"), ProcDir: filepath.Join(dir, "proc"), turn: make(chan struct{}, 1),
-		end: func(context.Context, func(flow) bool) error { return nil }, noOffload: func() error { return nil },
+		end: func(context.Context, func(flow) ending) error { return nil }, noOffload: func() error { return nil },
 		run: func(_ context.Context, _, name string, args ...string) ([]byte, error) {
 			t.Errorf("this ran: %s %v", name, args)
 			return nil, errors.New("no")
@@ -563,7 +620,7 @@ func TestOfficeAccess(t *testing.T) {
 	k := &fakeSets{comment: madeBy, sets: map[string][]string{"cidrs": {"10.40.1.0/24"}, "office": {old, web}}}
 	n.run = k.run
 	src, host := netip.MustParseAddr("10.40.1.50"), netip.MustParseAddr("192.168.7.5")
-	gone := flow{src: src, dst: host, to: host, proto: 6, dstPort: 443, port: 443}
+	ended := flow{src: src, dst: host, to: host, proto: 6, dstPort: 443, port: 443}
 	stays := flow{src: src, dst: host, to: host, proto: 6, dstPort: 80, port: 80}
 	core := flow{src: src, dst: netip.MustParseAddr("192.0.2.9"), to: one.Gateway, proto: 6, dstPort: 443, port: 20012}
 	// a service with a public address, that an earlier daemon took off the list
@@ -571,11 +628,13 @@ func TestOfficeAccess(t *testing.T) {
 	quic := flow{src: src, dst: netip.MustParseAddr("192.0.2.9"), to: netip.MustParseAddr("192.0.2.9"), proto: 17, dstPort: 443, port: 443}
 	others := quic
 	others.src = netip.MustParseAddr("192.168.7.99")
-	flows := []flow{gone, stays, core, public}
+	flows := []flow{ended, stays, core, public}
 	cut := errors.New("cut off")
-	hangs := func(context.Context, func(flow) bool) error { return cut }
-	works := func(_ context.Context, which func(flow) bool) error {
-		flows = slices.DeleteFunc(flows, which)
+	hangs := func(context.Context, func(flow) ending) error { return cut }
+	ends := map[ending][]flow{}
+	works := func(_ context.Context, how func(flow) ending) error {
+		ends = map[ending][]flow{}
+		flows = slices.DeleteFunc(flows, func(f flow) bool { ends[how(f)] = append(ends[how(f)], f); return how(f) != keep })
 		return nil
 	}
 	n.end = hangs
@@ -617,6 +676,16 @@ func TestOfficeAccess(t *testing.T) {
 	if err := n.SetOfficeAccess(context.Background(), list); err != nil || !reflect.DeepEqual(flows, []flow{stays, core}) {
 		t.Errorf("connections left: %v, %v", flows, err)
 	}
+	if len(ends[once]) != 1 || len(ends[gone]) != 0 { // the next packet goes to the core
+		t.Errorf("a UDP service left the list: %v", ends)
+	}
+	// while a service joins, nothing reaches it but DNS, which never does
+	name := flow{src: src, dst: host, to: one.Gateway, proto: 17, dstPort: 53, port: 20014}
+	flows = []flow{stays, core, quic, name}
+	all := append(list, backend.AccessRule{Address: "192.0.2.9", Protocol: "udp", Port: 443}, backend.AccessRule{Address: "192.168.7.5", Protocol: "udp", Port: 53})
+	if err := n.SetOfficeAccess(context.Background(), all); err != nil || !reflect.DeepEqual(ends, map[ending][]flow{keep: {stays, core}, once: {name}, gone: {quic}}) {
+		t.Errorf("services joined: %v, %v", ends, err)
+	}
 	for _, r := range []backend.AccessRule{{Address: "fd00::1", Protocol: "tcp", Port: 80}, {Address: "192.168.7.5", Protocol: "icmp", Port: 1}, {Address: "192.168.7.5 }", Protocol: "tcp", Port: 1}, {Address: "192.168.7.5", Protocol: "tcp"}} {
 		if err := n.SetOfficeAccess(context.Background(), []backend.AccessRule{r}); err == nil {
 			t.Errorf("%v was accepted", r)
@@ -637,7 +706,7 @@ func TestTableOfSomeoneElse(t *testing.T) {
 		n := onDisk(t, map[string]string{"sys/oceng1/netdev_group": "0x0\n"})
 		k := &fakeSets{comment: "mine", sets: map[string][]string{"cidrs": {"192.168.7.0/24"}, "office": {"x"}, "src": {"oceng1 . 192.168.7.0/24"}, "gates": {"eth1 . 192.0.2.1"}}}
 		n.run = k.run
-		n.end = func(context.Context, func(flow) bool) error { t.Errorf("%s ended connections", what); return nil }
+		n.end = func(context.Context, func(flow) ending) error { t.Errorf("%s ended connections", what); return nil }
 		if err := do(n); err != nil || len(k.scripts) != 0 {
 			t.Errorf("%s: %v %q", what, err, k.scripts)
 		}

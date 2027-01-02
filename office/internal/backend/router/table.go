@@ -175,7 +175,7 @@ table inet oc_office {
 		iifgroup GROUP oifgroup GROUP counter drop
 		iifgroup GROUP meta mark PASS ip daddr . meta l4proto . th dport @office counter accept comment "office service"
 		iifgroup GROUP counter drop
-		oifname @open ct direction reply ct state established meta mark set PASS counter accept
+		oifname @open ct direction reply ct state established ip saddr . meta l4proto . th sport @office meta mark set PASS counter accept comment "answer of an office service"
 		oifgroup GROUP counter drop
 	}
 	chain output {

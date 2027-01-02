@@ -143,6 +143,7 @@ port outside the router, not from what the client sees.
 | gate | closing ends open connections of that engineer only, offloaded ones too; a command that hangs; no table |
 | router | existing clients and services, refusals, DHCP, portal, removal |
 | limits-long | not in the list that runs by itself: the new TCP connections a second that a table carries for five minutes (`RATE`, `TABLE`) |
+| steady | UDP without a pause, as in calls, while the office list changes, the daemon starts again, and gates close: each is carried out, others notice at most a short pause, nothing gets through. With the real engine |
 | limits-large | as limits, on a table of 262,144 with sixteen engineers: the numbers each gets, and half stays free |
 | limits | one device and then ten with as many connections as they can, TCP and UDP; the LAN and other engineers meanwhile |
 | offload | fw4's software offloading, a flow rule of someone else, a connection that becomes an office connection |
