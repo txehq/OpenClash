@@ -42,7 +42,7 @@ const private = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/
 // their elements, above all those of the gate, so a new version or setting opens and closes
 // nothing.
 //
-// Four facts decide how the chains are:
+// Five facts decide how the chains are:
 //   - Every nat chain runs at the same point, dstnat (-100), whatever its priority says; that
 //     only orders them among themselves. Ours is before fw4's, so nobody else redirects an
 //     engineer's packet.
@@ -53,6 +53,10 @@ const private = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/
 //   - What a core sends leaves only where nothing but a default route leads, and only by one
 //     (uplinks.go). So an office host with a public address is as far away for a core as one with a
 //     private address, also when its network is behind the same gateway as the internet.
+//   - An engineer's interface can be down or gone while the table is there, as at a restart of the network.
+//     Then the default route leads to the engineer's network too, and the policy rules do not refuse that:
+//     they ask the router's own routes. So what goes to an engineer's address by another interface is
+//     dropped here, whoever sent it. Only the gateway addresses are reached by another one, loopback.
 //   - A drop is final and an accept ends only its own chain. So this table can refuse what fw4
 //     accepts, and needs fw4's consent for the rest (fw4.go).
 func script(mark uint32, p Portal) string {
@@ -172,6 +176,7 @@ table inet oc_office {
 	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
+		ip daddr @cidrs oifgroup != GROUP counter drop comment "to an engineer by another way"
 		iifgroup GROUP oifgroup GROUP counter drop
 		iifgroup GROUP meta mark PASS ip daddr . meta l4proto . th dport @office counter accept comment "office service"
 		iifgroup GROUP counter drop
@@ -180,6 +185,7 @@ table inet oc_office {
 	}
 	chain output {
 		type filter hook output priority filter - 10; policy accept;
+		ip daddr @cidrs oifgroup != GROUP oif != "lo" counter drop comment "to an engineer by another way"
 		meta mark CORES ct direction original goto core
 		oifgroup != GROUP accept
 		udp sport 67 udp dport 68 accept

@@ -10,7 +10,9 @@
 //
 // Two things block independently: the table, and the policy rules. The last rule of each
 // interface is "prohibit", so a packet without a mark of the table has no route at all. The same
-// holds for a packet from elsewhere to an engineer's network.
+// holds for a packet from elsewhere to an engineer's network. What the router itself sends there, and
+// answers that the table has passed, go by the router's own routes: while the interface is down or gone,
+// only the table keeps them from the default route.
 package router
 
 import (

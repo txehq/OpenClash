@@ -139,6 +139,9 @@ element in its sets. OpenClash instances from 10 up make no firewall rules of th
   then the network is refused, or reported as broken. One for certain destinations only is left alone.
   A network that is not there yet, as after a boot, forwards nothing: its VLAN has no interface. The
   daemon makes the table first, then the policy rules, then the address.
+- Packets to an engineer's address leave by an engineer's interface or not at all, whoever sends them: a core,
+  an office service or the router. The table drops them while the interface is down or gone, as at a restart of the network,
+  because the router's default route would take them to the WAN. The policy rules do not stop those.
 - A drop in one table is final and an accept is not, so firewall4 has to agree as well. Three rules in its
   `input` and `forward` chains accept packets of an engineer interface with that second mark. They
   are files in `/usr/share/nftables.d/chain-pre/`, so each reload makes them again, and are put into the
