@@ -303,6 +303,18 @@ class Traffic(Case):
             self.assertEqual(rc, 1, out)
             self.assertIn("CHANGED    lost udp through Clash", out)
 
+    def test_the_firewall_made_anew(self):
+        """with the same rules in the end it still took OpenClash's away for a moment"""
+        anew = router(fw4made="1400")
+        rc, out = self.compare(after=anew)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CHANGED    firewall rules of firewall4: made at handle 623 -> made at handle 1400", out)
+        rc, out = self.compare(after=anew, allow="firewall rules of firewall4: made at handle <n> -> made at handle <n>\tx")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.compare(after=router(fw4made=""))
+        self.assertIn("CHANGED    unread", out)
+        self.assertEqual(rc, 1, out)
+
     def test_broken_connection_without_a_gap(self):
         self.differs("broken http to uhttpd: 1x from +1.0 s to +1.0 s: closed", probes={"http to uhttpd": probe(breaks=[(21, "closed")])})
 

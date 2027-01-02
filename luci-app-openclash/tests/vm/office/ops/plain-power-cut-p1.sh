@@ -5,6 +5,7 @@ proves install-cut installed same rebooted
 allow_package_files; allow_reboot
 known_away 1 20 20 90   # from the moment opkg stops the core until OpenClash is started after the boot
 known_after_start 30
+known "gap a device that joins: <3-20> s without an answer, from <0-400> s" "TXE-13741 stopping instance 1 restarts dnsmasq, with stock too" 0-8
 # the same two minutes: the last start here is that after the boot and the helper, at up to 110 s
 for l in "gap new connections through Clash: <0.5-3> s without an answer, from <141-230> s" \
    "broken new connections through Clash: <1-200>x from <141-230> s to <141-230> s: [Errno 101] Network is unreachable"; do

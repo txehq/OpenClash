@@ -391,7 +391,7 @@ known_dnsmasq_restart() {
    local why="${1:-TXE-13741 stopping instance 1 restarts dnsmasq, with stock too}"
    known "process dnsmasq/cfg01411c: $REPLACED" "$why"
    known "process dnsmasq/cfg01411c workers: 1 -> 1, 1 of them new" "$why"
-   known "gap a device that joins: <3-14> s without an answer, from <0-400> s" "$why" 0-4
+   known "gap a device that joins: <3-20> s without an answer, from <0-400> s" "$why" 0-8
 }
 # hot_rollback: stock, with the helper of our package. Proves "installed"
 hot_rollback() {

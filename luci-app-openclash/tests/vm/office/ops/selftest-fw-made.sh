@@ -4,5 +4,5 @@ want "firewall rules of firewall4" "another generation of the rules"
 want "past *" "its clients leave directly meanwhile"
 want "gap *" "and some wait"
 want "broken *" "or are cut off"
-want "lost udp through Clash" "an open UDP flow can stay past Clash"
+known_offloaded 4 14
 op() { on_router 60 "fw4 reload"; }
